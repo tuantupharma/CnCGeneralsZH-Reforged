@@ -445,8 +445,11 @@ public:
 	void debugIgnoreLeaksForThisBlock(void* pBlockPtr);
 #endif
 
-	/// free the bytes. (assumes allocated by this dma.)
-	void freeBytes(void* pMem);
+	/// free the bytes. (assumes allocated by this dma.)  The global operator delete's exception
+	/// specification (MSVCCompat.h): noexcept off MSVC, where nothing it calls throws and the unwind
+	/// frame goes; none under MSVC, whose /EHa build turns a fault here into a C++ exception for the
+	/// crash dump, and a noexcept frame in its way could end the process before the dump is written.
+	void freeBytes(void* pMem) WW_NOEXCEPT_DELETE;
 
 	/**
 		return the actual number of bytes that would be allocated 
@@ -655,7 +658,6 @@ protected: \
 		DEBUG_CRASH(("This operator new should normally never be called... please use new(char*) instead.")); \
 		DEBUG_ASSERTCRASH(s == sizeof(ARGCLASS), ("The wrong operator new is being called; ensure all objects in the hierarchy have MemoryPoolGlue set up correctly")); \
 		throw ERROR_BUG; \
-		return 0; \
 	} \
 	inline void operator delete(void *p) \
 	{ \
@@ -697,7 +699,6 @@ protected: \
 		DEBUG_CRASH(("this should be impossible to call (abstract base class)")); \
 		DEBUG_ASSERTCRASH(s == sizeof(ARGCLASS), ("The wrong operator new is being called; ensure all objects in the hierarchy have MemoryPoolGlue set up correctly")); \
 		throw ERROR_BUG; \
-		return 0; \
 	} \
 protected: \
 	inline void operator delete(void *p, ARGCLASS##MagicEnum e DECLARE_LITERALSTRING_ARG2) \
@@ -710,7 +711,6 @@ protected: \
 		DEBUG_CRASH(("this should be impossible to call (abstract base class)")); \
 		DEBUG_ASSERTCRASH(s == sizeof(ARGCLASS), ("The wrong operator new is being called; ensure all objects in the hierarchy have MemoryPoolGlue set up correctly")); \
 		throw ERROR_BUG; \
-		return 0; \
 	} \
 	inline void operator delete(void *p) \
 	{ \
@@ -720,7 +720,6 @@ private: \
 	virtual MemoryPool *getObjectMemoryPool() \
 	{ \
 		throw ERROR_BUG; \
-		return 0; \
 	} \
 public: /* include this line at the end to reset visibility to 'public' */ 
 
@@ -752,7 +751,12 @@ protected:
 	virtual ~MemoryPoolObject() { }
 
 protected: 
-	inline void *operator new(size_t s) { DEBUG_CRASH(("This should be impossible")); return 0; }
+	inline void *operator new(size_t s)
+	{
+		DEBUG_CRASH(("This should be impossible"));
+		// The debug diagnostic may be disabled or ignored; allocation must still fail by throwing.
+		throw ERROR_BUG;
+	}
 	inline void operator delete(void *p) { DEBUG_CRASH(("This should be impossible")); }
 
 protected: 

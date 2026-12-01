@@ -44,11 +44,13 @@
 #include "GameClient/MapUtil.h"
 #include "GameClient/TankSkin.h"
 #include "GameLogic/AI.h"
+#include "GameLogic/AodDirector.h"
 #include "Common/MultiplayerSettings.h"
 #include "Common/PlayerTemplate.h"
 #include "Common/Xfer.h"
 #include "GameNetwork/FileTransfer.h"
 #include "GameNetwork/GameInfo.h"
+#include "GameNetwork/GUIUtil.h"
 #include "GameNetwork/GameSpy/ThreadUtils.h"
 #include "GameNetwork/GameSpy/StagingRoomGameInfo.h"
 #include "GameNetwork/LANAPI.h"						// for testing packet size
@@ -73,7 +75,11 @@ Bool IsValidPlayerTemplatePick( Int pick )
 {
 	if( pick < PLAYERTEMPLATE_RANDOM_POOL )
 		return pick >= PLAYERTEMPLATE_RANDOM_POOL - (Int)RANDOM_POOL_MASK;
-	return pick >= PLAYERTEMPLATE_MIN && pick < ThePlayerTemplateStore->getPlayerTemplateCount();
+	if( pick < PLAYERTEMPLATE_MIN || pick >= ThePlayerTemplateStore->getPlayerTemplateCount() )
+		return FALSE;
+	// a seat's army has a command center to start from: the civilians (number 0) and the observer's own
+	// template have none, and a Civilian computer seat crashed the match start in 4.0.0
+	return pick < 0 || !ThePlayerTemplateStore->getNthPlayerTemplate( pick )->getStartingBuilding().isEmpty();
 }
 
 Int EncodeRandomPool( UnsignedInt mask )
@@ -228,6 +234,7 @@ void GameSlot::reset()
 	m_teamNumber = -1;
 	m_aiPersonality = AIPERSONA_NORMAL;
 	m_handicap = HANDICAP_FULL;
+	m_aiRating = AI_RATING_NONE;
 	m_skins = 0;
 	m_NATBehavior = FirewallHelperClass::FIREWALL_TYPE_SIMPLE;
 	m_lastFrameInGame = 0;
@@ -442,21 +449,97 @@ Bool OptionsCharToSlotState( char c, SlotState *state )
 	* two of them agreed, so the same rung read "Easy Army" in one list and "Easy AI" in the next,
 	* and "GUI:HardAI" sat on the Brutal rung in one file and somewhere else in another.
 	*
-	* So the three rungs are named here, in one style, and none of them goes through the shipped
-	* strings any more.  Open, Closed and the takeover seat are not rungs and keep their localised
-	* strings. */
+	* So the rungs are named here, in one style, from the fork's own GUI:Slot* labels rather than
+	* EA's "Easy Army" ones.  The name is only ever what this machine shows: a slot goes over the
+	* wire and into a replay as its state letter and rating, never its name, so two players reading
+	* the lobby in two languages still see the same seat.  The English stands in where there is no
+	* TheGameText (the tests) or the label is missing.  Open, Closed and the takeover seat are not
+	* rungs and keep EA's localised strings. */
+static UnicodeString aiRungName( const Char *label, const char16_t *english )
+{
+	Bool exists = FALSE;
+	if (TheGameText)
+	{
+		UnicodeString name = TheGameText->fetch( label, &exists );
+		if (exists)
+			return name;
+	}
+	return UnicodeString( english );
+}
+
 UnicodeString SlotStateName( SlotState state )
 {
 	switch( state )
 	{
 		case SLOT_OPEN:					return TheGameText->fetch("GUI:Open");
 		case SLOT_TAKEOVER:			return TheGameText->fetch("GUI:HumanSlot");
-		case SLOT_EASY_AI:			return UnicodeString( u"Easy AI" );
-		case SLOT_MED_AI:				return UnicodeString( u"Medium AI" );
-		case SLOT_BRUTAL_AI:		return UnicodeString( u"Hard AI" );
+		case SLOT_EASY_AI:			return aiRungName( "GUI:SlotEasyAI", u"Easy AI" );
+		case SLOT_MED_AI:				return aiRungName( "GUI:SlotMediumAI", u"Medium AI" );
+		case SLOT_BRUTAL_AI:		return aiRungName( "GUI:SlotHardAI", u"Hard AI" );
 		case SLOT_CLOSED:
 		default:								return TheGameText->fetch("GUI:Closed");
 	}
+}
+
+// Elo in hundredths: Brutal 2200, Vicious 2600, Savage 3400, Insane 4200
+const Int AILevelAboveHardRating[ AI_LEVELS_ABOVE_HARD ] =
+{
+	(Int)( AI_RATING_BRUTAL * 100 ), (Int)( AI_RATING_VICIOUS * 100 ), (Int)( AI_RATING_SAVAGE * 100 ), (Int)( AI_RATING_INSANE * 100 )
+};
+
+UnicodeString SlotStateName( SlotState state, Int aiRating )
+{
+	static const Char *const labels[ AI_LEVELS_ABOVE_HARD ] =
+	{
+		"GUI:SlotBrutalAI", "GUI:SlotViciousAI", "GUI:SlotSavageAI", "GUI:SlotInsaneAI"
+	};
+	static const char16_t *const names[ AI_LEVELS_ABOVE_HARD ] =
+	{
+		u"Brutal AI", u"Vicious AI", u"Savage AI", u"Insane AI"
+	};
+	if (state == SLOT_BRUTAL_AI)
+	{
+		for (Int i = 0; i < AI_LEVELS_ABOVE_HARD; ++i)
+		{
+			if (aiRating == AILevelAboveHardRating[i])
+				return aiRungName( labels[i], names[i] );
+		}
+	}
+	return SlotStateName( state );
+}
+
+Int SlotPickOf( const GameSlot *slot )
+{
+	if (slot->getState() == SLOT_BRUTAL_AI)
+	{
+		for (Int i = 0; i < AI_LEVELS_ABOVE_HARD; ++i)
+		{
+			if (slot->getAIRating() == AILevelAboveHardRating[i])
+				return AILevelAboveHardRating[i];
+		}
+	}
+	return slot->getState();
+}
+
+void SlotApplyPick( GameSlot *slot, Int pick )
+{
+	if (pick > SLOT_TAKEOVER)
+	{
+		slot->setState( SLOT_BRUTAL_AI );
+		slot->setAIRating( pick );
+	}
+	else
+	{
+		slot->setState( (SlotState)pick );
+		slot->setAIRating( AI_RATING_NONE );
+	}
+}
+
+void GameSlot::setAIRating( Int rating )
+{
+	if (m_state == SLOT_BRUTAL_AI && m_name.compare( SlotStateName( m_state, m_aiRating ) ) == 0)
+		m_name = SlotStateName( m_state, rating );
+	m_aiRating = rating;
 }
 
 void GameSlot::setState( SlotState state, UnicodeString name, UnsignedInt IP )
@@ -464,6 +547,9 @@ void GameSlot::setState( SlotState state, UnicodeString name, UnsignedInt IP )
 	// An opponent seat keeps its colour, faction, team and start spot while it stays an opponent
 	// seat - SLOT_TAKEOVER included, or the menu's own refresh (which re-sends the state to the
 	// slot) would wipe the faction and team the moment you picked them.
+	// a rating belongs to the rung it was set beside; any other state, another rung included, drops it
+	if (state != m_state)
+		m_aiRating = AI_RATING_NONE;
 	if (!(isAI() && IsAISlotState( state )))
 	{
 		m_color = -1;
@@ -490,7 +576,7 @@ void GameSlot::setState( SlotState state, UnicodeString name, UnsignedInt IP )
 		m_state = state;
 		m_isAccepted = true;
 		m_hasMap = true;
-		m_name = SlotStateName( state );
+		m_name = SlotStateName( state, m_aiRating );
 	}
 
 	m_IP = IP;
@@ -576,7 +662,12 @@ void GameInfo::reset( void )
   m_incomeSharing = INCOME_SHARING_OFF;
   m_techRespawn = 0;
   m_supplyPileLimit = 0;
-  m_gameSpeedPercent = PLAYER_GAME_SPEED_PERCENT_DEFAULT;
+  m_startShrouded = FALSE;
+  m_dayNight = FALSE;
+  m_supplyRegrow = TRUE;
+  m_directStrikeMixed = FALSE;
+  m_aodLevel = AOD_LEVEL_EASY;	// a room sets its own pick (AOD_LEVEL_ROOM) as it opens
+  m_gameSpeedPercent = getDefaultGameSpeedPercent();	// the base's from the constructor, the room kind's after
 
 	//
 
@@ -1448,8 +1539,20 @@ static AsciiString buildGameInfoAsciiString( const GameInfo *game, const AsciiSt
 	concatOptionUnlessZero(optionsString, "IS", game->getIncomeSharing());
 	concatOptionUnlessZero(optionsString, "TR", game->getTechRespawn());
 	concatOptionUnlessZero(optionsString, "PL", game->getSupplyPileLimit());
-	// the game speed is not in the string: a network game always plays the native speed, and a skirmish's
-	// reaches its replay as the header's GS= field.  Turbo's "TB" key is no longer written
+	concatOptionUnlessZero(optionsString, "SH", game->getStartShrouded() ? 1 : 0);
+	concatOptionUnlessZero(optionsString, "DN", game->getDayNight() ? 1 : 0);
+	// on is the default and writes nothing, so a string without RG is the regrowing game it always was
+	if (!game->getSupplyRegrow())
+		optionsString.concat("RG=0;");
+	concatOptionUnlessZero(optionsString, "MX", game->getDirectStrikeMixed() ? 1 : 0);
+	// Easy writes nothing, so an Art of Defense room on Easy sends the string it sent before the setting; off an
+	// AOD map the level reads Easy, the same call the director takes it through
+	concatOptionUnlessZero(optionsString, "AL", Aod_levelOfGame(game));
+	// the game speed only when the host moved it off his room kind's own (LAN 1.0x, a custom room 1.5x),
+	// so a room left alone sends the string it always sent.  Not "GS": a replay's header appends that
+	// key after the slot list and takes the last one off again.  Turbo's "TB" key is no longer written
+	const Int gameSpeedPercent = game->getGameSpeedPercent();
+	concatOptionUnlessZero(optionsString, "SP", gameSpeedPercent == game->getDefaultGameSpeedPercent() ? 0 : gameSpeedPercent);
 
 	//add player info for each slot
 	optionsString.concat(slotListID);
@@ -1486,11 +1589,17 @@ static AsciiString buildGameInfoAsciiString( const GameInfo *game, const AsciiSt
 			// an older parser stops at the team and never sees the personality after it
 			const Int handicap = slot->getHandicap();
 			const Bool personaHolds = handicap != HANDICAP_FULL && slot->getAIPersonality() == AIPERSONA_NORMAL;
-			str.format("C%c,%d,%s,%d,%d%s%s:", SlotStateToOptionsChar(slot->getState()),
+			AsciiString tail;
+			if (slot->getAIRating() != AI_RATING_NONE)
+				tail.format(",%d,%d,%d", slot->getAIPersonality(), handicap, slot->getAIRating());
+			else
+			{
+				tail = personaHolds ? AsciiString(",0") : AIPersonaSlotField(slot->getAIPersonality());
+				tail.concat(HandicapSlotField(handicap));
+			}
+			str.format("C%c,%d,%s,%d,%d%s:", SlotStateToOptionsChar(slot->getState()),
 				slot->getColor(), PlayerTemplateSlotField(slot->getPlayerTemplate()).str(),
-				slot->getStartPos(), slot->getTeamNumber(),
-				personaHolds ? ",0" : AIPersonaSlotField(slot->getAIPersonality()).str(),
-				HandicapSlotField(handicap).str());
+				slot->getStartPos(), slot->getTeamNumber(), tail.str());
 		}
 		else if (slot && slot->getState() == SLOT_OPEN)
 		{
@@ -1547,6 +1656,23 @@ Int HandicapFromSlotField( const char *field )
 		return HANDICAP_FULL;
 	const Int handicap = atoi(field);
 	return IsValidHandicap(handicap) ? handicap : HANDICAP_FULL;
+}
+
+Int AIRatingFromLegacySlot( Int hundredths )
+{
+	if (hundredths == AI_RATING_NONE)
+		return AI_RATING_NONE;
+	return aiRatingToHundredths( aiRatingOfLegacySave( aiRatingFromHundredths( hundredths ) ) );
+}
+
+Int AIRatingFromSlotField( const char *field )
+{
+	if (field == NULL || *field == 0)
+		return AI_RATING_NONE;
+	// strtoll into 64 bits: atoi past an Int's range saturates on Windows and truncates elsewhere
+	const Int64 hundredths = strtoll(field, NULL, 10);
+	return (hundredths >= aiRatingToHundredths(-AI_RATING_LIMIT) && hundredths <= aiRatingToHundredths(AI_RATING_LIMIT))
+		? (Int)hundredths : AI_RATING_NONE;
 }
 
 Bool ApplyHandicapRequest( GameInfo *game, GameSlot *slot, Int handicap )
@@ -1613,6 +1739,12 @@ Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
   Int incomeSharing = INCOME_SHARING_OFF; // the same
   Int techRespawn = 0; // the same
   Int supplyPileLimit = 0; // the same
+  Bool startShrouded = FALSE; // the same
+  Bool dayNight = FALSE; // the same, and an old replay plays with the cycle off
+  Bool supplyRegrow = TRUE; // on unless RG says otherwise, as every string before the rule played
+  Bool directStrikeMixed = FALSE; // the same
+  Int aodLevel = AOD_LEVEL_EASY; // the same: Easy, the game every string before the setting played
+  Int gameSpeedPercent = 0; // absent = the room kind's own speed
 
 	Bool sawMap, sawMapCRC, sawMapSize, sawSeed, sawSlotlist, sawUseStats, sawSuperweaponRestriction, sawStartingCash, sawOldFactions;
 	sawMap = sawMapCRC = sawMapSize = sawSeed = sawSlotlist = sawUseStats = sawSuperweaponRestriction = sawStartingCash = sawOldFactions = FALSE;
@@ -1723,6 +1855,38 @@ Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
     else if (key.compare("PL") == 0 )
     {
       supplyPileLimit = atoi(val.str());
+    }
+    else if (key.compare("SH") == 0 )
+    {
+      startShrouded = atoi(val.str()) != 0;
+    }
+    else if (key.compare("DN") == 0 )
+    {
+      dayNight = atoi(val.str()) != 0;
+    }
+    else if (key.compare("RG") == 0 )
+    {
+      supplyRegrow = atoi(val.str()) != 0;
+    }
+    else if (key.compare("MX") == 0 )
+    {
+      directStrikeMixed = atoi(val.str()) != 0;
+    }
+    else if (key.compare("AL") == 0 )
+    {
+      aodLevel = Aod_clampLevel(atoi(val.str()));
+    }
+    else if (key.compare("SP") == 0 )
+    {
+      // a speed that is not one of ours refuses the string: setGameSpeedPercent would round it to a
+      // neighbour, and this machine would play another speed than the host's
+      gameSpeedPercent = atoi(val.str());
+      if (!GameSpeed_isAllowed(gameSpeedPercent))
+      {
+        optionsOk = FALSE;
+        DEBUG_LOG(("ParseAsciiStringToGameInfo - game speed %d is not one of ours, quitting\n", gameSpeedPercent));
+        break;
+      }
     }
     else if (key.compare("TB") == 0 )
     {
@@ -2028,6 +2192,9 @@ Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
 							//Read the optional handicap
 							newSlot[i].setHandicap(HandicapFromSlotField(strtok_r(NULL,",",&slotPos)));
 
+							//Read the optional rating
+							newSlot[i].setAIRating(AIRatingFromSlotField(strtok_r(NULL,",",&slotPos)));
+
 						}//case 'C':
 						break;
 						case 'O':
@@ -2092,6 +2259,12 @@ Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
     game->setIncomeSharing( incomeSharing );
     game->setTechRespawn( techRespawn );
     game->setSupplyPileLimit( supplyPileLimit );
+    game->setStartShrouded( startShrouded );
+    game->setDayNight( dayNight );
+    game->setSupplyRegrow( supplyRegrow );
+    game->setDirectStrikeMixed( directStrikeMixed );
+    game->setAodLevel( aodLevel );
+    game->setGameSpeedPercent( gameSpeedPercent != 0 ? gameSpeedPercent : game->getDefaultGameSpeedPercent() );
 
 		return true;
 	}
@@ -2118,7 +2291,7 @@ void SkirmishGameInfo::crc( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 void SkirmishGameInfo::xfer( Xfer *xfer )
 {
-	const XferVersion currentVersion = 13;	// 5 adds m_peaceTime, 6 m_unitLimit, 7 m_proRules, 8 m_incomeSharing, 9 m_techRespawn, 10 m_supplyPileLimit, 11 each slot's AI personality, 12 each slot's handicap, 13 a 64-bit preorder mask
+	const XferVersion currentVersion = 20;	// 20 m_aodLevel, 19 m_supplyRegrow, 18 m_directStrikeMixed; 5 adds m_peaceTime, 6 m_unitLimit, 7 m_proRules, 8 m_incomeSharing, 9 m_techRespawn, 10 m_supplyPileLimit, 11 each slot's AI personality, 12 each slot's handicap, 13 a 64-bit preorder mask, 14 each slot's AI rating, 15 that rating's "none" as AI_RATING_NONE instead of -1, 16 that rating on Elo, 17 m_dayNight
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -2208,6 +2381,18 @@ void SkirmishGameInfo::xfer( Xfer *xfer )
 		else
 			handicap = HANDICAP_FULL;
 
+		Int rating = m_slot[slot]->getAIRating();
+		if (version >= 14)
+			xfer->xferInt(&rating);
+		else
+			rating = AI_RATING_NONE;
+		// version 14 wrote -1 for "no rating", which reads as a rating of -0.01 now that negatives are legal
+		if (version < 15 && rating < 0)
+			rating = AI_RATING_NONE;
+		// before 16 it was on the 0 to 30 scale
+		if (version < 16 && xfer->getXferMode() == XFER_LOAD)
+			rating = AIRatingFromLegacySlot( rating );
+
 		if( xfer->getXferMode() == XFER_LOAD ) {
 			m_slot[slot]->setState((SlotState)state, name);
 			if (isAccepted) m_slot[slot]->setAccept();
@@ -2223,6 +2408,7 @@ void SkirmishGameInfo::xfer( Xfer *xfer )
 			m_slot[slot]->setPlayerTemplate(playerTemplate);
 			m_slot[slot]->setAIPersonality(persona);
 			m_slot[slot]->setHandicap(handicap);
+			m_slot[slot]->setAIRating(rating);
 		}
 	}
 
@@ -2305,6 +2491,42 @@ void SkirmishGameInfo::xfer( Xfer *xfer )
   else if ( xfer->getXferMode() == XFER_LOAD )
   {
     m_supplyPileLimit = 0;
+  }
+
+  if ( version >= 17 )
+  {
+    xfer->xferBool( &m_dayNight );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_dayNight = FALSE;
+  }
+
+  if ( version >= 18 )
+  {
+    xfer->xferBool( &m_directStrikeMixed );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_directStrikeMixed = FALSE;
+  }
+
+  if ( version >= 19 )
+  {
+    xfer->xferBool( &m_supplyRegrow );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_supplyRegrow = TRUE;
+  }
+
+  if ( version >= 20 )
+  {
+    xfer->xferInt( &m_aodLevel );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_aodLevel = AOD_LEVEL_EASY;
   }
 
 }  // end xfer

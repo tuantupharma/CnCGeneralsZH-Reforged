@@ -36,17 +36,20 @@
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
 #include "Common/ThingFactory.h"
+#include "Common/ThingSort.h"
 #include "Common/ThingTemplate.h"
 #include "Common/Xfer.h"
 #include "Common/XferCRC.h"
 
 #include "GameLogic/AI.h"
+#include "GameLogic/AIIdentity.h"	// AIGENERAL_COUNT, for aiRandomPersona's lean
 #include "GameLogic/Armor.h"
 #include "GameLogic/ArmorSet.h"
 #include "GameLogic/PartitionManager.h"
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/BodyModule.h"
 #include "GameLogic/Module/ContainModule.h"
+#include "GameLogic/Module/RadarCoverageBehavior.h"
 #include "GameLogic/ScriptEngine.h"
 #include "GameLogic/SidesList.h"
 #include "GameLogic/AIPathfind.h"
@@ -381,6 +384,10 @@ struct AIArmourRow
 };
 static std::map<const ThingTemplate*, AIArmourRow> theArmourOfTemplate;
 
+/** Templates AI_prewarmTargetTables has filled the two tables for since AI::reset, one per slot. */
+enum { AI_PREWARMED_SLOTS = 512 };
+static const ThingTemplate *thePrewarmedTemplates[ AI_PREWARMED_SLOTS ];
+
 void AI::init( void )
 {
 	m_nextGroupID = 0;
@@ -422,6 +429,8 @@ void AI::reset( void )
 	m_loadedGroupMembers.clear();	// a load that threw after xferGroups left groups the loop above freed
 	theVariationParents.clear();
 	theArmourOfTemplate.clear();
+	for( Int i = 0; i < AI_PREWARMED_SLOTS; ++i )
+		thePrewarmedTemplates[ i ] = NULL;
 
 	// the mood searches run ahead belong to one match's frames (AIUpdate.cpp)
 	extern void AIUpdate_resetMoodSearches( void );
@@ -701,6 +710,13 @@ public:
 		if (r != ENEMIES)
 			return false;
 
+		// Debris and hulks (EditorSorting DEBRIS) belong to the side that lost them and have a body, so
+		// they passed as enemies, and the pick by time to kill (pickBestTarget) rated a one-health
+		// Overlord barrel above every tank: an Aurora on attack-move chased one round the map at
+		// supersonic speed and bombed it. They are still there to force-fire at.
+		if (objOther->getTemplate()->getEditorSorting() == ES_DEBRIS)
+			return false;
+
 		return true;
 	}
 
@@ -891,6 +907,24 @@ static Bool AI_jobMayNotFill( void )
 	return TRUE;
 }
 
+/** theVariationParents' entry for tmpl, worked out the first time; on the logic thread only. */
+static std::map<const ThingTemplate*, const ThingTemplate*>::iterator AI_variationParent( const ThingTemplate *tmpl )
+{
+	std::map<const ThingTemplate*, const ThingTemplate*>::iterator known = theVariationParents.find( tmpl );
+	if( known == theVariationParents.end() )
+	{
+		const ThingTemplate *parent = NULL;
+		for( const ThingTemplate *t = TheThingFactory->firstTemplate(); t != NULL && parent == NULL; t = t->friend_getNextTemplate() )
+		{
+			const std::vector<AsciiString> &variations = t->getBuildVariations();
+			if( std::find( variations.begin(), variations.end(), tmpl->getName() ) != variations.end() )
+				parent = t;
+		}
+		known = theVariationParents.insert( std::make_pair( tmpl, parent ) ).first;
+	}
+	return known;
+}
+
 /** What a target is worth: ThreatValue where the data sets it, else what its player pays for it. */
 static Int AI_targetValue( const Object *victim )
 {
@@ -906,16 +940,7 @@ static Int AI_targetValue( const Object *victim )
 		if( known == theVariationParents.end() && AI_jobMayNotFill() )
 			return 1;
 		if( known == theVariationParents.end() )
-		{
-			const ThingTemplate *parent = NULL;
-			for( const ThingTemplate *t = TheThingFactory->firstTemplate(); t != NULL && parent == NULL; t = t->friend_getNextTemplate() )
-			{
-				const std::vector<AsciiString> &variations = t->getBuildVariations();
-				if( std::find( variations.begin(), variations.end(), tmpl->getName() ) != variations.end() )
-					parent = t;
-			}
-			known = theVariationParents.insert( std::make_pair( tmpl, parent ) ).first;
-		}
+			known = AI_variationParent( tmpl );
 		if( known->second != NULL )
 		{
 			if( !known->second->hasNameKey() && AI_jobMayNotFill() )
@@ -963,8 +988,24 @@ static const AIArmourRow &AI_armourOf( const ThingTemplate *tmpl )
 	* process asked before, a client tooltip or an earlier match among it. */
 void AI_prewarmTargetTables( const Object *o )
 {
-	AI_armourOf( o->getTemplate() );
-	AI_targetValue( o );
+	/* Everything AI_targetValue may fill for any player's Object of this template is filled here, so
+		 the fill hangs on the template alone, and a template met once since AI::reset is skipped: the walk
+		 asks this of every Object every frame, and two map lookups and a cost apiece were most of it.
+		 Asking per Object filled the variation parent only where that Object's player prices it at
+		 nothing. Where a template lands in this table only decides what gets asked again. */
+	const ThingTemplate *tmpl = o->getTemplate();
+	const ThingTemplate *&seen = thePrewarmedTemplates[ ( (UnsignedInt)( (uintptr_t)tmpl >> 4 ) ) & ( AI_PREWARMED_SLOTS - 1 ) ];
+	if( seen == tmpl )
+		return;
+	AI_armourOf( tmpl );
+	if( tmpl->getThreatValue() <= 0 )
+	{
+		tmpl->getNameKey();
+		const ThingTemplate *parent = AI_variationParent( tmpl )->second;
+		if( parent != NULL )
+			parent->getNameKey();
+	}
+	seen = tmpl;
 }
 
 /** What the unit choosing brings to every candidate: its weapons as they fire now, once per search
@@ -1165,6 +1206,46 @@ static Bool AI_filtersAllow( PartitionFilter **filters, Object *candidate )
 			return false;
 	}
 	return true;
+}
+
+//-----------------------------------------------------------------------------
+/** Turkiye's long guns (AcquiresBeyondVision: the Firtina, the Sakarya, the Alpagu) take what a
+	* Bayraktar or a spotter paints with his laser (RadarCoverageBehavior PaintsTargetOnly) before
+	* anything they would pick for themselves, so a mark gathers the guns' fire: the nearest painted
+	* enemy within range of center (of me when NULL) that both filter lists pass, the lower ObjectID on
+	* a tie.  NULL with none, for any other shooter, and inside a logic job, which it gives up: the list
+	* it reads is built on the heap, which a job may not touch.  A priority set's 0 is never attacked. */
+Object *aiPickPaintedTarget( const Object *me, const Coord3D *center, Real range, PartitionFilter **filters,
+														 PartitionFilter **moreFilters, const AttackPriorityInfo *info )
+{
+	if( !me->getTemplate()->acquiresBeyondVision() )
+		return NULL;
+	if( t_scanJob )
+	{
+		t_scanJob->aborted = TRUE;
+		return NULL;
+	}
+
+	std::vector<Object *> painted;
+	RadarCoverageBehavior::paintedTargets( me->getControllingPlayer(), painted );
+
+	Object *best = NULL;
+	Real bestDistSqr = range * range;
+	for( std::vector<Object *>::const_iterator it = painted.begin(); it != painted.end(); ++it )
+	{
+		// ObjectID ascending, so a strict test keeps the lower id of two at the same distance
+		const Real distSqr = center ? ThePartitionManager->getDistanceSquared( *it, center, FROM_CENTER_2D )
+															  : ThePartitionManager->getDistanceSquared( me, *it, FROM_BOUNDINGSPHERE_2D );
+		if( best ? distSqr >= bestDistSqr : distSqr > bestDistSqr )
+			continue;
+		if( info && info->getPriority( (*it)->getTemplate() ) == 0 )
+			continue;
+		if( !AI_filtersAllow( filters, *it ) || ( moreFilters && !AI_filtersAllow( moreFilters, *it ) ) )
+			continue;
+		best = *it;
+		bestDistSqr = distSqr;
+	}
+	return best;
 }
 
 //-----------------------------------------------------------------------------
@@ -1472,16 +1553,22 @@ Object *AI::findClosestEnemy( const Object *me, Real range, UnsignedInt qualifie
 		 seen (PartitionData::getShroudedStatus), so with UNFOGGED it is asked of exactly the objects it
 		 always was, those the can-attack filter and the line of sight both let through, and only those
 		 two may change places ahead of it. That is the computer players' own case on a random map. The
-		 can-attack filter asks weapons their status, and Weapon::getStatus writes its answer back; the
-		 search asks under a Weapon::StatusPeek, which writes nothing, so which weapons got asked leaves
-		 no trace. */
+		 caller's optional filter is the exception and goes first in both lists: a mood scan's is the
+		 elevated reach or the aircraft's forward arc, a distance or an angle, and 93% of the candidates
+		 of a crowded late game reached the late filters, about half of a sample out of reach, each paying the
+		 weapon questions and the two walks only to decide whether its shroud status got computed. So
+		 an enemy out of reach is no longer asked the shroud query on the scanner's behalf, which can
+		 leave its "ever seen" for that player unset until something else asks (2026-11-25, the owner's
+		 call; old replays may part). The can-attack filter asks weapons their status, and
+		 Weapon::getStatus writes its answer back; the search asks under a Weapon::StatusPeek, which
+		 writes nothing, so which weapons got asked leaves no trace. */
 	const Bool fogFiltered = (qualifiers & UNFOGGED) != 0;
+
+	if (optionalFilter)
+		filters[numFilters++] = optionalFilter;
 
 	if (!fogFiltered)
 	{
-		if (optionalFilter)
-			filters[numFilters++] = optionalFilter;
-
 		if (qualifiers & IGNORE_INSIGNIFICANT_BUILDINGS)
 			filters[numFilters++] = &filterInsignificant;
 
@@ -1502,9 +1589,6 @@ Object *AI::findClosestEnemy( const Object *me, Real range, UnsignedInt qualifie
 			filters[numFilters++] = &filterInsignificant;
 
 		filters[numFilters++] = &filterStealth;
-
-		if (optionalFilter)
-			filters[numFilters++] = optionalFilter;
 	}
 
 	filters[numFilters] = NULL;
@@ -1547,6 +1631,15 @@ Object *AI::findClosestEnemy( const Object *me, Real range, UnsignedInt qualifie
 		// list; the plain nearest search walks rings out from the unit (PartitionManager::getAnyObject)
 		const Bool gathers = scripted || (qualifiers & PREFER_BEST_TARGET) != 0;
 		return ThePartitionManager->getAnyObject(me, range, FROM_BOUNDINGSPHERE_2D, anyFilters, enemyPlayers, gathers);
+	}
+
+	// a long gun takes a laser's mark first (aiPickPaintedTarget); a logic job leaves it to the logic thread
+	{
+		Object *painted = aiPickPaintedTarget(me, NULL, range, filters, NULL, scripted ? info : NULL);
+		if (job && job->aborted)
+			return NULL;
+		if (painted)
+			return painted;
 	}
 
 	if (!scripted)
@@ -1980,19 +2073,47 @@ Real AI::getAdjustedVisionRangeForObject(const Object *object, Int factorsToCons
 	* centre of its own (AIPlayer::doSecondBase); 2nd is how many empty starts it claims, nearest first.
 	* reach is how far a dock may be from home, or from one of those bases, for a supply centre of its own
 	* choosing, and a dock beside one of those bases is not held to the side-of-map test.  Easy founds one
-	* late, at twenty minutes, so it is rare; Medium two from twelve; Hard every empty start from seven.
+	* late, at twenty minutes, so it is rare; Medium two from twelve; Hard three from seven.
+	* Since 2026-11-17 the base out there is a Command Center founded the moment home is full, so 2ndS only
+	* times the war factory -aiknobsoff secondbase keeps; 2nd still caps the count on every rung.  Hard's 2nd
+	* was MAX_PLAYER_COUNT, "every empty start", until the rating read it as a number on a line (the owner,
+	* 2026-11-17): 3 now, so a rating of 1300 claims 2 and 4133 about 8, and no rating claims 48 by arithmetic.
 	*
 	* inc%, 2026-11-02.  The owner: 1.5x on everything a skirmish AI earns by playing, the same on every
 	* rung, in place of the flat double it had, and up to 150 points more while it falls behind its
 	* strongest enemy (AIPlayer::stepIncomeBonus).  Player::earnMoney and earnIncome bank it; the score
 	* screen and its charts count the money before the bonus.
 	*
-	*                      scoutS maxSc decis  cntr  mass   ttk  indiv team infl focus save harv expand guard hoard econ micro  gate  answer massU  bankS  floor payoff upgr    nonc  share backlog push   minPow  siege  beam  strikeE strikeT swDef                     stall  lost retry  stage  spot arty    inflS fireLook word   odds   fireMem  watch watchOdds dodge  2ndS  2nd  reach    inc% */
+	* inc% and bonus, 2026-11-17.  The owner: Easy earns 1.0x and at most 1.25x, Hard 1.5x and at most 2.5x,
+	* and both keep rising with the rating.  inc% is 100 to 150 and bonus, the falling-behind ceiling over it,
+	* 25 to 100, each a rising line (1300 is 125 and 62.5, 4133 about 267 and 275).  This overrides the rule
+	* above the profile that only income may exceed the baseline: an Easy seat now earns less than before.
+	*
+	* pace, 2026-11-17.  EA's StructureSeconds and TeamSeconds were the same on every rung; this factor on the
+	* finished delay is 1 on Hard, so Hard is EA's to the frame, 1.5 on Easy, falling to 1.2 at 1300 and 0.56 at 4133.
+	*
+	* abil, 2026-11-16.  The owner: Hard uses every unit button the rules know, Medium part of them, Easy none
+	* (AIPlayer::doAbilities).  1 is the Missile Defender's and the Sungur's laser lock, a manual shot such as
+	* Jarmen Kell's, an area weapon such as the Comanche's rocket pods fired only where the unit's own target
+	* stands, and the weapon toggles; 2 adds the area weapons anywhere in reach, the walk-up specials (charges,
+	* TNT, hacks, the Maroon Beret's Designate) and the suicides.  A seat at 0 also leaves out of its matchups
+	* every weapon only a button fires, so the build choice moves with it.
+	*
+	* frgn, 2026-11-17.  The owner: Hard takes over an enemy side's tech tree when it can (AIPlayer::
+	* doForeignTech).  1 (Medium) uses what falls into its hands: a dozer of another side, stolen, or an
+	* emptied one crewed, puts that side's Command Center up at home when the bank has its price, and a
+	* captured Command Center trains that dozer and is sold.  The foreign Command Center grows a supply
+	* centre, a barracks and a war factory, and those train into the army out of what is over the bank.
+	* 2 (Hard) goes after them: the hijacker and Jarmen Kell's snipe take a foreign dozer first, Black
+	* Lotus and the capturing infantry weigh an enemy Command Center double, and the capturer takes an enemy
+	* building no gun guards when it scores over the next derrick, worth against the walk.  Easy none.
+	*
+	*                      scoutS maxSc decis  cntr  mass   ttk  indiv team infl focus save harv expand guard hoard econ micro  gate  answer massU  bankS  floor payoff upgr    nonc  share backlog push   minPow  siege  beam  strikeE strikeT swDef                     stall  lost retry  stage  spot arty    inflS fireLook word   odds   fireMem  watch watchOdds dodge  2ndS  2nd  reach    inc% bonus pace abil frgn */
 static const AIDifficultyProfile s_defaultSkillLadder[ AISKILL_COUNT ] =
 {
-	/* Easy      */ { 75.0f, 1,  7.0f,  0.00f, FALSE, 0.00f, FALSE, FALSE, FALSE, FALSE, FALSE, TRUE,  FALSE, FALSE,     0, FALSE, FALSE, FALSE, FALSE, FALSE, 120.0f, 6000, 4.0f, 720.0f, 0.05f, 0.05f,  90.0f, 360.0f, 1500.0f,  80.0f, 0.00f, 0.0f, 2.0f, 3,                        300.0f, 3, 300.0f, FALSE, 1, 1.00f, 4.0f, 3.00f,   0.0f, 0.60f, 10.0f, 16.0f, 1.0f, 3.25f, 1200.0f, 1, 2000.0f, 150 },
-	/* Medium    */ { 45.0f, 1,  3.0f,  0.50f, FALSE, 0.35f, TRUE,  FALSE, FALSE, TRUE,  TRUE,  TRUE,  TRUE,  FALSE,  6000, FALSE, FALSE, FALSE, FALSE, FALSE,  60.0f, 5000, 2.5f, 420.0f, 0.05f, 0.25f,  75.0f, 300.0f, 2000.0f, 120.0f, 1.00f, 2.0f, 1.0f, 6,                        240.0f, 2, 240.0f, TRUE,  1, 0.50f, 2.0f, 1.00f, 150.0f, 0.80f, 20.0f,  6.0f, 1.5f, 1.50f,  720.0f, 2, 2500.0f, 150 },
-	/* Hard      */ { 25.0f, 2,  1.5f,  1.00f, TRUE,  0.50f, TRUE,  TRUE,  TRUE,  TRUE,  TRUE,  TRUE,  TRUE,  TRUE,   4000, TRUE,  TRUE,  TRUE,  TRUE,  FALSE,  30.0f, 4000, 1.5f, 180.0f, 0.05f, 1.00f,  45.0f, 240.0f, 4500.0f, 160.0f, 0.25f, 3.0f, 0.0f, DEFENSES_PER_SUPERWEAPON, 180.0f, 2, 180.0f, TRUE,  2, 0.25f, 1.0f, 0.33f, 300.0f, 1.00f, 40.0f,  2.0f, 2.0f, 0.33f,  420.0f, MAX_PLAYER_COUNT, 4000.0f, 150 }
+	/* Easy      */ { 75.0f, 1,  7.0f,  0.00f, FALSE, 0.00f, FALSE, FALSE, FALSE, FALSE, FALSE, TRUE,  FALSE, FALSE,     0, FALSE, FALSE, FALSE, FALSE, FALSE, 120.0f, 6000, 4.0f, 720.0f, 0.05f, 0.05f,  90.0f, 360.0f, 1500.0f,  80.0f, 0.00f, 0.0f, 2.0f, AI_HARD_DEFENSES_PER_SUPERWEAPON, 300.0f, 3, 300.0f, FALSE, 1, 1.00f, 4.0f, 3.00f,   0.0f, 0.60f, 10.0f, 16.0f, 1.0f, 3.25f, 1200.0f, 1, 2000.0f, 100,  25, 1.5f, 0, 0 },
+	/* Medium    */ { 45.0f, 1,  3.0f,  0.50f, FALSE, 0.35f, TRUE,  FALSE, FALSE, TRUE,  TRUE,  TRUE,  TRUE,  FALSE,  6000, FALSE, FALSE, FALSE, FALSE, FALSE,  60.0f, 5000, 2.5f, 420.0f, 0.05f, 0.25f,  75.0f, 300.0f, 2000.0f, 120.0f, 1.00f, 2.0f, 1.0f, AI_HARD_DEFENSES_PER_SUPERWEAPON, 240.0f, 2, 240.0f, TRUE,  1, 0.50f, 2.0f, 1.00f, 150.0f, 0.80f, 20.0f,  6.0f, 1.5f, 1.50f,  720.0f, 2, 2500.0f, 125,  63, 1.2f, 1, 1 },
+	/* Hard      */ { 25.0f, 2,  1.5f,  1.00f, TRUE,  0.50f, TRUE,  TRUE,  TRUE,  TRUE,  TRUE,  TRUE,  TRUE,  TRUE,   4000, TRUE,  TRUE,  TRUE,  TRUE,  FALSE,  30.0f, 4000, 1.5f, 180.0f, 0.05f, 1.00f,  45.0f, 240.0f, 4500.0f, 160.0f, 0.25f, 3.0f, 0.0f, AI_HARD_DEFENSES_PER_SUPERWEAPON, 180.0f, 2, 180.0f, TRUE,  2, 0.25f, 1.0f, 0.33f, 300.0f, 1.00f, 40.0f,  2.0f, 2.0f, 0.33f,  420.0f, 3, 4000.0f, 150, 100, 1.0f, 2, 2 }
 };
 
 //-------------------------------------------------------------------------------------------------
@@ -2021,7 +2142,7 @@ Real aiRetreatRatio( Real myHealth, Real myPower, Real enemyHealth, Real enemyPo
 	return (ratio > NOT_A_FIGHT) ? NOT_A_FIGHT : ratio;
 }
 
-static Bool gunsReach( Real x, Real y, const Real *guns, Int gunCount, const AIInfluenceMap *map )
+static Bool gunsReach( Real x, Real y, const Real *guns, Int gunCount, const AIInfluenceMap *map, const AIThreatMix &mix )
 {
 	for( Int g = 0; g < gunCount; ++g )
 	{
@@ -2030,7 +2151,39 @@ static Bool gunsReach( Real x, Real y, const Real *guns, Int gunCount, const AII
 		if( gx * gx + gy * gy <= guns[ 3 * g + 2 ] * guns[ 3 * g + 2 ] )
 			return TRUE;
 	}
-	return map != NULL && map->enemyAt( x, y ) > 0.0f;
+	return map != NULL && map->enemyAt( x, y, mix ) > 0.0f;
+}
+
+/** How much can shoot at (x, y): the map read with mix, and one for each gun in guns[] that reaches it.
+	* ponytail: a gun of the list counts one whatever it is, next to the map's threat values in the hundreds;
+	* the list's guns are the fight's and on the map too, and only a list without a map leans on the count */
+static Real threatAt( Real x, Real y, const Real *guns, Int gunCount, const AIInfluenceMap *map, const AIThreatMix &mix )
+{
+	// routeAt: still guns twice and hazards by the share that walks, where the map has those layers
+	Real sum = map != NULL ? map->routeAt( x, y, mix ) : 0.0f;
+	for( Int g = 0; g < gunCount; ++g )
+	{
+		const Real gx = x - guns[ 3 * g ];
+		const Real gy = y - guns[ 3 * g + 1 ];
+		if( gx * gx + gy * gy <= guns[ 3 * g + 2 ] * guns[ 3 * g + 2 ] )
+			sum += 1.0f;
+	}
+	return sum;
+}
+
+/** threatAt summed at about every step along the straight walk from (fromX, fromY) to (toX, toY), evenly spaced,
+	* the end included and the start, where the walker already stands, not. */
+static Real threatAlong( Real fromX, Real fromY, Real toX, Real toY, Real step,
+												 const Real *guns, Int gunCount, const AIInfluenceMap *map, const AIThreatMix &mix )
+{
+	const Real dx = toX - fromX;
+	const Real dy = toY - fromY;
+	const Real length = (Real)sqrt( dx * dx + dy * dy );
+	const Int samples = (Int)(length / step + 0.5f);
+	Real sum = 0.0f;
+	for( Int i = 1; i <= samples; ++i )
+		sum += threatAt( fromX + dx * i / samples, fromY + dy * i / samples, guns, gunCount, map, mix );
+	return sum;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -2038,7 +2191,7 @@ static Bool gunsReach( Real x, Real y, const Real *guns, Int gunCount, const AII
 	* spot no gun reaches with one more step of clear ground past it, that next step included; -1 when it
 	* is not out by maxWalk, or walks off the map (bounds: low x, low y, high x, high y) first. */
 static Real walkOutOfReach( Real fromX, Real fromY, Real dirX, Real dirY, Real maxWalk, Real step,
-														const Real *guns, Int gunCount, const Real *bounds, const AIInfluenceMap *map )
+														const Real *guns, Int gunCount, const Real *bounds, const AIInfluenceMap *map, const AIThreatMix &mix )
 {
 	for( Real along = step; along + step < maxWalk; along += step )
 	{
@@ -2046,8 +2199,8 @@ static Real walkOutOfReach( Real fromX, Real fromY, Real dirX, Real dirY, Real m
 		const Real nextY = fromY + dirY * (along + step);
 		if( nextX < bounds[ 0 ] || nextY < bounds[ 1 ] || nextX > bounds[ 2 ] || nextY > bounds[ 3 ] )
 			return -1.0f;
-		if( !gunsReach( fromX + dirX * along, fromY + dirY * along, guns, gunCount, map ) &&
-				!gunsReach( fromX + dirX * (along + step), fromY + dirY * (along + step), guns, gunCount, map ) )
+		if( !gunsReach( fromX + dirX * along, fromY + dirY * along, guns, gunCount, map, mix ) &&
+				!gunsReach( fromX + dirX * (along + step), fromY + dirY * (along + step), guns, gunCount, map, mix ) )
 			return along + step;
 	}
 	return -1.0f;
@@ -2064,14 +2217,27 @@ static Real walkOutOfReach( Real fromX, Real fromY, Real dirX, Real dirY, Real m
 	* pulled out of a fight there died to a building within fifteen seconds of the order.  A way that walks
 	* off the map (bounds) is no way out; ground the pathfinder cannot stand on is its to move to the
 	* nearest that it can, as with any move.  With a map, every enemy gun on it counts as well as the ones in
-	* guns[]: those are the guns of the fight, and a spot clear of them stood under the next gun over. */
+	* guns[]: those are the guns of the fight, and a spot clear of them stood under the next gun over.
+	*
+	* Of the ways out, the one with the least threat summed along it (threatAlong), and of two within a tenth of
+	* each other the one out more than a step sooner.  Picked by its length alone, the way that got out first
+	* was the way under the enemy's army whenever the army stood nearer than the edge of a lone gun's reach,
+	* and a unit pulled out of a fight drove through the tanks between it and home.  outThreat and roadThreat,
+	* when given, take the chosen way's sum and the road home's (-1 when the road never gets out). */
 //-------------------------------------------------------------------------------------------------
+static const Real ROUTE_THREAT_MARGIN = 0.9f;
+
 Bool aiRetreatFallbackPoint( Real fromX, Real fromY, Real homeX, Real homeY, Real step,
 														 const Real *guns, Int gunCount, const Real *bounds, Real *outX, Real *outY,
-														 const AIInfluenceMap *map )
+														 const AIInfluenceMap *map, const AIThreatMix *mix, Real *outThreat, Real *roadThreat )
 {
+	const AIThreatMix &reads = mix ? *mix : AITHREAT_GROUND_MIX;
 	*outX = homeX;
 	*outY = homeY;
+	if( outThreat )
+		*outThreat = -1.0f;
+	if( roadThreat )
+		*roadThreat = -1.0f;
 	const Real dx = homeX - fromX;
 	const Real dy = homeY - fromY;
 	const Real homeDist = (Real)sqrt( dx * dx + dy * dy );
@@ -2090,20 +2256,95 @@ Bool aiRetreatFallbackPoint( Real fromX, Real fromY, Real homeX, Real homeY, Rea
 	};
 	Int best = -1;
 	Real bestWalk = 0.0f;
+	Real bestThreat = 0.0f;
 	for( Int w = 0; w < 5; ++w )
 	{
-		const Real walk = walkOutOfReach( fromX, fromY, ways[ w ][ 0 ], ways[ w ][ 1 ], homeDist, step, guns, gunCount, bounds, map );
-		if( walk >= 0.0f && (best < 0 || walk + step < bestWalk) )
+		const Real walk = walkOutOfReach( fromX, fromY, ways[ w ][ 0 ], ways[ w ][ 1 ], homeDist, step, guns, gunCount, bounds, map, reads );
+		if( walk < 0.0f )
+			continue;
+		const Real threat = threatAlong( fromX, fromY, fromX + ways[ w ][ 0 ] * walk, fromY + ways[ w ][ 1 ] * walk, step, guns, gunCount, map, reads );
+		if( w == 0 && roadThreat )
+			*roadThreat = threat;
+		const Bool quieter = threat < bestThreat * ROUTE_THREAT_MARGIN;
+		const Bool asQuietAndSooner = threat * ROUTE_THREAT_MARGIN <= bestThreat && walk + step < bestWalk;
+		if( best < 0 || quieter || asQuietAndSooner )
 		{
 			best = w;
 			bestWalk = walk;
+			bestThreat = threat;
 		}
 	}
 	if( best < 0 )
 		return FALSE;
 	*outX = fromX + ways[ best ][ 0 ] * bestWalk;
 	*outY = fromY + ways[ best ][ 1 ] * bestWalk;
+	if( outThreat )
+		*outThreat = bestThreat;
 	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** A waypoint that takes the straight walk from (fromX, fromY) to (toX, toY) round the enemy reach the map
+	* shows on it.  The spots tried stand off the line's hottest point, square to it, DETOUR_REACH_STEPS steps
+	* either side; the one whose two legs sum the least threat (threatAlong, map read with mix) is the waypoint
+	* when that is under DETOUR_WORTH of the straight walk's.  The pathfinder knows nothing of the map, so this
+	* is the whole of the walk going round: a move to the waypoint and on to the end.  FALSE when the line is
+	* clear or nothing round it is that much quieter.  straightThreat and detourThreat take both sums, the
+	* detour's -1 when none was tried. */
+//-------------------------------------------------------------------------------------------------
+static const Real DETOUR_REACH_STEPS[] = { 3.0f, 6.0f, 9.0f, 12.0f };
+static const Real DETOUR_WORTH = 0.5f;
+
+Bool aiDetourWaypoint( Real fromX, Real fromY, Real toX, Real toY, Real step, const Real *bounds,
+											 const AIInfluenceMap *map, const AIThreatMix &mix, Real *wayX, Real *wayY,
+											 Real *straightThreat, Real *detourThreat )
+{
+	*detourThreat = -1.0f;
+	*straightThreat = threatAlong( fromX, fromY, toX, toY, step, NULL, 0, map, mix );
+	const Real dx = toX - fromX;
+	const Real dy = toY - fromY;
+	const Real length = (Real)sqrt( dx * dx + dy * dy );
+	const Int samples = (Int)(length / step + 0.5f);
+	if( *straightThreat <= 0.0f || samples < 2 )
+		return FALSE;
+
+	// the hottest point on the line, the first of equals
+	Int hottest = 1;
+	Real hottestThreat = -1.0f;
+	for( Int i = 1; i <= samples; ++i )
+	{
+		const Real threat = map->routeAt( fromX + dx * i / samples, fromY + dy * i / samples, mix );
+		if( threat > hottestThreat )
+		{
+			hottest = i;
+			hottestThreat = threat;
+		}
+	}
+	const Real hotX = fromX + dx * hottest / samples;
+	const Real hotY = fromY + dy * hottest / samples;
+	const Real sideX = -dy / length;
+	const Real sideY = dx / length;
+
+	Bool found = FALSE;
+	for( Int k = 0; k < (Int)(sizeof( DETOUR_REACH_STEPS ) / sizeof( DETOUR_REACH_STEPS[ 0 ] )); ++k )
+	{
+		for( Int turn = 1; turn >= -1; turn -= 2 )
+		{
+			const Real x = hotX + sideX * turn * DETOUR_REACH_STEPS[ k ] * step;
+			const Real y = hotY + sideY * turn * DETOUR_REACH_STEPS[ k ] * step;
+			if( x < bounds[ 0 ] || y < bounds[ 1 ] || x > bounds[ 2 ] || y > bounds[ 3 ] )
+				continue;
+			const Real threat = threatAlong( fromX, fromY, x, y, step, NULL, 0, map, mix ) + threatAlong( x, y, toX, toY, step, NULL, 0, map, mix );
+			if( !found || threat < *detourThreat )
+			{
+				found = TRUE;
+				*detourThreat = threat;
+				*wayX = x;
+				*wayY = y;
+			}
+		}
+	}
+	return found && *detourThreat < *straightThreat * DETOUR_WORTH;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -2594,6 +2835,55 @@ AIPersonality aiPersonalityFromName( const char *name )
 	return AIPERSONA_NORMAL;
 }
 
+AIPersonality aiPersonalityOffered( AIPersonality persona )
+{
+	switch( persona )
+	{
+		case AIPERSONA_RUSHER: case AIPERSONA_TURTLE: case AIPERSONA_ECONOMIST: case AIPERSONA_INFANTRY:
+		case AIPERSONA_SNEAKY: case AIPERSONA_RANDOM:
+			return persona;
+		case AIPERSONA_ATTACKER: return AIPERSONA_RUSHER;	// the Rusher plays the Attacker's row once its rush is out
+		case AIPERSONA_TECH: return AIPERSONA_TURTLE;			// behind its guns until the superweapon stands
+		case AIPERSONA_RAIDER: return AIPERSONA_SNEAKY;		// around the army, at the soft spots
+		default: return AIPERSONA_NORMAL;		// Air, Armor, Opportunist, Supporter, Counter: Normal's play with a lean
+	}
+}
+
+AIPersonality aiRandomPersona( Int general, Int roll )
+{
+	// percent Rusher, Economist, Turtle, Infantry, Sneaky; each row sums to 100.  The first three keep the
+	// old three-plan lean (Demolitions rushes most, Nuke, Superweapon and Turkiye dig in); Infantry and
+	// Sneaky go where the army has them: the Infantry General and the GLA's rebels, stealth for the Stealth
+	// General and the USA's Pathfinders and Burton, little of either for the Tank General.  Before this a
+	// Random seat drew only the first three; before that any of thirteen alike
+	static const Int LEAN[ AIGENERAL_COUNT ][ 5 ] =
+	{
+		{ 20, 20, 20, 20, 20 },		// none
+		{ 20, 25, 20, 15, 20 },		// USA
+		{ 15, 30, 25, 10, 20 },		// Laser
+		{ 10, 30, 35, 10, 15 },		// Superweapon
+		{ 20, 30, 25, 10, 15 },		// Air Force
+		{ 20, 25, 20, 25, 10 },		// China
+		{ 30, 30, 25,  5, 10 },		// Tank
+		{ 25, 20, 10, 40,  5 },		// Infantry
+		{ 10, 30, 40, 10, 10 },		// Nuke
+		{ 25, 20, 15, 25, 15 },		// GLA
+		{ 25, 20, 20, 25, 10 },		// Toxin
+		{ 40, 15, 10, 20, 15 },		// Demolition
+		{ 20, 20, 10, 20, 30 },		// Stealth
+		{ 15, 25, 40, 10, 10 },		// Turkiye
+	};
+	static const AIPersonality PICK[ 5 ] = { AIPERSONA_RUSHER, AIPERSONA_ECONOMIST, AIPERSONA_TURTLE, AIPERSONA_INFANTRY, AIPERSONA_SNEAKY };
+	const Int *lean = LEAN[ ( general >= 0 && general < AIGENERAL_COUNT ) ? general : AIGENERAL_NONE ];
+	for( Int i = 0; i < 4; ++i )
+	{
+		if( roll < lean[ i ] )
+			return PICK[ i ];
+		roll -= lean[ i ];
+	}
+	return PICK[ 4 ];
+}
+
 //-------------------------------------------------------------------------------------------------
 /** The personalities, one row each in AIPersonality's order.  The buy columns are aiPurchaseScore's
 	* kinds: power, dozer, economy, base, superweapon, defence, army, upgrade, emergency.  The Rusher's
@@ -2711,6 +3001,14 @@ Int aiHoardAdjustedDelay( Int frames, Int money, Int hoardAt )
 		scale = 0.25f;																							// and no faster than four times
 
 	Int out = REAL_TO_INT_CEIL( INT_TO_REAL( frames ) * scale );
+	return (out < 1) ? 1 : out;
+}
+
+Int aiScaledBuildDelay( Int frames, Real scale )
+{
+	if( frames <= 0 || scale == 1.0f )
+		return frames;
+	const Int out = REAL_TO_INT_CEIL( INT_TO_REAL( frames ) * scale );
 	return (out < 1) ? 1 : out;
 }
 
@@ -2876,6 +3174,31 @@ Int aiLeastDefendedLane( const Real *laneFirepower, Int laneCount, Int requested
 	if( requestedExists && laneFirepower[ requestedLane ] <= laneFirepower[ quietest ] )
 		return requestedLane;
 	return quietest;
+}
+
+//-------------------------------------------------------------------------------------------------
+void aiWeighLaneLosses( Real *laneFirepower, const Real *laneLoss, Int laneCount, Real lossWeight )
+{
+	Real fire = 0.0f;
+	Real lost = 0.0f;
+	for( Int i = 0; i < laneCount; ++i )
+	{
+		if( laneFirepower[ i ] < 0.0f )
+			continue;
+		fire += laneFirepower[ i ];
+		if( laneLoss[ i ] > 0.0f )
+			lost += laneLoss[ i ];
+	}
+	if( lossWeight <= 0.0f || lost <= 0.0f )
+		return;
+	for( Int i = 0; i < laneCount; ++i )
+	{
+		if( laneFirepower[ i ] < 0.0f )
+			continue;
+		const Real fireShare = fire > 0.0f ? laneFirepower[ i ] / fire : 0.0f;
+		const Real lossShare = laneLoss[ i ] > 0.0f ? laneLoss[ i ] / lost : 0.0f;
+		laneFirepower[ i ] = fireShare + lossWeight * lossShare;
+	}
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -3048,29 +3371,161 @@ Real aiArmyAdvantage( const Real *myValue, Int myKinds, const Real *theirValue, 
 }
 
 //-------------------------------------------------------------------------------------------------
-const AIDifficultyProfile *AI::getDifficultyProfile( AISkillLevel level ) const
+Real aiRatingClamp( Real rating )
 {
-	if( m_aiData == NULL )
-		return &s_defaultSkillLadder[ AISKILL_BRUTAL ];
-	if( level < 0 || level >= AISKILL_COUNT )
-		level = AISKILL_BRUTAL;				// the baseline; a bad index must not read as a handicap
-	return &m_aiData->m_skill[ level ];
+	if( rating != rating )
+		return AI_RATING_EASY;		// NaN: (Int)floor of it differs between x64 and ARM64
+	return rating < -AI_RATING_LIMIT ? -AI_RATING_LIMIT : ( rating > AI_RATING_LIMIT ? AI_RATING_LIMIT : rating );
+}
+
+Int aiRatingToHundredths( Real rating )
+{
+	return (Int)floor( aiRatingClamp( rating ) * 100.0f + 0.5f );
+}
+
+Real aiRatingFromHundredths( Int hundredths )
+{
+	return aiRatingClamp( INT_TO_REAL( hundredths ) / 100.0f );
+}
+
+Real aiRatingOfLegacy( Real legacy )
+{
+	// multiplied before dividing, so 15 and 30 land on 1300 and 1800 to the bit
+	return aiRatingClamp( AI_RATING_EASY + legacy * ( AI_RATING_HARD - AI_RATING_EASY ) / 30.0f );
+}
+
+Real aiRatingOfLegacySave( Real legacy )
+{
+	static const Int OLD_LEVEL[ 4 ] = { 4500, 6000, 9000, 12000 };		// hundredths, as the slots held them
+	static const Real NEW_LEVEL[ 4 ] = { AI_RATING_BRUTAL, AI_RATING_VICIOUS, AI_RATING_SAVAGE, AI_RATING_INSANE };
+	if( !( legacy > 0.0f && legacy < 1000.0f ) )
+		return aiRatingOfLegacy( legacy );		// NaN and the old guard's ends: no level, and no (Int) of either
+	const Int hundredths = (Int)floor( legacy * 100.0f + 0.5f );
+	for( Int i = 0; i < 4; ++i )
+	{
+		if( hundredths == OLD_LEVEL[ i ] )
+			return NEW_LEVEL[ i ];
+	}
+	return aiRatingOfLegacy( legacy );
+}
+
+Real aiRatingToLegacy( Real rating )
+{
+	return ( rating - AI_RATING_EASY ) * 30.0f / ( AI_RATING_HARD - AI_RATING_EASY );
+}
+
+Real aiRatingOfSkill( AISkillLevel level )
+{
+	switch( level )
+	{
+		case AISKILL_EASY:		return AI_RATING_EASY;
+		case AISKILL_MEDIUM:	return AI_RATING_MEDIUM;
+		default:							return AI_RATING_HARD;	// the baseline; a bad index must not read as a handicap
+	}
+}
+
+AISkillLevel aiSkillOfRating( Real rating )
+{
+	if( rating < 0.5f * ( AI_RATING_EASY + AI_RATING_MEDIUM ) )
+		return AISKILL_EASY;
+	return rating < 0.5f * ( AI_RATING_MEDIUM + AI_RATING_HARD ) ? AISKILL_MEDIUM : AISKILL_BRUTAL;
+}
+
+/** A knob that falls from e at t 0 towards 0: e / (1 + c t), c = e/h - 1, so h at t 1, and e (1 - c t)
+	* below 0, the same slope.  h of 0 is the straight line to it, and 0 past it. */
+static Real fallingCurve( Real e, Real h, Real t )
+{
+	if( h <= 0.0f )
+		return t < 1.0f ? e * ( 1.0f - t ) : 0.0f;
+	const Real c = e / h - 1.0f;
+	return t >= 0.0f ? e / ( 1.0f + c * t ) : e * ( 1.0f - c * t );
+}
+
+/** how fast fallingCurve leaves e at t 0, as a positive number */
+static Real fallingSlope( Real e, Real h )
+{
+	return h <= 0.0f ? e : e * ( e / h - 1.0f );
+}
+
+/** Below t 0, a value of e there rising at slope: e / (1 - slope t / e), towards 0 and never to it. */
+static Real decayBelowZero( Real e, Real slope, Real t )
+{
+	return e > 0.0f ? e / ( 1.0f - slope * t / e ) : 0.0f;
+}
+
+/** e at t 0 and h at t 1 on the curve its direction and share take (AI.h has the forms) */
+static Real knobCurve( Real e, Real h, Real t, Bool share )
+{
+	if( e == h )
+		return e;
+	if( h < e )
+	{
+		if( t >= 0.0f || !share )
+			return fallingCurve( e, h, t );
+		return 1.0f - decayBelowZero( 1.0f - e, fallingSlope( e, h ), t );
+	}
+	if( share )
+		return t >= 0.0f ? 1.0f - fallingCurve( 1.0f - e, 1.0f - h, t ) : decayBelowZero( e, fallingSlope( 1.0f - e, 1.0f - h ), t );
+	return t >= 0.0f ? e * ( 1.0f - t ) + h * t : decayBelowZero( e, h - e, t );
+}
+
+Real aiKnobAt( Real rating, Real easy, Real medium, Real hard, AIKnobForm form )
+{
+	const Real r = aiRatingClamp( rating );
+	// the curve passes through both; a division can land an ulp off, so the ladder's own values
+	if( r == AI_RATING_EASY )
+		return easy;
+	if( r == AI_RATING_HARD )
+		return hard;
+	if( form == AIKNOB_GATED )
+	{
+		if( r < 0.5f * ( AI_RATING_EASY + AI_RATING_MEDIUM ) )
+			return easy;
+		return knobCurve( medium, hard, ( r - AI_RATING_MEDIUM ) / ( AI_RATING_HARD - AI_RATING_MEDIUM ), FALSE );
+	}
+	return knobCurve( easy, hard, ( r - AI_RATING_EASY ) / ( AI_RATING_HARD - AI_RATING_EASY ), form == AIKNOB_SHARE );
+}
+
+static Int roundKnob( Real value )
+{
+	return (Int)floor( value + 0.5f );
+}
+
+Real aiRatingLerp( Real rating, const AIRungReal &knob )
+{
+	return aiKnobAt( rating, knob.m_byRung[ AISKILL_EASY ], knob.m_byRung[ AISKILL_MEDIUM ], knob.m_byRung[ AISKILL_BRUTAL ], knob.m_form );
+}
+
+Int aiRatingLerp( Real rating, const AIRungInt &knob )
+{
+	return roundKnob( aiKnobAt( rating, INT_TO_REAL( knob.m_byRung[ AISKILL_EASY ] ), INT_TO_REAL( knob.m_byRung[ AISKILL_MEDIUM ] ),
+		INT_TO_REAL( knob.m_byRung[ AISKILL_BRUTAL ] ), knob.m_form ) );
 }
 
 //-------------------------------------------------------------------------------------------------
-/** SkillLevel = Brutal ... End, in AI.ini: tuning the ladder without a recompile, which is what
-	* the headless batch runner wants.  Anything the block does not mention keeps its default. */
+/** The curve each knob of the profile is read on (aiKnobAt; AI.h has the forms, rise or fall is E's and
+	* H's).  A share is a fraction that means nothing past 1: CounterCompositionWeight (past 1 aiCounterFit
+	* goes negative), RetreatTtkRatio (past 1 it pulls back from a fight it is winning), the upgrade weight,
+	* SurplusShare and ArtilleryShare.  Gated, Easy's 0 being "off": CashHoardThreshold (0 never hurries)
+	* and BeamSteerSeconds (0 is the retail S curve).  Everything else is open. */
 //-------------------------------------------------------------------------------------------------
-void AI::parseSkillLevel(INI *ini, void *instance, void* /*store*/, const void* /*userData*/)
-{
-	static const FieldParse myFieldParse[] =
+static const AIKnobForm KNOB_OPEN		= AIKNOB_OPEN;
+static const AIKnobForm KNOB_SHARE	= AIKNOB_SHARE;
+static const AIKnobForm KNOB_GATED	= AIKNOB_GATED;
+
+//-------------------------------------------------------------------------------------------------
+/** SkillLevel = Brutal ... End, in AI.ini, field by field; aiRatingProfile walks the same list, so a
+	* field added to the profile and to this table is both tunable and read at a rating, and its userData
+	* is its curve (the parsers ignore it). */
+//-------------------------------------------------------------------------------------------------
+static const FieldParse s_skillLevelFields[] =
 	{
-		{ "ScoutIntervalSeconds",			INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_scoutIntervalSeconds ) },
-		{ "MaxScouts",								INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_maxScouts ) },
-		{ "DecisionIntervalSeconds",	INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_decisionIntervalSeconds ) },
-		{ "CounterCompositionWeight",	INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_counterCompositionWeight ) },
+		{ "ScoutIntervalSeconds",			INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_scoutIntervalSeconds ) },
+		{ "MaxScouts",								INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_maxScouts ) },
+		{ "DecisionIntervalSeconds",	INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_decisionIntervalSeconds ) },
+		{ "CounterCompositionWeight",	INI::parseReal, &KNOB_SHARE, offsetof( AIDifficultyProfile, m_counterCompositionWeight ) },
 		{ "MassBeforeAttacking",			INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_massBeforeAttacking ) },
-		{ "RetreatTtkRatio",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_retreatTtkRatio ) },
+		{ "RetreatTtkRatio",					INI::parseReal, &KNOB_SHARE, offsetof( AIDifficultyProfile, m_retreatTtkRatio ) },
 		{ "RetreatIndividualUnits",		INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_retreatIndividualUnits ) },
 		{ "RetreatTeams",							INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_retreatTeams ) },
 		{ "UseInfluenceMapForAttackLane", INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_useInfluenceMapForAttackLane ) },
@@ -3079,47 +3534,103 @@ void AI::parseSkillLevel(INI *ini, void *instance, void* /*store*/, const void* 
 		{ "AdaptiveHarvesters",				INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_adaptiveHarvesters ) },
 		{ "SelfTriggeredExpansion",		INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_selfTriggeredExpansion ) },
 		{ "DefendExpansions",					INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_defendExpansions ) },
-		{ "CashHoardThreshold",				INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_cashHoardThreshold ) },
+		{ "CashHoardThreshold",				INI::parseInt,  &KNOB_GATED, offsetof( AIDifficultyProfile, m_cashHoardThreshold ) },
 		{ "EconomyBuildings",					INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_economyBuildings ) },
 		{ "TacticalMicro",						INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_tacticalMicro ) },
 		{ "EngageGate",								INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_engageGate ) },
 		{ "AnswerArmy",								INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_answerArmy ) },
 		{ "MassUnit",									INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_massUnit ) },
-		{ "BankTargetSeconds",				INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_bankTargetSeconds ) },
-		{ "BankTargetFloor",					INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_bankTargetFloor ) },
-		{ "UpgradePayoff",						INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_upgradePayoff ) },
-		{ "UpgradeStartSeconds",			INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_upgradeStartSeconds ) },
-		{ "UpgradeNonCombatWeight",		INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_upgradeNonCombatWeight ) },
-		{ "SurplusShare",							INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_surplusShare ) },
-		{ "FactoryBacklogSeconds",		INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_factoryBacklogSeconds ) },
-		{ "FirstPushSeconds",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_firstPushSeconds ) },
-		{ "MinAttackPower",						INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_minAttackPower ) },
-		{ "SiegeTrail",								INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_siegeTrail ) },
-		{ "BeamSteerSeconds",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_beamSteerSeconds ) },
-		{ "StrikeEconomyWeight",			INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_strikeEconomyWeight ) },
-		{ "StrikeThreatWeight",				INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_strikeThreatWeight ) },
-		{ "SuperweaponDefenses",			INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_superweaponDefenses ) },
-		{ "SiteStallSeconds",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_siteStallSeconds ) },
-		{ "SiteBuildersLost",					INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_siteBuildersLost ) },
-		{ "SiteRetrySeconds",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_siteRetrySeconds ) },
+		{ "BankTargetSeconds",				INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_bankTargetSeconds ) },
+		{ "BankTargetFloor",					INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_bankTargetFloor ) },
+		{ "UpgradePayoff",						INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_upgradePayoff ) },
+		{ "UpgradeStartSeconds",			INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_upgradeStartSeconds ) },
+		{ "UpgradeNonCombatWeight",		INI::parseReal, &KNOB_SHARE, offsetof( AIDifficultyProfile, m_upgradeNonCombatWeight ) },
+		{ "SurplusShare",							INI::parseReal, &KNOB_SHARE, offsetof( AIDifficultyProfile, m_surplusShare ) },
+		{ "FactoryBacklogSeconds",		INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_factoryBacklogSeconds ) },
+		{ "FirstPushSeconds",					INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_firstPushSeconds ) },
+		{ "MinAttackPower",						INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_minAttackPower ) },
+		{ "SiegeTrail",								INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_siegeTrail ) },
+		{ "BeamSteerSeconds",					INI::parseReal, &KNOB_GATED, offsetof( AIDifficultyProfile, m_beamSteerSeconds ) },
+		{ "StrikeEconomyWeight",			INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_strikeEconomyWeight ) },
+		{ "StrikeThreatWeight",				INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_strikeThreatWeight ) },
+		{ "SuperweaponDefenses",			INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_superweaponDefenses ) },
+		{ "SiteStallSeconds",					INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_siteStallSeconds ) },
+		{ "SiteBuildersLost",					INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_siteBuildersLost ) },
+		{ "SiteRetrySeconds",					INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_siteRetrySeconds ) },
 		{ "StageDozers",							INI::parseBool, NULL, offsetof( AIDifficultyProfile, m_stageDozers ) },
-		{ "ArtillerySpotters",				INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_artillerySpotters ) },
-		{ "ArtilleryShare",						INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_artilleryShare ) },
-		{ "InfluenceSeconds",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_influenceSeconds ) },
-		{ "FireLookSeconds",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_fireLookSeconds ) },
-		{ "FireWordRadius",						INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_fireWordRadius ) },
-		{ "FireChargeOdds",						INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_fireChargeOdds ) },
-		{ "FireMemorySeconds",				INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_fireMemorySeconds ) },
-		{ "BaseWatchSeconds",					INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_baseWatchSeconds ) },
-		{ "BaseWatchOdds",						INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_baseWatchOdds ) },
-		{ "StrikeDodgeSeconds",				INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_strikeDodgeSeconds ) },
-		{ "SecondBaseSeconds",				INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_secondBaseSeconds ) },
-		{ "SecondBases",							INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_secondBases ) },
-		{ "ExpansionReach",						INI::parseReal, NULL, offsetof( AIDifficultyProfile, m_expansionReach ) },
-		{ "IncomePercent",						INI::parseInt,  NULL, offsetof( AIDifficultyProfile, m_incomePercent ) },
+		{ "ArtillerySpotters",				INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_artillerySpotters ) },
+		{ "ArtilleryShare",						INI::parseReal, &KNOB_SHARE, offsetof( AIDifficultyProfile, m_artilleryShare ) },
+		{ "InfluenceSeconds",					INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_influenceSeconds ) },
+		{ "FireLookSeconds",					INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_fireLookSeconds ) },
+		{ "FireWordRadius",						INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_fireWordRadius ) },
+		{ "FireChargeOdds",						INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_fireChargeOdds ) },
+		{ "FireMemorySeconds",				INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_fireMemorySeconds ) },
+		{ "BaseWatchSeconds",					INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_baseWatchSeconds ) },
+		{ "BaseWatchOdds",						INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_baseWatchOdds ) },
+		{ "StrikeDodgeSeconds",				INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_strikeDodgeSeconds ) },
+		{ "SecondBaseSeconds",				INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_secondBaseSeconds ) },
+		{ "SecondBases",							INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_secondBases ) },
+		{ "ExpansionReach",						INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_expansionReach ) },
+		{ "IncomePercent",						INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_incomePercent ) },
+		{ "IncomeBonusMaxPercent",		INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_incomeBonusMaxPercent ) },
+		{ "BuildDelayScale",					INI::parseReal, &KNOB_OPEN, offsetof( AIDifficultyProfile, m_buildDelayScale ) },
+		{ "UnitAbilities",						INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_unitAbilities ) },
+		{ "ForeignTech",							INI::parseInt,  &KNOB_OPEN, offsetof( AIDifficultyProfile, m_foreignTech ) },
 		{ NULL, NULL, NULL, 0 }
 	};
 
+const FieldParse *aiSkillLevelFields( void )
+{
+	return s_skillLevelFields;
+}
+
+void aiRatingProfile( Real rating, const AIDifficultyProfile ladder[ AISKILL_COUNT ], AIDifficultyProfile *out )
+{
+	// the Bools, and anything the table does not name, are the nearest rung's
+	*out = ladder[ aiSkillOfRating( rating ) ];
+	const char *easy = (const char *)&ladder[ AISKILL_EASY ];
+	const char *medium = (const char *)&ladder[ AISKILL_MEDIUM ];
+	const char *hard = (const char *)&ladder[ AISKILL_BRUTAL ];
+	char *o = (char *)out;
+	for( const FieldParse *field = s_skillLevelFields; field->token != NULL; ++field )
+	{
+		if( field->parse == INI::parseBool )
+			continue;
+		const Int at = field->offset;
+		DEBUG_ASSERTCRASH( field->userData != NULL, ( "aiRatingProfile: SkillLevel field %s has no curve", field->token ) );
+		const AIKnobForm form = field->userData != NULL ? *(const AIKnobForm *)field->userData : AIKNOB_OPEN;
+		if( field->parse == INI::parseReal )
+			*(Real *)( o + at ) = aiKnobAt( rating, *(const Real *)( easy + at ), *(const Real *)( medium + at ), *(const Real *)( hard + at ), form );
+		else if( field->parse == INI::parseInt )
+			*(Int *)( o + at ) = roundKnob( aiKnobAt( rating, INT_TO_REAL( *(const Int *)( easy + at ) ), INT_TO_REAL( *(const Int *)( medium + at ) ),
+				INT_TO_REAL( *(const Int *)( hard + at ) ), form ) );
+		else
+			DEBUG_CRASH(( "aiRatingProfile: SkillLevel field %s has a parser it cannot read at a rating", field->token ));
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+const AIDifficultyProfile *AI::getRatedProfile( Real rating, AIDifficultyProfile *scratch ) const
+{
+	const AIDifficultyProfile *ladder = m_aiData != NULL ? m_aiData->m_skill : s_defaultSkillLadder;
+	const Real r = aiRatingClamp( rating );
+	// Easy and Hard are their rows; Medium's numbers are only where the curves pass at 1300
+	if( r == AI_RATING_EASY )
+		return &ladder[ AISKILL_EASY ];
+	if( r == AI_RATING_HARD )
+		return &ladder[ AISKILL_BRUTAL ];
+	aiRatingProfile( r, ladder, scratch );
+	return scratch;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** SkillLevel = Brutal ... End, in AI.ini: tuning the ladder without a recompile, which is what
+	* the headless batch runner wants.  Anything the block does not mention keeps its default.  Easy
+	* and Brutal are the ends every curve runs through; Medium's numbers are read only by a gated knob
+	* (and its Bools by a rating nearest Medium). */
+//-------------------------------------------------------------------------------------------------
+void AI::parseSkillLevel(INI *ini, void *instance, void* /*store*/, const void* /*userData*/)
+{
 	static const char *names[ AISKILL_COUNT ] =
 		{ "Easy", "Medium", "Brutal" };
 
@@ -3135,7 +3646,7 @@ void AI::parseSkillLevel(INI *ini, void *instance, void* /*store*/, const void* 
 		which = AISKILL_BRUTAL;			// parse it somewhere rather than throw the block on the floor
 	}
 
-	ini->initFromINI( &((TAiData*)instance)->m_skill[ which ], myFieldParse );
+	ini->initFromINI( &((TAiData*)instance)->m_skill[ which ], s_skillLevelFields );
 }
 
 TAiData::TAiData() : 

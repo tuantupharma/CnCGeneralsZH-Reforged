@@ -77,6 +77,7 @@ class W3DVideoBuffer : public VideoBuffer
 
 		TextureClass	*m_texture;
 		SurfaceClass	*m_surface;
+		SurfaceClass	*m_staging;	///< system memory copy the movie is written into when the texture's own lock is short, NULL otherwise
 
 	public:
 
@@ -93,6 +94,7 @@ class W3DVideoBuffer : public VideoBuffer
 
 		static WW3DFormat TypeToW3DFormat( VideoBuffer::Type format );
 		static VideoBuffer::Type W3DFormatToType( WW3DFormat w3dFormat );
+		static UnsignedInt bytesPerPixel( VideoBuffer::Type format );	///< what BinkCopyToBuffer writes per pixel, 0 for a type it does not write
 };
 
 

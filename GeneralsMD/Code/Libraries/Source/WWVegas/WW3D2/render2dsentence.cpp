@@ -84,7 +84,8 @@ Render2DSentenceClass::Render2DSentenceClass (void) :
 	Centered (false),
 	DrawExtents (0, 0, 0, 0),
 	ParseHotKey( false ),
-	useHardWordWrap( false)
+	useHardWordWrap( false),
+	Blank (false)
 {
 	Shader = Render2DClass::Get_Default_Shader ();
 	return ;
@@ -189,6 +190,7 @@ Render2DSentenceClass::Reset_Keeping_Textures (void)
 	Cursor.Set (0, 0);
 	MonoSpaced = false;
 	ParseHotKey = false;
+	Blank = false;
 
 	Release_Pending_Surfaces ();
 	Reset_Sentence_Data ();
@@ -401,6 +403,15 @@ Render2DSentenceClass::Build_Textures (void)
 		SurfaceClass *curr_surface = surface_info.Surface;
 
 		//
+		//	A surface the device refused holds no text and has no size to make a texture of
+		//
+		if (curr_surface->Peek_D3D_Surface () == NULL) {
+			Blank = true;
+			REF_PTR_RELEASE (curr_surface);
+			continue;
+		}
+
+		//
 		//	Get the dimensions of the surface
 		//
 		SurfaceClass::SurfaceDescription desc;
@@ -428,9 +439,14 @@ Render2DSentenceClass::Build_Textures (void)
 		SurfaceClass *texture_surface = new_texture->Get_Surface_Level ();
 
 		//
-		//	Copy the contents of the texture from the surface
+		//	Copy the contents of the texture from the surface.  A lost or removed device makes the
+		//	texture without a D3D texture, and Get_Surface_Level hands back no surface for it.
 		//
-		DX8Wrapper::_Copy_DX8_Rects (curr_surface->Peek_D3D_Surface (), NULL, 0, texture_surface->Peek_D3D_Surface (), NULL);
+		if (texture_surface != NULL) {
+			DX8Wrapper::_Copy_DX8_Rects (curr_surface->Peek_D3D_Surface (), NULL, 0, texture_surface->Peek_D3D_Surface (), NULL);
+		} else {
+			Blank = true;
+		}
 		REF_PTR_RELEASE (texture_surface);
 	
 		//
@@ -563,9 +579,10 @@ Render2DSentenceClass::Draw_Sentence (uint32 color)
 		RectClass uv_rect			= data.UVRect;
 
 		//
-		//	Clip the quad (as necessary)
+		//	Clip the quad (as necessary).  A surface the device refused has no size and gets no
+		//	texture in Build_Textures, so its quad would draw as a solid box in the text colour.
 		//
-		bool add_quad = true;
+		bool add_quad = (desc.Width != 0);
 		if (IsClippedEnabled) {
 			
 			//
@@ -1393,6 +1410,11 @@ FontCharsClass::Get_Char_Spacing (WideChar ch)
 void
 FontCharsClass::Blit_Char (WideChar ch, uint16 *dest_ptr, int dest_stride, int x, int y)
 {
+	//	the sentence's surface was refused and locked to nothing: the letter is missing, not the game
+	if (dest_ptr == NULL) {
+		return;
+	}
+
 	const FontCharsClassCharDataStruct	* data = Get_Char_Data( ch );
 	if ( data != NULL && data->Width != 0 ) {
 

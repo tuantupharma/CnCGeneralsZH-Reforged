@@ -370,6 +370,8 @@ public:
 
 	inline PhysicsBehavior* getPhysics() { return m_physics; }
 	inline const PhysicsBehavior* getPhysics() const { return m_physics; }
+	/// no collide module but the physics (which is one), or none at all: a touch does only what physics makes of it
+	Bool isTouchedOnlyByPhysics() const { return m_collides[0] == NULL || (m_physics != NULL && m_collides[1] == NULL); }
 	void topple( const Coord3D *toppleDirection, Real toppleSpeed, UnsignedInt options );
 
 	UpdateModule* findUpdateModule(NameKeyType key) const { return (UpdateModule*)findModule(key); }
@@ -505,6 +507,7 @@ public:
 	void addSightJammer();		///< an enemy jammer's field took it in: its sight shrinks until the last one lets go
 	void removeSightJammer();	///< a jammer's field let go of it
 	Bool isSightJammed() const { return m_sightJammerCount > 0; }
+	void refreshLook() { unlook(); look(); }	///< look again with what the range is now, for the day and night cycle's sight steps
 
 	// Both of these calls are intended to only be used by TerrainLogic, specifically setActiveBoundary()
 	void friend_prepareForMapBoundaryAdjust(void);
@@ -562,6 +565,7 @@ public:
 
 	Weapon* getWeaponInWeaponSlot(WeaponSlotType wslot) const { return m_weaponSet.getWeaponInWeaponSlot(wslot); }
 	UnsignedInt getWeaponInWeaponSlotCommandSourceMask( WeaponSlotType wSlot ) const { return m_weaponSet.getNthCommandSourceMask( wSlot ); }
+	const WeaponTemplateSet* getCurWeaponTemplateSet() const { return m_weaponSet.getCurWeaponTemplateSet(); }
 
 	// see if this current weapon set's weapons has shared reload times
 	const Bool isReloadTimeShared() const { return m_weaponSet.isSharedReloadTime(); }
@@ -629,6 +633,8 @@ public:
 	Bool setWeaponLock( WeaponSlotType weaponSlot, WeaponLockType lockType ){ return m_weaponSet.setWeaponLock( weaponSlot, lockType ); }
 	void releaseWeaponLock(WeaponLockType lockType){ m_weaponSet.releaseWeaponLock(lockType); }
 	Bool isCurWeaponLocked() const { return m_weaponSet.isCurWeaponLocked(); }
+	WeaponLockType getCurWeaponLockStatus() const { return m_weaponSet.getCurWeaponLockStatus(); }
+	WeaponSlotType getCurWeaponSlot() const { return m_weaponSet.getCurWeaponSlot(); }
 
 	void setArmorSetFlag(ArmorSetType ast);
 	void clearArmorSetFlag(ArmorSetType ast);
@@ -790,6 +796,8 @@ private:
 	Bool					m_reinforcementRetargeted;	///< the one re-issue on arrival has been used
 	Drawable*			m_drawable;									///< drawable (if any) for this object
 	AsciiString		m_name;										///< internal name
+	Coord3D				m_notedPos;									///< position the partition and trigger areas last reacted to (reactToTransformChange)
+	Real					m_notedAngle;								///< orientation the partition last reacted to
 
 	Object *			m_next;
 	Object *			m_prev;

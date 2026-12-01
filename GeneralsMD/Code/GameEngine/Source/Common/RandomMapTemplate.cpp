@@ -39,6 +39,7 @@
 #include <string.h>
 #include <algorithm>
 #include <map>
+#include <new>
 #include <queue>
 #include "Common/RandomMapTemplate.h"
 #include "Common/crc.h"
@@ -75,6 +76,9 @@ const Int SEAM_BAND = 2;
 const Real PAD_INNER = 24.0f, PAD_OUTER = 34.0f;
 const Real SITE_INNER = 7.0f, SITE_OUTER = 12.0f;
 const Real COPY_FADE = 10.0f;			// cells over which a copied pad or crossing fades into the map round it
+const Real COPY_STEEP_DROP = 30.0f;		// bytes between a copy and the ground under it past which the fade closes to a cliff
+const Real COPY_STEEP_EASE = 20.0f;		// bytes over which it closes
+const Real COPY_CLIFF_CELLS = 3.0f;		// cells the closed fade falls over
 const Real PAD_MARGIN = 12.0f;			// a pad's reach past the exemplar's base plateau
 const Real PAD_MOST = 90.0f;			// the furthest a base plateau reaches from its start in the exemplar
 const Real PAD_OPEN = 24.0f;			// the base's reach on open ground
@@ -86,10 +90,15 @@ const Int PAD_CORRIDOR = 28;				// cells between two plateau bases, Twilight Fla
 const Int JOIN_FADE = 16;				// cells of the two bases' summed distance over which a filled way falls back to the ground past it: eight cells aside
 const Real PAD_SITE_LEAST = 20.0f;		// cells a dock or derrick pulled in off the map's edge keeps from its start, past the command centre
 const Real PAD_SHORE = 4.0f;			// cells a pad stays off the exemplar's water
-const Real RAMP_STEEP = 8.0f;			// bytes a cell, the steepest a cut ramp climbs
+const Real PAD_SEAM_WANDER = 10.0f;		// cells the cut between two bases' level ground wanders off the halfway line
+const Real PAD_EDGE_WANDER = 6.0f;		// cells a pad stops short of the exemplar's playable edge, half of the most
+const Real PAD_SEAM_CELLS = 20.0f;		// cells between the wander's lattice points: a bend every twenty or so
+const Real WALL_BYTES = 10.0f;			// bytes of corner span from which a finished cell is a wall (cliffOf): RandomMapGenerator.cpp RMG_STEEP_BYTES
 const Int WIDE_RAMP_HALF = 16;			// cells either side of its walk, a scaled plateau's ramp: Twilight Flame's 22 and the cliffs' growth
 const Int WIDE_RAMP_BLEND = 4;			// cells over which a widened ramp fades into the ground beside it
-const Real WIDE_RAMP_STEEP = 6.0f;		// bytes a cell along a widened ramp, so its corners stay under the cliff span across it too
+// bytes a cell along a widened ramp: at 6 a ramp laid on a diagonal rounded into stripes of 6 and 9 byte
+// cells, which the hillshade drew as a ribbed slab; at 4.5 a diagonal cell spans 6 at most
+const Real WIDE_RAMP_STEEP = 4.5f;
 const Int CROSS_WET = 100;				// water cells in a town's box that put the town on its river
 const Int CROSS_STEP = 8;				// cells between the places tried for a crossing along its river
 const Real CALM_EASE = 20.0f;			// cells over which a river's wander comes back past a crossing
@@ -99,9 +108,12 @@ const Real CROSS_GUARD = 0.3f;			// how far into a pad's fade a crossing may rea
 const Int CROSS_LEAST = 20;				// cells a side, the least of a crossing cut down to fit: a bridge and its banks
 const Int CROSS_CROPS = 6;				// the cuts of a crossing tried, the whole of it first
 const Real CROSS_CROP[CROSS_CROPS] = { 1.0f, 0.75f, 0.55f, 0.4f, 0.3f, 0.2f };
-const Int REPAIR_ROUNDS = 4;
+const Int REPAIR_ROUNDS = 8;			// passes of repairReach: a ramp's edge can wall in the next one's way, which the next pass cuts
 const Real SLOPE_REACH = 100.0f;
 const Int PILE_FLAT = 4;
+const Int FINISH_BASE = 16;				// cells round a start the ground's finish leaves alone (RandomMapGenerator.cpp RMG_SETTLE_BASE)
+const Int FINISH_OBJECT = 5;			// cells round a building a copy carries that the finish leaves alone: the footprint and RMG_SETTLE_OBJECT
+const Int FINISH_ROUNDS = 3;			// times the roads are laid again over repairReach's ramps and what that cuts off is ramped to
 const Int TECH_FLAT = 8;
 const Real MIN_RELIEF = 60.0f;
 
@@ -124,6 +136,14 @@ const Real SEA_FLOOR = 8.0f;
 const Real COAST_WOBBLE = 8.0f;
 const Real CAUSEWAY_CELLS = 12.0f;
 const Real ROAD_CLIMB = 0.5f;
+// RandomMapGenerator.cpp's RMG_ROAD_GENTLE, _STEEP over its step price of 10, _CREST_REACH, _CREST_FREE, _CREST over 10
+const Real ROAD_GENTLE = 2.0f;
+const Real ROAD_STEEP = 0.6f;
+const Int ROAD_CREST_REACH = 6;
+const Real ROAD_CREST_FREE = 2.0f;
+const Real ROAD_CREST = 2.4f;
+const Real ROAD_COST_MOST = 1000.0f;		// units a cell's price is held under
+const Real ROAD_STEEPEST = 9.0f;		// bytes of corner span a road's cells may have: under the 10 that read as a wall
 const Int ROAD_LEAST = 6;
 const Int ROAD_SPACING = 2;
 const Real ROAD_TOLERANCE = 1.5f;
@@ -234,6 +254,17 @@ inline Real fade( Real x )
 	if( x < 0.0f ) x = 0.0f;
 	if( x > 1.0f ) x = 1.0f;
 	return x * x * ( 3.0f - 2.0f * x );
+}
+
+/// Value noise in -1 to 1, a lattice point every `cells` cells, eased between them: a line drawn on it wanders.
+Real valueNoise( Int seed, Real y, Real x, Real cells )
+{
+	const Real fy = y / cells, fx = x / cells;
+	const Int iy = (Int)floorf( fy ), ix = (Int)floorf( fx );
+	const Real ty = fade( fy - iy ), tx = fade( fx - ix );
+	const Real top = hashUnit( seed, ix, iy ) + ( hashUnit( seed, ix + 1, iy ) - hashUnit( seed, ix, iy ) ) * tx;
+	const Real low = hashUnit( seed, ix, iy + 1 ) + ( hashUnit( seed, ix + 1, iy + 1 ) - hashUnit( seed, ix, iy + 1 ) ) * tx;
+	return 2.0f * ( top + ( low - top ) * ty ) - 1.0f;
 }
 
 inline Int clampi( Int v, Int lo, Int hi )
@@ -450,6 +481,24 @@ void reach( const Mask& passable, Int W, Int H, Int start, Mask& seen )
 	}
 }
 
+/** Where a walk from a start begins: the start's cell, or when that cell is no ground (a cliff's grown
+	rim, a deck's edge) the nearest passable one within two cells, the 5x5 the reach checks count a start
+	reached by. When there is none the start's cell comes back, impassable, and the caller asks. */
+Int reachOrigin( const Mask& passable, Int W, Int H, Int start )
+{
+	if( passable[start] )
+		return start;
+	const Int sy = start / W, sx = start % W;
+	Int best = start, bestD = 0x7fffffff;
+	for( Int y = std::max( sy - 2, 0 ); y <= std::min( sy + 2, H - 1 ); y++ )
+		for( Int x = std::max( sx - 2, 0 ); x <= std::min( sx + 2, W - 1 ); x++ )
+		{
+			const Int d = ( y - sy ) * ( y - sy ) + ( x - sx ) * ( x - sx );
+			if( passable[y * W + x] && d < bestD ) { bestD = d; best = y * W + x; }
+		}
+	return best;
+}
+
 /// Each cell's nearest seed's class, four-way steps and no further than reach, else -1: one flood from
 /// every seed at once, the seeds in raster order, and the first to come to a cell keeps it.
 void nearestClass( const Mask& seed, const std::vector<Int>& cls, Int W, Int H, Int reach, std::vector<Int>& out )
@@ -599,7 +648,9 @@ void splitChunks( const std::vector<char>& data, Int pos, Int end, std::vector<C
 		readBytes( data, pos, &c.id, 4 );
 		readBytes( data, pos + 4, &c.version, 2 );
 		Int size = readInt( data, pos + 6 );
-		c.body.resize( size < 0 ? 0 : size );
+		// a size past the bytes is refused before anything is allocated for it
+		readBytes( data, pos + 10, NULL, size );
+		c.body.resize( size );
 		readBytes( data, pos + 10, c.body.empty() ? NULL : &c.body[0], size );
 		out.push_back( c );
 		pos += 10 + size;
@@ -816,7 +867,13 @@ struct SynthMap
 				}
 				Int size = readInt( b, pos );
 				pos += 4;
-				if( W <= 0 || H <= 0 || W > MAP_SIDE_MAX || H > MAP_SIDE_MAX || size != W * H || playX <= 0 || playY <= 0 )
+				if( W <= 0 || H <= 0 || W > MAP_SIDE_MAX || H > MAP_SIDE_MAX || size != W * H || border < 0 || 2 * border >= std::min( W, H ) )
+					return FALSE;
+				// a boundary wider than the grid inside the border is held to it: every loop over the
+				// playable area runs from the border for this many cells
+				playX = std::min( playX, W - 2 * border );
+				playY = std::min( playY, H - 2 * border );
+				if( playX <= 0 || playY <= 0 )
 					return FALSE;
 				readBytes( b, pos, NULL, size );
 				heights.assign( (const UnsignedByte *)&b[pos], (const UnsignedByte *)&b[pos] + size );
@@ -871,6 +928,9 @@ struct SynthMap
 					TexClass t;
 					t.first = readInt( b, pos );
 					t.count = readInt( b, pos + 4 );
+					// a tile index is a short over four: a class past that range owns no tile there is
+					if( t.first < 0 || t.count < 0 || t.first > 0x10000 || t.count > 0x10000 )
+						return FALSE;
 					pos += 16;
 					pos = readAscii( b, pos, &t.name );
 					t.width = (Int)sqrtf( (Real)t.count + 0.5f );
@@ -968,7 +1028,16 @@ struct SynthMap
 		std::stable_sort( numbered.begin(), numbered.end(),
 			[]( const std::pair<Int, YX>& a, const std::pair<Int, YX>& b ) { return a.first < b.first; } );
 		for( size_t i = 0; i < numbered.size(); i++ )
-			starts.push_back( numbered[i].second );
+		{
+			// a start off the grid has no cell to stand on (Levels::init's rounding)
+			const YX& s = numbered[i].second;
+			if( !( s.y + border > -1.0f && s.y + border < (Real)H && s.x + border > -1.0f && s.x + border < (Real)W ) )
+				return FALSE;
+			const Int gy = (Int)( s.y + 0.5f ) + border, gx = (Int)( s.x + 0.5f ) + border;
+			if( gy < 0 || gx < 0 || gy >= H || gx >= W )
+				return FALSE;
+			starts.push_back( s );
+		}
 		return blendVersion != 0 && starts.size() >= 2;
 	}
 
@@ -1711,7 +1780,8 @@ struct Exemplar
 
 	Bool load( const std::vector<char>& data, CivilianTest civilian )
 	{
-		if( !m.load( data ) )
+		// a template with no texture class has nothing to paint a cell with (tileFor reads class 0)
+		if( !m.load( data ) || m.classes.empty() )
 			return FALSE;
 		const Int W = m.W, H = m.H, b = m.border;
 		lv.init( m );
@@ -2097,6 +2167,7 @@ struct Plan
 	std::vector<Int> fixedSource;	///< the exemplar cell a copy put here, -1 for none
 	std::vector<UnsignedByte> fixedTurn;	///< how that copy turned the exemplar, Copy::quarterTurn
 	Field fixedWeight;				///< how much of the cell's height is the copy's
+	std::vector<Int> fixedCopy;		///< which of copies holds it, -1 for none
 	std::vector<UnsignedByte> townDone;	///< the exemplar's towns a crossing already brought
 	std::vector<PlannedTech> tech;
 	Bool hasMesa;
@@ -2112,6 +2183,7 @@ struct Plan
 		fixedSource.assign( cells, -1 );
 		fixedTurn.assign( cells, 0 );
 		fixedWeight.assign( cells, 0.0f );
+		fixedCopy.assign( cells, -1 );
 		hasMesa = FALSE;
 		mesaY = mesaX = 0;
 	}
@@ -2458,13 +2530,32 @@ struct Composer
 			{
 				Real w = copy.weight( y, x, COPY_FADE );
 				Int i = y * W + x;
-				// where two copies meet, the one that holds the cell harder keeps it
-				if( w <= 0.0f || w <= plan.fixedWeight[i] ) continue;
+				// where two copies meet, the one that holds the cell harder keeps it; two pads that hold it alike,
+				// cores over each other, split it by the nearer start, so no seat wins ground by its order. A
+				// crossing laid first keeps its ground from a pad as before.
+				if( w <= 0.0f || w < plan.fixedWeight[i] ) continue;
+				if( w == plan.fixedWeight[i] )
+				{
+					const Int by = plan.fixedCopy[i];
+					if( by < 0 || copy.radius <= 0.0f || plan.copies[by].radius <= 0.0f ) continue;
+					const Copy& other = plan.copies[by];
+					const Real mine = ( y - copy.target.y ) * ( y - copy.target.y ) + ( x - copy.target.x ) * ( x - copy.target.x );
+					const Real theirs = ( y - other.target.y ) * ( y - other.target.y ) + ( x - other.target.x ) * ( x - other.target.x );
+					if( mine >= theirs ) continue;
+				}
 				YX s = copy.toSource( (Real)y, (Real)x );
 				Int o = clampi( roundi( s.y ), 0, SH - 1 ) * SW + clampi( roundi( s.x ), 0, SW - 1 );
 				const Real copied = copy.pivot + copy.lift + ( src.lv.h[o] - copy.pivot ) * copy.heightScale;
-				h[i] = w * copied + ( 1.0f - w ) * h[i];
-				plan.fixedWeight[i] = std::max( plan.fixedWeight[i], w );
+				/* Faded over COPY_FADE cells, a plateau cut where its level ground ran on to the next base
+					stood as a slope of 8 to 15 bytes a cell: walked as open ground and drawn as a wall. Past
+					COPY_STEEP_DROP the fade closes to COPY_CLIFF_CELLS, a cliff like the exemplar's own rims,
+					eased in over the next COPY_STEEP_EASE bytes so neighbouring cells do not jump. */
+				const Real sharp = fade( ( w - 0.5f ) * COPY_FADE / COPY_CLIFF_CELLS + 0.5f );
+				const Real steep = clampr( ( fabsf( copied - h[i] ) - COPY_STEEP_DROP ) / COPY_STEEP_EASE, 0.0f, 1.0f );
+				const Real hw = w + ( sharp - w ) * steep;
+				h[i] = hw * copied + ( 1.0f - hw ) * h[i];
+				plan.fixedWeight[i] = w;
+				plan.fixedCopy[i] = (Int)plan.copies.size();
 				if( w >= 0.5f )
 				{
 					plan.fixedSource[i] = o;
@@ -3431,12 +3522,21 @@ struct Composer
 		}
 		if( anchored ) s0 = std::max( s0, JUNCTION_CLEAR );
 
-		// evenly along it, each moved to the nearest place clear of every site and of the water already there
+		/* Evenly along it outside the crossing's calm stretch, which takes no bridge, each moved to the
+			nearest place clear of every site and of the water already there. Spread over the whole line, a
+			spot that fell in the calm stretch had to be nudged out of it, and the nudge was not always enough
+			(Heartland 3,4,250 and 6,6,360 lost a bridge). */
+		const Real calmHalf = calm ? line.calmReach - CALM_EASE + COPY_FADE + BRIDGE_DECK : 0.0f;
+		const Real calmLo = std::min( std::max( line.calmAt - calmHalf, s0 ), s1 );
+		const Real calmHi = std::min( std::max( line.calmAt + calmHalf, s0 ), s1 );
+		const Real openLength = ( s1 - s0 ) - ( calmHi - calmLo );
 		std::vector<Real> sites;
 		std::vector<const InvBridge *> ours;
 		for( size_t i = 0; i < bridges.size(); i++ )
 		{
-			Real even = s0 + ( i + 1 ) * ( s1 - s0 ) / ( bridges.size() + 1 );
+			Real even = s0 + ( i + 1 ) * openLength / ( bridges.size() + 1 );
+			if( even >= calmLo )
+				even += calmHi - calmLo;
 			Bool placed = FALSE;
 			for( Int n = 0; n <= 24 && !placed; n++ )
 			{
@@ -4050,7 +4150,9 @@ struct Composer
 		}
 		Mask cliff, walk, wetNear, open( W * H );
 		Field rounded( h.size() );
-		for( size_t i = 0; i < h.size(); i++ ) rounded[i] = (Real)roundi( h[i] );
+		// a road keeps off any slope that reads as a wall, not only off the cliffs: up a plateau's rim it
+		// stood across a step its grading could not cut
+		for( size_t i = 0; i < h.size(); i++ ) rounded[i] = (Real)roundi( h[i] ) * CLIFF_SPAN / ( ROAD_STEEPEST * MAP_Z );
 		spanCliff( rounded, W, H, cliff );
 		walkable( cliff, W, H, walk );
 		maskGrow( plan.wet, W, H, 2, wetNear );
@@ -4106,15 +4208,34 @@ struct Composer
 				for( Int x = (Int)nodes[k].x - 2; x <= (Int)nodes[k].x + 2; x++ )
 					if( y >= 0 && x >= 0 && y < H && x < W ) open[y * W + x] = 1;
 
-		// a cell's cost: 1, and half a unit for each byte a cell the ground climbs (np.gradient), in thousandths
+		/* A cell's cost, in thousandths: 1, half a unit for each byte a cell the ground climbs (np.gradient),
+			and a plain map's way's prices for the rest (RandomMapGenerator.cpp roadStepCost, a step there
+			costing 10): the square of each byte a cell past the gentle grade, and each byte the cell stands
+			over the ground ROAD_CREST_REACH cells off both ways along any line through it past the free
+			rise. Priced on the climb alone, a road went straight over any hill lower than its detour. */
 		std::vector<Int> cost( W * H );
+		static const Int theLineY[4] = { 0, 1, 1, -1 }, theLineX[4] = { 1, 0, 1, 1 };
 		for( Int y = 0; y < H; y++ )
 		{
 			for( Int x = 0; x < W; x++ )
 			{
 				Real gy = y == 0 ? h[W + x] - h[x] : y == H - 1 ? h[y * W + x] - h[( y - 1 ) * W + x] : 0.5f * ( h[( y + 1 ) * W + x] - h[( y - 1 ) * W + x] );
 				Real gx = x == 0 ? h[y * W + 1] - h[y * W] : x == W - 1 ? h[y * W + x] - h[y * W + x - 1] : 0.5f * ( h[y * W + x + 1] - h[y * W + x - 1] );
-				cost[y * W + x] = roundi( 1000.0f * ( 1.0f + ROAD_CLIMB * hypotr( gy, gx ) ) );
+				const Real grade = hypotr( gy, gx );
+				const Real past = std::max( grade - ROAD_GENTLE, 0.0f );
+				Real crest = 0.0f;
+				for( Int line = 0; line < 4; line++ )
+				{
+					const Int reach = line < 2 ? ROAD_CREST_REACH : ( ROAD_CREST_REACH * 5 + 3 ) / 7;
+					const Int ay = y + theLineY[line] * reach, ax = x + theLineX[line] * reach;
+					const Int by = y - theLineY[line] * reach, bx = x - theLineX[line] * reach;
+					if( ay < 0 || ax < 0 || ay >= H || ax >= W || by < 0 || bx < 0 || by >= H || bx >= W ) continue;
+					crest = std::max( crest, std::min( h[y * W + x] - h[ay * W + ax], h[y * W + x] - h[by * W + bx] ) );
+				}
+				const Real ridge = std::max( crest - ROAD_CREST_FREE, 0.0f );
+				// held under a thousand units, so a diagonal step's 1414 / 1000 stays inside an Int
+				const Real units = std::min( 1.0f + ROAD_CLIMB * grade + ROAD_STEEP * past * past + ROAD_CREST * ridge, ROAD_COST_MOST );
+				cost[y * W + x] = roundi( 1000.0f * units );
 			}
 		}
 		std::vector<Int> bridgeTo( W * H, -1 );
@@ -5054,15 +5175,22 @@ Bool blendChunk( const Exemplar& src, Int W, Int H, const std::vector<Int>& syMa
 	// the exemplar's shapes, then each turned one the copies need, in the order the cells ask for them
 	std::vector< std::pair< std::string, Int > > shapes = src.shapes;
 	std::map< std::pair<Int, Int>, Int > turned;
-	auto shapeTurned = [&]( Int shape, Int quarterTurn ) -> Int
+	auto shapeTurned = [&]( Int shape, Int quarterTurn, Bool besideDiagonal ) -> Int
 	{
 		if( quarterTurn == 0 ) return shape;
-		std::pair<Int, Int> key( shape, quarterTurn );
+		std::pair<Int, Int> key( shape, quarterTurn | ( besideDiagonal ? 8 : 0 ) );
 		std::map< std::pair<Int, Int>, Int >::const_iterator it = turned.find( key );
 		if( it != turned.end() ) return it->second;
 		char flags[6];
 		memcpy( flags, shapes[shape].first.data(), 6 );
 		blendFlagsFor( turnedCorners( blendCorners( flags ), quarterTurn ), flags );
+		/* A side blend's flip is the cut of the diagonal it shares its cell with, and the renderer reads
+			it on sides alone (WorldHeightMap::getAlphaUVData). An odd quarter turn or a mirror, not both,
+			moves that diagonal onto the other pair of corners (0x1 to 0x2), so the cut turns over with it.
+			A side with no diagonal beside it has no cut to follow and keeps its bit. */
+		const Bool swapsDiagonal = ( ( quarterTurn & 1 ) != 0 ) != ( ( quarterTurn & 4 ) != 0 );
+		if( besideDiagonal && swapsDiagonal && ( flags[BLEND_HORIZONTAL] || flags[BLEND_VERTICAL] ) )
+			flags[BLEND_INVERTED] ^= BLEND_FLIPPED_BIT;
 		std::pair< std::string, Int > wanted( std::string( flags, 6 ), shapes[shape].second );
 		Int index = (Int)( std::find( shapes.begin(), shapes.end(), wanted ) - shapes.begin() );
 		if( index == (Int)shapes.size() ) shapes.push_back( wanted );
@@ -5140,12 +5268,21 @@ Bool blendChunk( const Exemplar& src, Int W, Int H, const std::vector<Int>& syMa
 			}
 			if( loose == 0 )
 			{
+				// whether one of the cell's blends is a diagonal a side beside it takes its cut from
+				Bool diagonal = FALSE;
+				for( Int l = 0; l < 2; l++ )
+				{
+					Int e = entry[l];
+					if( e <= 0 || e >= (Int)src.entries.size() ) continue;
+					const Int c = blendCorners( src.entries[e].flags );
+					diagonal = diagonal || ( c != 0 && c != 0x3 && c != 0x6 && c != 0x9 && c != 0xC );
+				}
 				for( Int l = 0; l < 2; l++ )
 				{
 					Int e = entry[l];
 					if( e <= 0 || e >= (Int)src.entries.size() ) continue;
 					tiles[l][i] = src.tileFor( src.blendClass[e], y, x );
-					shapeOf[l][i] = shapeTurned( src.blendShape[e], turns[i] );
+					shapeOf[l][i] = shapeTurned( src.blendShape[e], turns[i], diagonal );
 				}
 				continue;
 			}
@@ -5371,13 +5508,13 @@ void writePreview( const Exemplar& src, const SynthMap& skm, const std::vector<I
 	}
 	const Int W = skm.W;
 	Real cellsPerPixel = (Real)skm.playable / pixels;
+	// bottom-up, the first row the map's lowest y, the way WorldBuilder wrote every shipped preview
 	for( Int row = 0; row < pixels; row++ )
 	{
-		Int py = pixels - 1 - row;
 		for( Int column = 0; column < pixels; column++ )
 		{
 			Int x = std::min( (Int)( column * cellsPerPixel ) + skm.border, skm.W - 2 );
-			Int y = std::min( (Int)( py * cellsPerPixel ) + skm.border, skm.H - 2 );
+			Int y = std::min( (Int)( row * cellsPerPixel ) + skm.border, skm.H - 2 );
 			Int i = y * W + x;
 			Real rgb[3] = { colours[cls[i]][0], colours[cls[i]][1], colours[cls[i]][2] };
 			// light from the north-west, so the relief reads
@@ -5441,9 +5578,14 @@ void levelDisc( std::vector<Int>& h, Int W, Int H, Int cy, Int cx, Int radius )
 				h[y * W + x] = level;
 }
 
+/** The finished map's cliffs, the cells the file's cliff bits mark impassable and the texture paints as
+	rock: a span past the engine's cliff rule, and a span of WALL_BYTES or more that the rule would leave
+	open. A shipped map paints such a slope impassable by hand; computed from the span alone it was a
+	cell that looked a wall and that tanks drove down. */
 void cliffOf( const std::vector<Int>& h, Int W, Int H, Mask& out )
 {
 	Field f( h.begin(), h.end() );
+	for( size_t i = 0; i < f.size(); i++ ) f[i] *= CLIFF_SPAN / ( ( WALL_BYTES - 0.5f ) * MAP_Z );
 	spanCliff( f, W, H, out );
 }
 
@@ -5459,10 +5601,26 @@ void baseRegions( const Exemplar& src, std::vector<Field>& regions, std::vector<
 	const Int SW = src.m.W, SH = src.m.H;
 	const std::vector<Int>& ys = src.lv.startY;
 	const std::vector<Int>& xs = src.lv.startX;
-	Mask wet, shore;
+	Mask wet, shore, edgeBand( SW * SH, 0 );
 	src.m.waterGrid( src.m.water, wet );
 	maskGrow( wet, SW, SH, (Int)PAD_SHORE, shore );
+	/* No pad reaches into the border: a shipped map's border is its edge cells drawn out, and copied
+		round a start it stood as a slab of stripes beside the base (Desert Fury, Cairo Commandos). The
+		pad stops short of the playable edge by a wandering margin, or a base by the exemplar's edge
+		was cut off along a ruled line. The margin only trims the region once it is measured: grown
+		round it, it changed the rim count that tells a plateau from a hollow and the reach the pads are
+		scaled by, and the river test's map came out with a fifth of its river. */
+	const Int sb = src.m.border;
+	for( Int y = 0; y < SH; y++ )
+		for( Int x = 0; x < SW; x++ )
+		{
+			const Int toEdge = std::min( std::min( y - sb, sb + src.m.playY - 1 - y ), std::min( x - sb, sb + src.m.playX - 1 - x ) );
+			if( (Real)toEdge < PAD_EDGE_WANDER * ( 1.0f + valueNoise( 7907, (Real)y, (Real)x, PAD_SEAM_CELLS ) ) )
+				edgeBand[y * SW + x] = 1;
+		}
 	const Int out = (Int)( PAD_MARGIN + COPY_FADE );
+	const Int FAR = 0x3fffffff;
+	std::vector<Int> chamfer( SW * SH );
 	std::vector<Int> queue, steps( SW * SH );
 	std::vector<Real> ring, below;
 	for( size_t t = 0; t < ys.size(); t++ )
@@ -5498,11 +5656,51 @@ void baseRegions( const Exemplar& src, std::vector<Field>& regions, std::vector<
 						}
 					}
 					plateau = most == PAD_MOST && fallingRim >= PAD_CLIFF * ( fallingRim + otherRim );
+					/* The margin and the fade past the level ground, out to `out` cells by a 3-4 chamfer
+						(joinPlateaus' distance): counted in eight-way steps it grew a square round every
+						corner, and the copy's fade drew it as a box with straight walls. */
+					for( Int i = 0; i < SW * SH; i++ ) chamfer[i] = steps[i] == 0 ? 0 : FAR;
+					for( Int sweep = 0; sweep < 2; sweep++ )
+					{
+						for( Int y = 0; y < SH; y++ )
+							for( Int x = 0; x < SW; x++ )
+							{
+								const Int i = y * SW + x;
+								if( shore[i] ) continue;
+								Int v = chamfer[i];
+								if( x > 0 ) v = std::min( v, chamfer[i - 1] + 3 );
+								if( y > 0 )
+								{
+									v = std::min( v, chamfer[i - SW] + 3 );
+									if( x > 0 ) v = std::min( v, chamfer[i - SW - 1] + 4 );
+									if( x + 1 < SW ) v = std::min( v, chamfer[i - SW + 1] + 4 );
+								}
+								chamfer[i] = v;
+							}
+						for( Int y = SH - 1; y >= 0; y-- )
+							for( Int x = SW - 1; x >= 0; x-- )
+							{
+								const Int i = y * SW + x;
+								if( shore[i] ) continue;
+								Int v = chamfer[i];
+								if( x + 1 < SW ) v = std::min( v, chamfer[i + 1] + 3 );
+								if( y + 1 < SH )
+								{
+									v = std::min( v, chamfer[i + SW] + 3 );
+									if( x + 1 < SW ) v = std::min( v, chamfer[i + SW + 1] + 4 );
+									if( x > 0 ) v = std::min( v, chamfer[i + SW - 1] + 4 );
+								}
+								chamfer[i] = v;
+							}
+					}
+					for( Int i = 0; i < SW * SH; i++ )
+						if( steps[i] != 0 && chamfer[i] <= 3 * out )
+							steps[i] = std::max( ( chamfer[i] + 1 ) / 3, 1 );
+					continue;
 				}
 				for( size_t head = 0; head < queue.size(); head++ )
 				{
 					Int i = queue[head], y = i / SW, x = i % SW;
-					if( pass == 1 && steps[i] >= out ) continue;
 					for( Int dy = -1; dy <= 1; dy++ )
 						for( Int dx = -1; dx <= 1; dx++ )
 						{
@@ -5513,8 +5711,17 @@ void baseRegions( const Exemplar& src, std::vector<Field>& regions, std::vector<
 								if( ( dx != 0 && dy != 0 ) || fabsf( src.lv.h[n] - level ) > PLATEAU_TOLERANCE ) continue;
 								Real mine = hypotr( (Real)( ny - ys[t] ), (Real)( nx - xs[t] ) );
 								Bool nearest = mine <= most;
+								/* Nearer this start than any other, give or take a wander: the line halfway
+									between two starts is straight, and a plateau cut along it was a ruled wall.
+									The wander is the pair's own and changes sign with the side, so the two bases
+									still share the ground between them without a gap or an overlap. */
 								for( size_t o = 0; o < ys.size() && nearest; o++ )
-									nearest = o == t || mine <= hypotr( (Real)( ny - ys[o] ), (Real)( nx - xs[o] ) );
+								{
+									if( o == t ) continue;
+									const Int pair = (Int)std::min( t, o ) * 64 + (Int)std::max( t, o );
+									const Real wander = PAD_SEAM_WANDER * valueNoise( 7919 + pair, (Real)ny, (Real)nx, PAD_SEAM_CELLS );
+									nearest = mine - hypotr( (Real)( ny - ys[o] ), (Real)( nx - xs[o] ) ) <= ( t < o ? wander : -wander );
+								}
 								if( !nearest ) continue;
 								steps[n] = 0;
 							}
@@ -5546,6 +5753,8 @@ void baseRegions( const Exemplar& src, std::vector<Field>& regions, std::vector<
 			region[i] = fade( ( out - steps[i] ) / COPY_FADE );
 			if( region[i] >= 0.5f )
 				reach = std::max( reach, hypotr( (Real)( i / SW - ys[t] ), (Real)( i % SW - xs[t] ) ) );
+			if( edgeBand[i] )
+				region[i] = 0.0f;
 		}
 		regions.push_back( region );
 		reaches.push_back( reach );
@@ -5727,28 +5936,51 @@ Bool padSite( const Exemplar& src, const Copy& pad, Real sy, Real sx, const Synt
 	return TRUE;
 }
 
+/** Whether a pad brings the exemplar's dock (kind 0) or derrick (kind 1) number k, and where: padSite
+	takes it and it is one of the share nearest the pad's start, share being what every pad brings
+	(carryMoney). padSite pulls back or drops a different few on each pad, by how near the map's edge
+	its start stands, and one seat with a derrick more than the next is not a fair map. */
+Bool padMoney( const Exemplar& src, const Copy& pad, Int kind, size_t k, Int share, const SynthMap& skm, YX& at )
+{
+	const Int sb = src.m.border;
+	const std::vector<YX>& theirs = kind == 0 ? src.m.supplies : src.m.derricks;
+	if( k >= theirs.size() || !padSite( src, pad, theirs[k].y + sb, theirs[k].x + sb, skm, at ) )
+		return FALSE;
+	const Real mine = ( at.y - pad.target.y ) * ( at.y - pad.target.y ) + ( at.x - pad.target.x ) * ( at.x - pad.target.x );
+	Int nearer = 0;
+	for( size_t j = 0; j < theirs.size() && nearer < share; j++ )
+	{
+		YX other;
+		if( j == k || !padSite( src, pad, theirs[j].y + sb, theirs[j].x + sb, skm, other ) ) continue;
+		const Real d = ( other.y - pad.target.y ) * ( other.y - pad.target.y ) + ( other.x - pad.target.x ) * ( other.x - pad.target.x );
+		nearer += d < mine || ( d == mine && j < k );
+	}
+	return nearer < share;
+}
+
 /** The docks and derricks: the skeleton's off the pads, the exemplar's the pads carry. A kind some pad
 	brings none of onto the map, Twilight Flame's derricks out in its bowl or an open base's docks past
 	its reach, keeps the skeleton's under every pad instead, so no seat loses its home dock or its
-	derricks to the copy; one pad short decides for all, so the seats stay alike. The skeleton's kept
+	derricks to the copy; one pad short decides for all, so the seats stay alike. Otherwise every pad
+	brings as many of a kind as the pad that brings fewest, share[kind] (padMoney). The skeleton's kept
 	under a pad are listed in levelled for a flat disc on the copied ground. */
-void carryMoney( const Exemplar& src, const std::vector<Copy>& pads, SynthMap& skm, Bool fellBack[2], std::vector<YX>& levelled )
+void carryMoney( const Exemplar& src, const std::vector<Copy>& pads, SynthMap& skm, Bool fellBack[2], Int share[2], std::vector<YX>& levelled )
 {
 	const Int b = skm.border, sb = src.m.border;
 	std::vector<YX> *mine[2] = { &skm.supplies, &skm.derricks };
 	const std::vector<YX> *theirs[2] = { &src.m.supplies, &src.m.derricks };
 	for( Int kind = 0; kind < 2; kind++ )
 	{
-		Bool every = !pads.empty();
 		YX at;
-		for( size_t c = 0; c < pads.size() && every; c++ )
+		share[kind] = pads.empty() ? 0 : (Int)theirs[kind]->size();
+		for( size_t c = 0; c < pads.size() && share[kind] > 0; c++ )
 		{
-			Bool any = FALSE;
-			for( size_t k = 0; k < theirs[kind]->size() && !any; k++ )
-				any = padSite( src, pads[c], ( *theirs[kind] )[k].y + sb, ( *theirs[kind] )[k].x + sb, skm, at );
-			every = any;
+			Int brought = 0;
+			for( size_t k = 0; k < theirs[kind]->size(); k++ )
+				brought += padSite( src, pads[c], ( *theirs[kind] )[k].y + sb, ( *theirs[kind] )[k].x + sb, skm, at );
+			share[kind] = std::min( share[kind], brought );
 		}
-		fellBack[kind] = !every;
+		fellBack[kind] = share[kind] == 0;
 		std::vector<YX> kept;
 		for( size_t k = 0; k < mine[kind]->size(); k++ )
 		{
@@ -5760,16 +5992,50 @@ void carryMoney( const Exemplar& src, const std::vector<Copy>& pads, SynthMap& s
 			if( covered && fellBack[kind] ) levelled.push_back( yx( p.y + b, p.x + b ) );
 		}
 		for( size_t c = 0; c < pads.size() && !fellBack[kind]; c++ )
-		{
 			for( size_t k = 0; k < theirs[kind]->size(); k++ )
-			{
-				const YX& p = ( *theirs[kind] )[k];
-				if( padSite( src, pads[c], p.y + sb, p.x + sb, skm, at ) )
+				if( padMoney( src, pads[c], kind, k, share[kind], skm, at ) )
 					kept.push_back( yx( at.y - b, at.x - b ) );
-			}
-		}
 		mine[kind]->swap( kept );
 	}
+}
+
+/** The water as the map will draw it on these heights: a cell is wet under the surface of a planned
+	area whose outline holds its centre, or of plan.wet's own level. plan.wet alone missed the edge of
+	a river's outline, and a ford repairReach laid across Eastern Everglades' river stopped half way,
+	at the edge of plan.wet, short of a bank still under the drawn water. surface is the highest water
+	over each cell, -1 where there is none. */
+void waterNow( const Plan& plan, const std::vector<Int>& heights, Int W, Int H, Mask& wet, Field& surface )
+{
+	surface.assign( W * H, -1.0f );
+	for( Int i = 0; i < W * H; i++ )
+		if( plan.wet[i] ) surface[i] = plan.level[i];
+	std::vector<Real> crossings;
+	for( size_t a = 0; a < plan.water.size(); a++ )
+	{
+		const std::vector<YX>& p = plan.water[a].points;
+		if( p.size() < 3 ) continue;
+		Real lo = 1.0e9f, hi = -1.0e9f;
+		for( size_t k = 0; k < p.size(); k++ ) { lo = std::min( lo, p[k].y ); hi = std::max( hi, p[k].y ); }
+		for( Int cy = std::max( 0, (Int)lo ); cy < std::min( H, (Int)hi + 1 ); cy++ )
+		{
+			const Real py = cy + 0.5f;
+			crossings.clear();
+			for( size_t k = 0; k < p.size(); k++ )
+			{
+				const YX& a1 = p[( k + p.size() - 1 ) % p.size()];
+				const YX& a2 = p[k];
+				if( ( a1.y > py ) != ( a2.y > py ) )
+					crossings.push_back( a1.x + ( py - a1.y ) * ( a2.x - a1.x ) / ( a2.y - a1.y ) );
+			}
+			std::sort( crossings.begin(), crossings.end() );
+			for( size_t k = 0; k + 1 < crossings.size(); k += 2 )
+				for( Int cx = std::max( 0, (Int)ceilf( crossings[k] - 0.5f ) ); cx <= std::min( W - 1, (Int)floorf( crossings[k + 1] - 0.5f ) ); cx++ )
+					surface[cy * W + cx] = std::max( surface[cy * W + cx], plan.water[a].surface );
+		}
+	}
+	wet.assign( W * H, 0 );
+	for( Int i = 0; i < W * H; i++ )
+		wet[i] = (Real)heights[i] < surface[i];
 }
 
 /** A plateau copied smaller keeps its ramps' climb but not their width, and an army queues at the
@@ -5777,12 +6043,15 @@ void carryMoney( const Exemplar& src, const std::vector<Copy>& pads, SynthMap& s
 	base opens onto the basin along far more. Every way down off a plateau is widened to
 	WIDE_RAMP_HALF either side of its walk, each cell beside it at the height of the walk where it
 	passes: the ramp's own climb, as wide as the exemplar's. The ways down are the first cells a walk from the start reaches halfway
-	down, a ramp's width apart; each walk runs on from there to the ground. */
+	down, a ramp's width apart; each walk runs on from there to the ground. The walks go where the engine
+	walks, not by cliffOf: an exemplar's ramp at 12 bytes a cell is a wall to the finished map, and found
+	by that rule no plateau had a way down to widen, and repairReach ran a causeway at the plateau's
+	height across the basin to the next one instead. */
 void widenRamps( std::vector<Int>& heights, Int W, Int H, Int border, const Plan& plan, const std::vector<Copy>& pads, Real ground )
 {
 	const Int EXIT_APART = 4 * WIDE_RAMP_HALF, MOST_EXITS = 4;
 	Mask cliff, walk;
-	cliffOf( heights, W, H, cliff );
+	spanCliff( Field( heights.begin(), heights.end() ), W, H, cliff );
 	walkable( cliff, W, H, walk );
 	std::vector<Int> previous( W * H ), path, seen( W * H, 0 );
 	Field want( W * H ), weight( W * H );
@@ -5828,11 +6097,22 @@ void widenRamps( std::vector<Int>& heights, Int W, Int H, Int border, const Plan
 		// a straight ramp from the plateau's rim to the foot, its climb no steeper than WIDE_RAMP_STEEP
 		auto layRamp = [&]( Int rim, Int base )
 		{
-			const Real high = (Real)heights[rim], low = (Real)heights[base];
+			const Real high = (Real)heights[rim];
 			const Real cy = 0.5f * ( rim / W + base / W ), cx = 0.5f * ( rim % W + base % W );
 			const Real span = hypotr( (Real)( base / W - rim / W ), (Real)( base % W - rim % W ) );
 			if( span < 1.0f ) return;
 			const Real uy = ( base / W - rim / W ) / span, ux = ( base % W - rim % W ) / span;
+			/* The foot meets the ground across the ramp's width, not the bottom of the ditch its walk ended
+				in: a foot laid at a crater's floor on Scorched Earth dug a trench forty cells wide and 37
+				bytes deep across the flat beyond it, a wall the finish's keep then held. */
+			std::vector<Real> across;
+			for( Int t = -WIDE_RAMP_HALF; t <= WIDE_RAMP_HALF; t++ )
+			{
+				const Int y = clampi( roundi( base / W + ux * t ), 0, H - 1 ), x = clampi( roundi( base % W - uy * t ), 0, W - 1 );
+				across.push_back( (Real)heights[y * W + x] );
+			}
+			const Real low = std::max( (Real)heights[base], medianOf( across ) );
+			if( low > high - PLATEAU_TOLERANCE ) return;
 			const Real reach = 0.5f * std::max( span, ( high - low ) / WIDE_RAMP_STEEP );
 			const Int box = (Int)( reach + out ) + 1;
 			for( Int y = std::max( (Int)cy - box, 0 ); y <= std::min( (Int)cy + box, H - 1 ); y++ )
@@ -5910,15 +6190,25 @@ void widenRamps( std::vector<Int>& heights, Int W, Int H, Int border, const Plan
 }
 
 /** Where a start, dock, derrick or tech building is cut off from the first start, a ramp along the
-	cheapest way to the ground that start reaches: through a cliff at a price, never through water nor
-	the border, which the pathfinder does not walk. Returns the ramps cut. */
+	cheapest way to the ground that start reaches: through a cliff at a price, never through the border,
+	which the pathfinder does not walk. Water costs far more than a cliff and is crossed only where
+	nothing else reaches, by a ford at the banks' height: Eastern Everglades and Victory Valley left a
+	dock in a river's bend with no bridge to it. The way runs on into the reached ground until it is
+	long enough to climb at RAMP_GRADE a step: a ledge 40 bytes under the plateau beside it took a ramp
+	of eight cells, 11 bytes a cell across its diagonal, a wall again under the cliff rule. RAMP_GRADE is
+	under half the wall, since a way four ways round climbs it in both directions on a diagonal. Returns
+	the ramps cut. */
 Int repairReach( std::vector<Int>& heights, Int W, Int H, const Plan& plan, const Mask& decks, const Mask& play, Int firstStart,
 	const std::vector<YX>& targets )
 {
-	const Int RAMP_HALF = 4, RAMP_BLEND = 3, CLIFF_COST = 6;
+	const Int RAMP_HALF = 4, RAMP_BLEND = 3, CLIFF_COST = 6, WET_COST = 40, RAMP_GRADE = 3;
+	// bytes of water a ford is laid through; Fortress Avalanche's high lake outline lay 55 over the ground
+	// beside a dock, and the ford stood up a tower at the lake's height
+	const Real FORD_DEEPEST = 20.0f;
 	Int cut = 0;
 	Mask cliff, walk, passable( W * H ), wet( W * H ), reached;
-	std::vector<Int> cost( W * H ), previous( W * H );
+	Field surface;
+	std::vector<Int> cost( W * H ), previous( W * H ), steps( W * H );
 	Bool stale = TRUE;
 	for( Int round = 0; round < REPAIR_ROUNDS; round++ )
 	{
@@ -5929,12 +6219,17 @@ Int repairReach( std::vector<Int>& heights, Int W, Int H, const Plan& plan, cons
 			{
 				cliffOf( heights, W, H, cliff );
 				walkable( cliff, W, H, walk );
+				waterNow( plan, heights, W, H, wet, surface );
 				for( Int i = 0; i < W * H; i++ )
 				{
-					wet[i] = plan.wet[i] && heights[i] < plan.level[i] && !decks[i];
+					wet[i] = wet[i] && !decks[i];
 					passable[i] = ( ( walk[i] && !wet[i] ) || decks[i] ) && play[i];
 				}
-				reach( passable, W, H, firstStart, reached );
+				const Int origin = reachOrigin( passable, W, H, firstStart );
+				// a first start standing on no ground reaches nothing but itself, and every ramp would be cut to it
+				if( !passable[origin] )
+					return cut;
+				reach( passable, W, H, origin, reached );
 				stale = FALSE;
 			}
 			Int ty = clampi( (Int)targets[k].y, 0, H - 1 ), tx = clampi( (Int)targets[k].x, 0, W - 1 );
@@ -5947,9 +6242,10 @@ Int repairReach( std::vector<Int>& heights, Int W, Int H, const Plan& plan, cons
 			// Dijkstra from the target to the nearest reached cell
 			std::fill( cost.begin(), cost.end(), 0x7fffffff );
 			std::priority_queue< std::pair<Int, Int>, std::vector< std::pair<Int, Int> >, std::greater< std::pair<Int, Int> > > open;
-			Int from = ty * W + tx, end = -1;
+			Int from = ty * W + tx, end = -1, nearest = -1;
 			cost[from] = 0;
 			previous[from] = -1;
+			steps[from] = 0;
 			open.push( std::make_pair( 0, from ) );
 			while( !open.empty() && end < 0 )
 			{
@@ -5957,51 +6253,70 @@ Int repairReach( std::vector<Int>& heights, Int W, Int H, const Plan& plan, cons
 				open.pop();
 				Int i = top.second;
 				if( top.first > cost[i] ) continue;
-				if( reached[i] ) { end = i; break; }
+				if( reached[i] && nearest < 0 ) nearest = i;
+				if( reached[i] && abs( heights[i] - heights[from] ) <= RAMP_GRADE * steps[i] ) { end = i; break; }
 				Int x = i % W, y = i / W;
 				const Int n[4] = { x + 1 < W ? i + 1 : -1, x > 0 ? i - 1 : -1, y + 1 < H ? i + W : -1, y > 0 ? i - W : -1 };
 				for( Int j = 0; j < 4; j++ )
 				{
-					if( n[j] < 0 || wet[n[j]] || !play[n[j]] ) continue;
-					Int step = top.first + ( passable[n[j]] ? 1 : CLIFF_COST );
+					if( n[j] < 0 || !play[n[j]] || ( wet[n[j]] && surface[n[j]] - heights[n[j]] > FORD_DEEPEST ) ) continue;
+					Int step = top.first + ( passable[n[j]] ? 1 : wet[n[j]] ? WET_COST : CLIFF_COST );
 					if( step >= cost[n[j]] ) continue;
 					cost[n[j]] = step;
 					previous[n[j]] = i;
+					steps[n[j]] = steps[i] + 1;
 					open.push( std::make_pair( step, n[j] ) );
 				}
 			}
+			// the reached ground the way came to first, where none farther on lies low enough for the grade
+			if( end < 0 ) end = nearest;
 			if( end < 0 ) continue;
 			std::vector<Int> path;
 			for( Int i = end; i >= 0; i = previous[i] ) path.push_back( i );
-			Int first = -1, last = -1;
-			for( Int p = 0; p < (Int)path.size(); p++ )
-				if( !passable[path[p]] ) { if( first < 0 ) first = p; last = p; }
-			if( first < 0 ) continue;
-			// long enough that the climb stays under RAMP_STEEP a cell
-			Int lo = first, hi = last;
-			while( ( lo > 0 || hi + 1 < (Int)path.size() ) &&
-				( hi - lo ) * RAMP_STEEP < abs( heights[path[hi]] - heights[path[lo]] ) + RAMP_STEEP )
-			{
-				if( lo > 0 ) lo--;
-				if( hi + 1 < (Int)path.size() ) hi++;
-			}
-			Real low = (Real)heights[path[lo]], high = (Real)heights[path[hi]];
+			/* A ramp over each run of wall along the way, between the ground either side of it. One ramp from
+				the first wall to the last laid a plateau-to-plateau way level across the basin between: a
+				causeway at the plateaus' height with a cliff down both its sides. */
 			Field want( W * H, -1.0f ), weight( W * H, 0.0f );
-			for( Int p = lo; p <= hi; p++ )
+			Bool laid = FALSE;
+			for( Int first = 0; first < (Int)path.size(); first++ )
 			{
-				Real level = low + ( high - low ) * ( p - lo ) / std::max( hi - lo, 1 );
-				Int py = path[p] / W, px = path[p] % W;
-				for( Int y = std::max( py - RAMP_HALF - RAMP_BLEND, 0 ); y <= std::min( py + RAMP_HALF + RAMP_BLEND, H - 1 ); y++ )
-					for( Int x = std::max( px - RAMP_HALF - RAMP_BLEND, 0 ); x <= std::min( px + RAMP_HALF + RAMP_BLEND, W - 1 ); x++ )
-					{
-						Real w = fade( ( RAMP_HALF + RAMP_BLEND - hypotr( (Real)( y - py ), (Real)( x - px ) ) ) / RAMP_BLEND );
-						Int i = y * W + x;
-						if( w > weight[i] ) { weight[i] = w; want[i] = level; }
-					}
+				if( passable[path[first]] ) continue;
+				Int last = first;
+				while( last + 1 < (Int)path.size() && !passable[path[last + 1]] ) last++;
+				// from dry bank to dry bank, and long enough that the climb stays under RAMP_GRADE a cell
+				Int lo = first, hi = last;
+				while( lo > 0 && wet[path[lo]] ) lo--;
+				while( hi + 1 < (Int)path.size() && wet[path[hi]] ) hi++;
+				while( ( lo > 0 || hi + 1 < (Int)path.size() ) &&
+					( hi - lo ) * RAMP_GRADE < abs( heights[path[hi]] - heights[path[lo]] ) + RAMP_GRADE )
+				{
+					if( lo > 0 ) lo--;
+					if( hi + 1 < (Int)path.size() ) hi++;
+				}
+				Real low = (Real)heights[path[lo]], high = (Real)heights[path[hi]];
+				for( Int p = lo; p <= hi; p++ )
+				{
+					Real level = low + ( high - low ) * ( p - lo ) / std::max( hi - lo, 1 );
+					Int py = path[p] / W, px = path[p] % W;
+					for( Int y = std::max( py - RAMP_HALF - RAMP_BLEND, 0 ); y <= std::min( py + RAMP_HALF + RAMP_BLEND, H - 1 ); y++ )
+						for( Int x = std::max( px - RAMP_HALF - RAMP_BLEND, 0 ); x <= std::min( px + RAMP_HALF + RAMP_BLEND, W - 1 ); x++ )
+						{
+							Real w = fade( ( RAMP_HALF + RAMP_BLEND - hypotr( (Real)( y - py ), (Real)( x - px ) ) ) / RAMP_BLEND );
+							Int i = y * W + x;
+							if( w > weight[i] ) { weight[i] = w; want[i] = level; }
+						}
+				}
+				laid = TRUE;
+				first = last;
 			}
+			if( !laid ) continue;
 			for( Int i = 0; i < W * H; i++ )
-				if( weight[i] > 0.0f )
-					heights[i] = clampi( roundi( weight[i] * want[i] + ( 1.0f - weight[i] ) * heights[i] ), 0, 255 );
+			{
+				if( weight[i] <= 0.0f ) continue;
+				// a ford stands clear of its water even where a marsh's banks lie under the surface
+				const Real level = weight[i] >= 1.0f && surface[i] >= 0.0f ? std::max( want[i], surface[i] + 1.0f ) : want[i];
+				heights[i] = clampi( roundi( weight[i] * level + ( 1.0f - weight[i] ) * heights[i] ), 0, 255 );
+			}
 			cut++;
 			fixedAny = TRUE;
 			stale = TRUE;
@@ -6034,12 +6349,18 @@ Real rmgJoinShare( Int pairLeast, Int sum )
 /** The exemplar, unpacked the way the map loader unpacks it. */
 static Bool unpackExemplar( const std::vector<char>& exemplarBytes, std::vector<char>& raw )
 {
+	if( exemplarBytes.empty() )
+		return FALSE;
 	if( !CompressionManager::isDataCompressed( &exemplarBytes[0], (Int)exemplarBytes.size() ) )
 	{
 		raw = exemplarBytes;
 		return TRUE;
 	}
+	// the packed header's size is the file's word: none, or more than a map of the largest side could
+	// hold with all its chunks, is refused before anything is allocated for it
 	Int size = CompressionManager::getUncompressedSize( &exemplarBytes[0], (Int)exemplarBytes.size() );
+	if( size <= 0 || size > 64 * MAP_SIDE_MAX * MAP_SIDE_MAX )
+		return FALSE;
 	raw.resize( size );
 	std::vector<char> packed( exemplarBytes );
 	return CompressionManager::decompressData( &packed[0], (Int)packed.size(), &raw[0], size ) == size;
@@ -6050,15 +6371,17 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	RMGTemplateReport *report )
 {
 	mapBytes.clear();
-	UnsignedInt callersFPMode = getFPMode();
-	setFPMode();
+	// the caller's rounding mode comes back on every way out, a throw included
+	struct FPModeGuard
+	{
+		UnsignedInt callers;
+		FPModeGuard() : callers( getFPMode() ) { setFPMode(); }
+		~FPModeGuard() { restoreFPMode( callers ); }
+	} fpMode;
 
 	std::vector<char> raw;
 	if( !unpackExemplar( exemplarBytes, raw ) )
-	{
-		restoreFPMode( callersFPMode );
 		return FALSE;
-	}
 
 	// the template is a file off the disk: bytes that end early refuse it rather than read past it
 	Exemplar src;
@@ -6072,10 +6395,13 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		DEBUG_LOG(( "random map: the template '%s' ends at byte %d of a chunk, %d wanted at %d\n",
 			clamped.m_template.str(), fault.size, fault.count, fault.pos ));
 	}
+	catch( const std::bad_alloc& )
+	{
+		DEBUG_LOG(( "random map: the template '%s' asks for more memory than there is\n", clamped.m_template.str() ));
+	}
 	if( !loaded )
 	{
 		DEBUG_LOG(( "random map: the template '%s' is not a skirmish map this reader knows\n", clamped.m_template.str() ));
-		restoreFPMode( callersFPMode );
 		return FALSE;
 	}
 
@@ -6084,10 +6410,7 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	rmgBuildSkeleton( clamped, skeletonBytes );
 	SynthMap skm;
 	if( !skm.load( skeletonBytes ) )
-	{
-		restoreFPMode( callersFPMode );
 		return FALSE;
-	}
 	Levels skel;
 	skel.init( skm );
 	const Int W = skm.W, H = skm.H, b = skm.border;
@@ -6101,8 +6424,9 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	std::vector<Copy> basePads;
 	planPads( src, skel, W, H, seed, regions, reaches, edges, raised, basePads );
 	Bool moneyFellBack[2];
+	Int moneyShare[2];
 	std::vector<YX> levelledMoney;
-	carryMoney( src, basePads, skm, moneyFellBack, levelledMoney );
+	carryMoney( src, basePads, skm, moneyFellBack, moneyShare, levelledMoney );
 
 	// the exemplar's large features first, then what of the skeleton keeps its own height
 	Composer composer( src, skm, skel, seed, basePads );
@@ -6252,6 +6576,7 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		return FALSE;
 	};
 	std::vector<Chunk> kept, piles;
+	std::vector<size_t> startChunks;	// the seats' waypoints in kept, which the snapping leaves on their pads
 	for( size_t k = 0; k < skm.things.size(); k++ )
 	{
 		const MapThing&t = skm.things[k];
@@ -6262,11 +6587,14 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		const Int kind = moneyKind( t.name );
 		if( !t.waypointID && underCopy( t.y + b, t.x + b, kind >= 0 && moneyFellBack[kind] ) )
 			continue;
+		if( t.waypointID && t.waypointName.startsWith( "Player_" ) && t.waypointName.endsWith( "_Start" ) )
+			startChunks.push_back( kept.size() );
 		( t.name == "SupplyPileSmall" ? piles : kept ).push_back( chunk );
 	}
 	// the objects that came out of the skeleton, for the snapping below: a waypoint or a pile by its template
 	Mask levelWet( W * H ), decks( W * H, 0 ), lines( W * H, 0 );
-	for( Int i = 0; i < W * H; i++ ) levelWet[i] = plan.wet[i] && heights[i] < plan.level[i];
+	Field surfaceNow;
+	waterNow( plan, heights, W, H, levelWet, surfaceNow );
 	for( size_t k = 0; k < plan.bridges.size(); k++ )
 		lineCells( plan.bridges[k].a, plan.bridges[k].z, W, H, lines );
 	maskGrow( lines, W, H, 1, decks );
@@ -6275,7 +6603,7 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	// the border is no ground: the pathfinder keeps to the playable area
 	for( Int i = 0; i < W * H; i++ ) passable[i] = ( ( walk[i] && !levelWet[i] ) || decks[i] ) && f.play[i];
 	const Int firstStart = (Int)f.starts[0].y * W + (Int)f.starts[0].x;
-	reach( passable, W, H, firstStart, reached );
+	reach( passable, W, H, reachOrigin( passable, W, H, firstStart ), reached );
 	for( Int i = 0; i < W * H; i++ ) openGround[i] = passable[i] && reached[i] && !plan.keepout[i] && !levelWet[i];
 
 	// the piles: where the exemplar keeps its own on high ground, a pair halfway to the next seat and a
@@ -6356,56 +6684,165 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		added.push_back( one );
 	}
 
-	// every start, dock, derrick and tech building the first start cannot walk to gets a ramp
-	std::vector<YX> mustReach( f.starts );
-	for( size_t s = 0; s < skm.supplies.size(); s++ ) mustReach.push_back( yx( skm.supplies[s].y + b, skm.supplies[s].x + b ) );
-	for( size_t s = 0; s < skm.derricks.size(); s++ ) mustReach.push_back( yx( skm.derricks[s].y + b, skm.derricks[s].x + b ) );
-	for( size_t s = 0; s < plan.tech.size(); s++ ) mustReach.push_back( yx( (Real)plan.tech[s].y, (Real)plan.tech[s].x ) );
-	const Int ramps = repairReach( heights, W, H, plan, decks, f.play, firstStart, mustReach );
-
-	// a waypoint or a pile the water, a new cliff or a pocket now holds goes to the nearest ground the starts share
-	cliffOf( heights, W, H, cliff );
-	walkable( cliff, W, H, walk );
-	for( Int i = 0; i < W * H; i++ ) levelWet[i] = plan.wet[i] && heights[i] < plan.level[i];
-	for( Int i = 0; i < W * H; i++ ) passable[i] = ( ( walk[i] && !levelWet[i] ) || decks[i] ) && f.play[i];
-	Mask ground, wetClear;
-	reach( passable, W, H, firstStart, ground );
-	maskGrow( levelWet, W, H, 3, wetClear );
-	for( Int i = 0; i < W * H; i++ ) ground[i] = ground[i] && !wetClear[i] && !decks[i];
-	Int snapped = 0;
-	for( size_t k = 0; k < kept.size(); k++ )
+	/* The plain map's finish (rmgFinishTemplateGround): the roads laid at a road's grade, cut through a
+		crest they top, and no walkable cell left spanning the 10 to 15 bytes that read as a wall. A shipped
+		map paints its walls impassable whatever their slope, and the new map's cliffs come from the heights
+		alone, so an exemplar wall copied at 12 bytes a cell was a slope tanks drove down. Such a cell
+		steepens into a cliff where its source was painted one, and eases under the band elsewhere. The
+		bases' own level, the towns, the bridges' ends, the buildings on the pads, the money and tech and
+		the water's edge keep their ground. */
+	std::vector< std::vector<Int> > roadCells;
+	std::vector<char> finishKeep( W * H, 0 ), walls( W * H, 0 );
 	{
-		Chunk& c = kept[k];
-		AsciiString name;
-		readAscii( c.body, 20, &name );
-		if( !( name == "*Waypoints/Waypoint" ) && !( name == "SupplyPileSmall" ) )
-			continue;
-		Int cy = (Int)( readReal( c.body, 4 ) / MAP_XY ) + b, cx = (Int)( readReal( c.body, 0 ) / MAP_XY ) + b;
-		cy = clampi( cy, 0, H - 1 );
-		cx = clampi( cx, 0, W - 1 );
-		if( ground[cy * W + cx] )
-			continue;
-		Int best = -1, bestD = 0x7fffffff;
-		for( Int r = 1; r < std::max( W, H ) && ( best < 0 || bestD > r * r ); r++ )
+		for( size_t k = 0; k < plan.roads.size(); k++ )
 		{
-			for( Int y = cy - r; y <= cy + r; y++ )
+			const std::vector<YX>& points = plan.roads[k].points;
+			std::vector<Int> cells;
+			for( size_t p = 0; p + 1 < points.size(); p++ )
 			{
-				if( y < 0 || y >= H ) continue;
-				const Bool edgeRow = y == cy - r || y == cy + r;
-				for( Int x = cx - r; x <= cx + r; x += edgeRow ? 1 : 2 * r )
+				const Real dy = points[p + 1].y - points[p].y, dx = points[p + 1].x - points[p].x;
+				const Int steps = (Int)( 2.0f * hypotr( dy, dx ) ) + 1;
+				for( Int s = 0; s <= steps; s++ )
 				{
-					if( x < 0 || x >= W || !ground[y * W + x] ) continue;
-					Int d = ( y - cy ) * ( y - cy ) + ( x - cx ) * ( x - cx );
-					if( d < bestD ) { bestD = d; best = y * W + x; }
+					const Int cy = clampi( roundi( points[p].y + dy * s / steps ), 0, H - 1 );
+					const Int cx = clampi( roundi( points[p].x + dx * s / steps ), 0, W - 1 );
+					if( cells.empty() || cells.back() != cy * W + cx )
+						cells.push_back( cy * W + cx );
 				}
 			}
+			if( cells.size() >= 2 )
+				roadCells.push_back( cells );
 		}
-		if( best < 0 ) continue;
-		Real wx = ( best % W - b + 0.5f ) * MAP_XY, wy = ( best / W - b + 0.5f ) * MAP_XY;
-		memcpy( &c.body[0], &wx, 4 );
-		memcpy( &c.body[4], &wy, 4 );
-		snapped++;
+		Mask wetNow( W * H ), shoreNow, deckNear;
+		waterNow( plan, heights, W, H, wetNow, surfaceNow );
+		maskGrow( wetNow, W, H, 2, shoreNow );
+		maskGrow( decks, W, H, 3, deckNear );
+		auto keepDisc = [&]( Real cy, Real cx, Int r )
+		{
+			for( Int y = std::max( roundi( cy ) - r, 0 ); y <= std::min( roundi( cy ) + r, H - 1 ); y++ )
+				for( Int x = std::max( roundi( cx ) - r, 0 ); x <= std::min( roundi( cx ) + r, W - 1 ); x++ )
+					finishKeep[y * W + x] = 1;
+		};
+		for( Int i = 0; i < W * H; i++ )
+		{
+			if( deckNear[i] ) finishKeep[i] = 1;
+			if( shoreNow[i] ) finishKeep[i] = 2;
+			walls[i] = src.m.cliff[syMap[i] * SW + sxMap[i]];
+		}
+		for( size_t s = 0; s < plan.stamps.size(); s++ )
+			for( Int y = plan.stamps[s].ty; y < plan.stamps[s].ty + plan.stamps[s].rows; y++ )
+				for( Int x = plan.stamps[s].tx; x < plan.stamps[s].tx + plan.stamps[s].cols; x++ )
+					finishKeep[y * W + x] = 1;
+		/* A pad's ground is finished like any other, only what it carries keeps its own: kept whole, a
+			copied base held every wall and ramp stripe it brought, and a road across it kept its 13 byte
+			steps. The buildings stand where the copy puts them below, each on the ground it stood on. */
+		for( size_t c = 0; c < plan.copies.size(); c++ )
+			for( size_t k = 0; k < src.m.things.size(); k++ )
+			{
+				const MapThing& t = src.m.things[k];
+				if( t.waypointID || ( t.flags & ( FLAG_ROAD_FLAGS | FLAG_BRIDGE_FLAGS ) ) || ( civilian && !civilian( t.name.str() ) ) )
+					continue;
+				if( !plan.copies[c].carries( t.y + src.m.border, t.x + src.m.border ) )
+					continue;
+				const YX at = plan.copies[c].toTarget( t.y + src.m.border, t.x + src.m.border );
+				keepDisc( at.y, at.x, FINISH_OBJECT );
+			}
+		// a base's own level and a rim, as a plain map keeps it (RMG_SETTLE_BASE): the outcrops further out on a
+		// copied base are ground like any other
+		for( size_t s = 0; s < f.starts.size(); s++ ) keepDisc( f.starts[s].y, f.starts[s].x, FINISH_BASE );
+		for( size_t k = 0; k < plan.tech.size(); k++ ) keepDisc( (Real)plan.tech[k].y, (Real)plan.tech[k].x, TECH_FLAT + 3 );
+		for( size_t k = 0; k < pileSites.size(); k++ ) keepDisc( pileSites[k].y, pileSites[k].x, PILE_FLAT + 3 );
+		for( size_t k = 0; k < levelledMoney.size(); k++ ) keepDisc( levelledMoney[k].y, levelledMoney[k].x, PILE_FLAT + 3 );
+		for( size_t s = 0; s < skm.supplies.size(); s++ ) keepDisc( skm.supplies[s].y + b, skm.supplies[s].x + b, (Int)SITE_INNER );
+		for( size_t s = 0; s < skm.derricks.size(); s++ ) keepDisc( skm.derricks[s].y + b, skm.derricks[s].x + b, (Int)SITE_INNER );
+		rmgFinishTemplateGround( skm.playable, heights, W, H, roadCells, finishKeep, walls, TRUE );
 	}
+
+	/* Every start, dock, derrick and tech building the first start cannot walk to gets a ramp. A ramp
+		cut across a road leaves its side wall on the road, 43 bytes a cell on Tournament City, so the
+		roads are laid at their grade again over the ramps and whatever that walls off is cut to again. */
+	// the money at the cell the report's cut-off check reads it at, or a site reached two cells off one way is cut two cells off the other
+	std::vector<YX> mustReach( f.starts );
+	for( size_t s = 0; s < skm.supplies.size(); s++ )
+		mustReach.push_back( yx( (Real)( (Int)( skm.supplies[s].y + 0.5f ) + b ), (Real)( (Int)( skm.supplies[s].x + 0.5f ) + b ) ) );
+	for( size_t s = 0; s < skm.derricks.size(); s++ )
+		mustReach.push_back( yx( (Real)( (Int)( skm.derricks[s].y + 0.5f ) + b ), (Real)( (Int)( skm.derricks[s].x + 0.5f ) + b ) ) );
+	for( size_t s = 0; s < plan.tech.size(); s++ ) mustReach.push_back( yx( (Real)plan.tech[s].y, (Real)plan.tech[s].x ) );
+	Int ramps = repairReach( heights, W, H, plan, decks, f.play, firstStart, mustReach );
+	for( Int round = 0, added = ramps; round < FINISH_ROUNDS && added > 0; round++ )
+	{
+		rmgFinishTemplateGround( skm.playable, heights, W, H, roadCells, finishKeep, walls, FALSE );
+		added = repairReach( heights, W, H, plan, decks, f.play, firstStart, mustReach );
+		ramps += added;
+	}
+
+	/* A waypoint or a pile the water, a new cliff or a pocket now holds goes to the nearest ground the
+		starts share. The piles go first, each levelled where it lands, then the waypoints on the ground
+		that leaves. A seat's start stays on its pad: repairReach and the report count it reached by the
+		cells round it, and the pads, the reach and the cut-off check all still name its old spot. A first
+		start on no ground shares nothing with the others, and then nothing moves rather than all onto it. */
+	Mask ground, wetClear;
+	Bool anchored = FALSE;
+	auto findGround = [&]()
+	{
+		cliffOf( heights, W, H, cliff );
+		walkable( cliff, W, H, walk );
+		waterNow( plan, heights, W, H, levelWet, surfaceNow );
+		for( Int i = 0; i < W * H; i++ ) passable[i] = ( ( walk[i] && !levelWet[i] ) || decks[i] ) && f.play[i];
+		const Int origin = reachOrigin( passable, W, H, firstStart );
+		anchored = passable[origin] != 0;
+		reach( passable, W, H, origin, ground );
+		maskGrow( levelWet, W, H, 3, wetClear );
+		for( Int i = 0; i < W * H; i++ ) ground[i] = ground[i] && !wetClear[i] && !decks[i];
+	};
+	auto snapAll = [&]( Bool pilesPass ) -> Int
+	{
+		Int moved = 0;
+		for( size_t k = 0; k < kept.size() && anchored; k++ )
+		{
+			Chunk& c = kept[k];
+			AsciiString name;
+			readAscii( c.body, 20, &name );
+			if( pilesPass ? !( name == "SupplyPileSmall" ) : !( name == "*Waypoints/Waypoint" ) )
+				continue;
+			if( std::find( startChunks.begin(), startChunks.end(), k ) != startChunks.end() )
+				continue;
+			Int cy = (Int)( readReal( c.body, 4 ) / MAP_XY ) + b, cx = (Int)( readReal( c.body, 0 ) / MAP_XY ) + b;
+			cy = clampi( cy, 0, H - 1 );
+			cx = clampi( cx, 0, W - 1 );
+			if( ground[cy * W + cx] )
+				continue;
+			Int best = -1, bestD = 0x7fffffff;
+			for( Int r = 1; r < std::max( W, H ) && ( best < 0 || bestD > r * r ); r++ )
+			{
+				for( Int y = cy - r; y <= cy + r; y++ )
+				{
+					if( y < 0 || y >= H ) continue;
+					const Bool edgeRow = y == cy - r || y == cy + r;
+					for( Int x = cx - r; x <= cx + r; x += edgeRow ? 1 : 2 * r )
+					{
+						if( x < 0 || x >= W || !ground[y * W + x] ) continue;
+						Int d = ( y - cy ) * ( y - cy ) + ( x - cx ) * ( x - cx );
+						if( d < bestD ) { bestD = d; best = y * W + x; }
+					}
+				}
+			}
+			if( best < 0 ) continue;
+			Real wx = ( best % W - b + 0.5f ) * MAP_XY, wy = ( best / W - b + 0.5f ) * MAP_XY;
+			memcpy( &c.body[0], &wx, 4 );
+			memcpy( &c.body[4], &wy, 4 );
+			// the disc levelled for the pile where it stood is no use where it stands now
+			if( pilesPass )
+				levelDisc( heights, W, H, best / W, best % W, PILE_FLAT );
+			moved++;
+		}
+		return moved;
+	};
+	findGround();
+	Int snapped = snapAll( TRUE );
+	if( snapped > 0 )
+		findGround();
+	snapped += snapAll( FALSE );
 
 	// the exemplar's scenery wherever its cell landed off the pads, the kept slopes, the features' edges and the water
 	std::vector<YX> taken( pileSites );
@@ -6529,8 +6966,42 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		}
 	}
 
+	/* Money a pad brings beside the share every seat gets (padSite's other tech) is not in the list
+		repairReach ramps to, and a derrick on Lone Eagle and Green Pastures stood on a ledge no start
+		walks to. Such money stays off the map, read as the report reads the rest: any cell two round it. */
+	Mask walkTo;
+	reach( passable, W, H, reachOrigin( passable, W, H, firstStart ), walkTo );
+	auto walksTo = [&]( const YX& at ) -> Bool
+	{
+		for( Int y = (Int)at.y - 2; y <= (Int)at.y + 2; y++ )
+			for( Int x = (Int)at.x - 2; x <= (Int)at.x + 2; x++ )
+				if( y >= 0 && x >= 0 && y < H && x < W && walkTo[y * W + x] )
+					return TRUE;
+		return FALSE;
+	};
+	// and so does a dock or derrick repairReach could not reach, standing under a lake's outline too deep to ford
+	for( size_t k = kept.size(); k-- > 0; )
+	{
+		AsciiString name;
+		readAscii( kept[k].body, 20, &name );
+		if( moneyKind( name ) < 0 ) continue;
+		if( !walksTo( yx( readReal( kept[k].body, 4 ) / MAP_XY + b, readReal( kept[k].body, 0 ) / MAP_XY + b ) ) )
+			kept.erase( kept.begin() + k );
+	}
+	for( Int kind = 0; kind < 2; kind++ )
+	{
+		std::vector<YX>& sites = kind == 0 ? skm.supplies : skm.derricks;
+		std::vector<YX> reachable;
+		for( size_t s = 0; s < sites.size(); s++ )
+			if( walksTo( yx( (Real)( (Int)( sites[s].y + 0.5f ) + b ), (Real)( (Int)( sites[s].x + 0.5f ) + b ) ) ) )
+				reachable.push_back( sites[s] );
+		sites.swap( reachable );
+	}
+
 	// the roads, a pair of objects a segment, the exemplar's own pair with the end flags most of its pairs carry
 	Int segments = 0;
+	struct PlannedPiece { size_t at; size_t road; YX ends[2]; };
+	std::vector<PlannedPiece> plannedPieces;
 	for( size_t k = 0; k < plan.roads.size(); k++ )
 	{
 		const InvRoad *road = NULL;
@@ -6554,6 +7025,8 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		const std::vector<YX>& points = plan.roads[k].points;
 		for( size_t s = 0; s + 1 < points.size(); s++ )
 		{
+			PlannedPiece piece = { kept.size(), k, { points[s], points[s + 1] } };
+			plannedPieces.push_back( piece );
 			movedObject( src.m, pair, skm.raw, points[s].y, points[s].x, b, ++serial, kept );
 			movedObject( src.m, pair + 1, skm.raw, points[s + 1].y, points[s + 1].x, b, ++serial, kept );
 			for( Int e = 0; e < 2; e++ )
@@ -6574,7 +7047,7 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	// behind. After each copy its road pairs are peeled from every such loose end back to a junction, and
 	// what is closed inside the copy stays. Shared ends are the exemplar's own points, compared exactly.
 	struct CopiedRoad { size_t at; Int thing; YX ends[2]; };
-	std::vector<CopiedRoad> copiedRoads;
+	std::vector<CopiedRoad> copiedRoads, keptCopies;
 	std::vector<Int> cutRoads;
 	std::vector< std::pair<YX, YX> > emittedRoads;
 	for( size_t k = 0; k < plan.roads.size(); k++ )
@@ -6589,6 +7062,21 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	auto sameSpot = [&]( Int i, Int j ) -> Bool
 	{
 		return src.m.things[i].x == src.m.things[j].x && src.m.things[i].y == src.m.things[j].y;
+	};
+	/* A copied pair that runs over a wall of the finished map or off its playable ground is cut like one
+		that left its copy: on its exemplar it ran over a ramp the finish made a wall, or down a slope the
+		pad's edge never had, 13 bytes a cell on Tournament City's base roads. */
+	auto overWall = [&]( const YX& a, const YX& z ) -> Bool
+	{
+		const Int steps = (Int)( 2.0f * hypotr( z.y - a.y, z.x - a.x ) ) + 1;
+		for( Int s = 0; s <= steps; s++ )
+		{
+			const Real y = a.y + ( z.y - a.y ) * s / steps, x = a.x + ( z.x - a.x ) * s / steps;
+			if( y < 0.0f || x < 0.0f || y >= (Real)H || x >= (Real)W ) return TRUE;
+			const Int i = (Int)y * W + (Int)x;
+			if( cliff[i] || !f.play[i] ) return TRUE;
+		}
+		return FALSE;
 	};
 	Int copied = 0;
 	auto peelCutRoads = [&]()
@@ -6631,6 +7119,7 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 			if( alive[k] )
 			{
 				emittedRoads.push_back( std::make_pair( copiedRoads[k].ends[0], copiedRoads[k].ends[1] ) );
+				keptCopies.push_back( copiedRoads[k] );
 				continue;
 			}
 			kept.erase( kept.begin() + copiedRoads[k].at, kept.begin() + copiedRoads[k].at + 2 );
@@ -6668,6 +7157,8 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 					onCliff = onCliff || cliff[clampi( (Int)cys[g], 0, H - 1 ) * W + clampi( (Int)cxs[g], 0, W - 1 )];
 			}
 			const Bool road = ( t.flags & FLAG_ROAD_POINT1 ) && group == 2;
+			if( inside && road )
+				onCliff = onCliff || overWall( yx( cys[0], cxs[0] ), yx( cys[1], cxs[1] ) );
 			if( !inside || onCliff )
 			{
 				if( road ) cutRoads.push_back( (Int)first );
@@ -6685,6 +7176,17 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 			}
 		}
 		peelCutRoads();
+	}
+
+	// each exemplar dock's and derrick's place in src.m.supplies or src.m.derricks, the lists padMoney counts in
+	std::vector<Int> moneyIndex( src.m.things.size(), -1 );
+	{
+		Int counted[2] = { 0, 0 };
+		for( size_t k = 0; k < src.m.things.size(); k++ )
+		{
+			const Int kind = src.m.things[k].waypointID ? -1 : moneyKind( src.m.things[k].name );
+			if( kind >= 0 ) moneyIndex[k] = counted[kind]++;
+		}
 	}
 
 	// what stands on a copy goes with it, turned as it is: a pad brings its base's money and dressing (no
@@ -6720,7 +7222,11 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 				const MapThing&u = src.m.things[first + g];
 				if( pad && money )
 				{
-					inside = padSite( src, copy, u.y + sb, u.x + sb, skm, ats[g] );
+					// a dock or derrick only as many as every seat gets (carryMoney); other tech as padSite has it
+					inside = kind >= 0 && moneyIndex[first + g] >= 0
+						? padMoney( src, copy, kind, (size_t)moneyIndex[first + g], moneyShare[kind], skm, ats[g] )
+						: padSite( src, copy, u.y + sb, u.x + sb, skm, ats[g] );
+					inside = inside && walksTo( ats[g] );
 					continue;
 				}
 				inside = copy.carries( u.y + sb, u.x + sb );
@@ -6734,6 +7240,8 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 				}
 			}
 			const Bool road = ( t.flags & FLAG_ROAD_POINT1 ) && group == 2;
+			if( inside && road )
+				inside = !overWall( ats[0], ats[1] );
 			if( !inside )
 			{
 				if( road ) cutRoads.push_back( (Int)first );
@@ -6757,18 +7265,100 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		peelCutRoads();
 	}
 
+	/* A planned segment over half of whose length lies within a cell of a copied road of its kind is the
+		same road twice, which the renderer draws as two (Tournament City's DirtRoad5, Silent River's
+		TwoLane): it goes, and a neighbour of its chain left with a new end there joins the copied road at
+		its nearest point within ROAD_JOIN_SNAP, or is flagged to fade into it. */
+	{
+		std::vector<Bool> along( plannedPieces.size(), FALSE );
+		for( size_t i = 0; i < plannedPieces.size(); i++ )
+		{
+			const PlannedPiece& piece = plannedPieces[i];
+			const Int steps = std::max( (Int)( 2.0f * hypotr( piece.ends[1].y - piece.ends[0].y, piece.ends[1].x - piece.ends[0].x ) ), 1 );
+			Int near = 0;
+			for( Int s = 0; s <= steps; s++ )
+			{
+				const YX p = yx( piece.ends[0].y + ( piece.ends[1].y - piece.ends[0].y ) * s / steps,
+					piece.ends[0].x + ( piece.ends[1].x - piece.ends[0].x ) * s / steps );
+				for( size_t c = 0; c < keptCopies.size(); c++ )
+					if( src.m.things[keptCopies[c].thing].name == plan.roads[piece.road].name
+						&& offRoad( p, keptCopies[c].ends[0], keptCopies[c].ends[1] ) <= 1.0f ) { near++; break; }
+			}
+			along[i] = 2 * near > steps + 1;
+		}
+		auto sharedByKept = [&]( const YX& p, size_t self ) -> Bool
+		{
+			for( size_t j = 0; j < plannedPieces.size(); j++ )
+				for( Int e = 0; e < 2; e++ )
+					if( j != self && !along[j] && plannedPieces[j].ends[e].y == p.y && plannedPieces[j].ends[e].x == p.x ) return TRUE;
+			return FALSE;
+		};
+		for( size_t i = 0; i < plannedPieces.size(); i++ )
+		{
+			if( along[i] ) continue;
+			const PlannedPiece& piece = plannedPieces[i];
+			for( Int e = 0; e < 2; e++ )
+			{
+				// the chain's neighbour on this end, gone
+				const size_t j = e == 0 ? i - 1 : i + 1;
+				if( ( e == 0 && i == 0 ) || j >= plannedPieces.size() || plannedPieces[j].road != piece.road || !along[j] ) continue;
+				if( sharedByKept( piece.ends[e], i ) ) continue;
+				const AsciiString& name = plan.roads[piece.road].name;
+				Real best = ROAD_JOIN_SNAP;
+				YX to = piece.ends[e];
+				for( size_t c = 0; c < keptCopies.size(); c++ )
+					for( Int g = 0; g < 2; g++ )
+					{
+						const YX& q = keptCopies[c].ends[g];
+						const Real d = hypotr( q.y - piece.ends[e].y, q.x - piece.ends[e].x );
+						if( src.m.things[keptCopies[c].thing].name == name && d < best ) { best = d; to = q; }
+					}
+				Chunk& end = kept[piece.at + e];
+				const Real wx = ( to.x - b ) * MAP_XY, wy = ( to.y - b ) * MAP_XY;
+				memcpy( &end.body[0], &wx, 4 );
+				memcpy( &end.body[4], &wy, 4 );
+				Int flags;
+				memcpy( &flags, &end.body[16], 4 );
+				flags |= FLAG_ROAD_JOIN;
+				memcpy( &end.body[16], &flags, 4 );
+			}
+		}
+		for( size_t i = plannedPieces.size(); i-- > 0; )
+			if( along[i] )
+			{
+				kept.erase( kept.begin() + plannedPieces[i].at, kept.begin() + plannedPieces[i].at + 2 );
+				segments--;
+			}
+	}
+
 	// the chunks: heights, textures, objects, water, the exemplar's light and weather
 	RawMap& out = skm.raw;
 	Chunk *heightChunk = out.chunk( "HeightMapData" );
 	for( Int i = 0; i < W * H; i++ )
 		heightChunk->body[heightChunk->body.size() - W * H + i] = (char)(UnsignedByte)heights[i];
 	cliffOf( heights, W, H, cliff );
+	/* and no tree on a wall the roads and the last levelling made after the scenery went down: an
+		Object's body is x, y, z, angle, flags, then its template name (neutralObject) */
+	{
+		const UnsignedInt objectId = out.idOf( "Object" );
+		for( size_t k = kept.size(); k-- > 0; )
+		{
+			const std::vector<char>& body = kept[k].body;
+			if( kept[k].id != objectId || body.size() < 26 || memcmp( &body[22], "Tree", 4 ) != 0 )
+				continue;
+			Real wx, wy;
+			memcpy( &wx, &body[0], 4 );
+			memcpy( &wy, &body[4], 4 );
+			const Int cx = clampi( (Int)( wx / MAP_XY ) + b, 0, W - 1 ), cy = clampi( (Int)( wy / MAP_XY ) + b, 0, H - 1 );
+			if( cliff[cy * W + cx] )
+				kept.erase( kept.begin() + k );
+		}
+	}
 	Chunk *blend = out.chunk( "BlendTileData" );
 	std::vector<char> blendBody;
 	if( !blendChunk( src, W, H, syMap, sxMap, plan.fixedTurn, cliff, heights, blendBody ) )
 	{
 		DEBUG_LOG(( "random map: '%s' needs more blends than the renderer holds\n", clamped.m_template.str() ));
-		restoreFPMode( callersFPMode );
 		return FALSE;
 	}
 	blend->version = 8;
@@ -6780,10 +7370,7 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	Chunk *triggers = out.chunk( "PolygonTriggers" );
 	std::vector<char> triggerBody;
 	if( !triggers || !waterTriggers( *triggers, plan.water, b, triggerBody ) )
-	{
-		restoreFPMode( callersFPMode );
 		return FALSE;
-	}
 	triggers->body.swap( triggerBody );
 	for( size_t c = 0; c < src.m.raw.chunks.size(); c++ )
 	{
@@ -6791,6 +7378,15 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		Chunk *light = out.chunk( "GlobalLighting" );
 		light->version = src.m.raw.chunks[c].version;
 		light->body = src.m.raw.chunks[c].body;
+		// a night exemplar (Tournament City) hides the copied relief: its own afternoon light instead
+		Int hour = 0;
+		if( light->body.size() >= sizeof(hour) )
+			memcpy( &hour, &light->body[0], sizeof(hour) );
+		if( hour == TIME_OF_DAY_NIGHT )
+		{
+			hour = TIME_OF_DAY_AFTERNOON;
+			memcpy( &light->body[0], &hour, sizeof(hour) );
+		}
 	}
 	Chunk *world = out.chunk( "WorldInfo" );
 	{
@@ -6803,10 +7399,10 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 	out.bytes( mapBytes );
 
 	// every start walks to every other, every dock, derrick and tech building, over the bridges and round the water
-	for( Int i = 0; i < W * H; i++ ) levelWet[i] = plan.wet[i] && heights[i] < plan.level[i];
+	waterNow( plan, heights, W, H, levelWet, surfaceNow );
 	walkable( cliff, W, H, walk );
 	for( Int i = 0; i < W * H; i++ ) passable[i] = ( ( walk[i] && !levelWet[i] ) || decks[i] ) && f.play[i];
-	reach( passable, W, H, firstStart, reached );
+	reach( passable, W, H, reachOrigin( passable, W, H, firstStart ), reached );
 	auto cutOff = [&]( Real py, Real px ) -> Bool
 	{
 		for( Int y = (Int)py - 2; y <= (Int)py + 2; y++ )
@@ -6855,7 +7451,6 @@ Bool rmgSynthesise( const RandomMapSettings& clamped, const std::vector<char>& e
 		writePreview( src, skm, heights, cls, levelWet, cliff, f.starts, *previewBytes );
 	}
 
-	restoreFPMode( callersFPMode );
 	return TRUE;
 }
 
@@ -6895,7 +7490,7 @@ Bool rmgTemplateCRC( const AsciiString& templatePath, UnsignedInt *crcOut )
 	}
 	std::vector<char> bytes;
 	*crcOut = 0;
-	if( TheFileSystem == NULL || !readTemplate( templatePath, bytes ) )
+	if( TheFileSystem == NULL || templatePath.isEmpty() || !readTemplate( templatePath, bytes ) )
 		return FALSE;
 	UnsignedInt value = crcOfTemplate( bytes );
 	theCRCs[templatePath] = value;
@@ -6931,6 +7526,10 @@ Bool rmgTemplateShape( const AsciiString& templatePath, Int *cellsX, Int *cellsY
 			DEBUG_LOG(( "random map: the template '%s' ends at byte %d of a chunk, %d wanted at %d\n",
 				templatePath.str(), fault.size, fault.count, fault.pos ));
 		}
+		catch( const std::bad_alloc& )
+		{
+			DEBUG_LOG(( "random map: the template '%s' asks for more memory than there is\n", templatePath.str() ));
+		}
 		it = theShapes.insert( std::make_pair( templatePath, shape ) ).first;
 	}
 	*cellsX = it->second.cellsX;
@@ -6959,6 +7558,14 @@ Bool rmgTemplateToken( const AsciiString& templatePath, AsciiString& tokenOut )
 
 void rmgTemplateFromToken( const AsciiString& token, AsciiString& templatePathOut )
 {
+	// the token comes in a received map's name: one that would reach outside its own folder under maps
+	// names no template, and an empty path is one no machine has installed
+	const char *text = token.str();
+	if( token.isEmpty() || strchr( text, '\\' ) || strchr( text, '/' ) || strchr( text, ':' ) || strstr( text, ".." ) )
+	{
+		templatePathOut.clear();
+		return;
+	}
 	templatePathOut.format( "maps\\%s\\%s.map", token.str(), token.str() );
 	templatePathOut.toLower();
 }

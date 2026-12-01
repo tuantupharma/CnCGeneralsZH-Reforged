@@ -53,6 +53,7 @@
 
 #include "GameLogic/AIPathfind.h"
 #include "GameLogic/GameLogic.h"
+#include "GameLogic/DirectStrikeDirector.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/PartitionManager.h"
 #include "GameLogic/TerrainLogic.h"
@@ -1001,6 +1002,19 @@ void SpecialAbilityUpdate::killUnpackLaser()
 }
 
 //-------------------------------------------------------------------------------------------------
+/** The INI's StartAbilityRange.  In a Direct Strike match a Hacker's building hack starts from
+	* DIRECTSTRIKE_HACK_RANGE instead, just past the Watch Tower's gun (225), so a lone Hacker lives through
+	* his unpack and finishes the hack (2026-11-23); classic and the other modes keep EA's 150. */
+Real SpecialAbilityUpdate::getStartAbilityRange() const
+{
+  const SpecialAbilityUpdateModuleData* data = getSpecialAbilityUpdateModuleData();
+  if( data->m_specialPowerTemplate != NULL && data->m_specialPowerTemplate->getSpecialPowerType() == SPECIAL_HACKER_DISABLE_BUILDING
+      && TheDirectStrikeDirector != NULL && TheDirectStrikeDirector->isActive() )
+    return __max( data->m_startAbilityRange, (Real)DIRECTSTRIKE_HACK_RANGE );
+  return data->m_startAbilityRange;
+}
+
+//-------------------------------------------------------------------------------------------------
 Bool SpecialAbilityUpdate::isWithinStartAbilityRange() const
 {
   const SpecialAbilityUpdateModuleData* data = getSpecialAbilityUpdateModuleData();
@@ -1008,7 +1022,7 @@ Bool SpecialAbilityUpdate::isWithinStartAbilityRange() const
 
   //Quickly convert very short range approachs to "contact" class requiring collision before
   //stopping.
-  Real range = data->m_startAbilityRange;
+  Real range = getStartAbilityRange();
   const Real UNDERSIZE = PATHFIND_CELL_SIZE_F * 0.25f;
   range = __max( 0.0f, range - UNDERSIZE );
 
@@ -1039,7 +1053,7 @@ Bool SpecialAbilityUpdate::isWithinStartAbilityRange() const
   }
 
   //Check to see how far we are from the target!
-  Real fStartRangeSquared = data->m_startAbilityRange * data->m_startAbilityRange;
+  Real fStartRangeSquared = getStartAbilityRange() * getStartAbilityRange();
   if( fDistSquared <= fStartRangeSquared )
   {
     if( range == 0.0f && m_targetID != INVALID_ID )
@@ -1089,7 +1103,7 @@ Bool SpecialAbilityUpdate::isWithinAbilityAbortRange() const
 
   //Quickly convert very short range approachs to "contact" class requiring collision before
   //stopping.
-  Real range = data->m_startAbilityRange;
+  Real range = getStartAbilityRange();
   const Real UNDERSIZE = PATHFIND_CELL_SIZE_F * 0.25f;
   range = __max( 0.0f, range - UNDERSIZE );
 
@@ -1724,18 +1738,15 @@ void SpecialAbilityUpdate::triggerAbilityEffect()
           }
 
           //Display cash income floating over the blacklotus
-          UnicodeString moneyString;
-          moneyString.format( TheGameText->fetch( "GUI:AddCash" ), earned );
           Coord3D pos;
           pos.set( object->getPosition() );
           pos.z += 20.0f; //add a little z to make it show up above the unit.
-          TheInGameUI->addFloatingText( moneyString, &pos, GameMakeColor( 0, 255, 0, 255 ) );
-        
+          TheInGameUI->addMoneyText( (Int)earned, &pos, object->getControllingPlayer() );
+
           //Display cash lost floating over the target
-          moneyString.format( TheGameText->fetch( "GUI:LoseCash" ), cash );
           pos.set( target->getPosition() );
           pos.z += 30.0f; //add a little z to make it show up above the unit.
-          TheInGameUI->addFloatingText( moneyString, &pos, GameMakeColor( 255, 0, 0, 255 ) );
+          TheInGameUI->addMoneyText( -(Int)cash, &pos, target->getControllingPlayer() );
         }
       }
       break;

@@ -61,12 +61,21 @@ DX11BufferTwinClass * Direct3D11_Twin_Vertex_Buffer(unsigned, bool) { return NUL
 DX11BufferTwinClass * Direct3D11_Twin_Index_Buffer(unsigned, bool) { return NULL; }
 void Direct3D11_Mirror_Texture(unsigned, struct IDirect3DBaseTexture9 *) {}
 void Direct3D11_Set_Haze_Shroud(struct IDirect3DBaseTexture9 *, const float [4]) {}
+void Direct3D11_Set_Shroud(struct IDirect3DBaseTexture9 *, float, bool, float, bool) {}
+void Direct3D11_Prepare_Shroud() {}
 void Direct3D11_Set_Atmosphere(const float [3], const float [3], float, float, float, float, float, float, struct IDirect3DBaseTexture9 *) {}
 void Direct3D11_Atmosphere_Sky() {}
 
 void Direct3D11_Set_Headlights(const float *, unsigned, const float [3]) {}
 void Direct3D11_Set_Blast_Lights(const float *, unsigned) {}
 bool Direct3D11_Lights_Per_Pixel() { return false; }
+void Direct3D11_Set_Terrain_Relight(bool) {}
+void Direct3D11_Set_Terrain_Light(const float *) {}
+bool Direct3D11_Set_Terrain_Heights(const unsigned char *, unsigned, unsigned) { return false; }
+bool Direct3D11_Holds_Terrain_Heights() { return false; }
+void Direct3D11_Set_Terrain_Relief(bool) {}
+bool Direct3D11_Set_Terrain_Relief_Map(const unsigned char *, unsigned, unsigned) { return false; }
+bool Direct3D11_Holds_Terrain_Relief() { return false; }
 void Direct3D11_Set_Soft_Particles(bool) {}
 void Direct3D11_Take_Scene_Depth() {}
 void Direct3D11_Allow_Soft_Particles(bool) {}
@@ -100,6 +109,14 @@ unsigned Direct3D11_Requested_Draw_Effect(float parameters[4])
 }
 void Direct3D11_Occlude_Scene() {}
 void Direct3D11_Ambient_Occlusion() {}
+void Direct3D11_Set_Ray_Traced_Shadows(bool) {}
+void Direct3D11_Ray_Traced_Shadows() {}
+bool Direct3D11_Ray_Shade_Waiting() { return false; }
+void Direct3D11_Ray_Traced_Lights() {}
+std::string Direct3D11_Ray_Shadow_Report() { return std::string("no Direct3D 11 backend"); }
+bool Direct3D11_Ray_Lights_Probing() { return false; }
+std::string Direct3D11_Ray_Light_Probe_Report() { return std::string(); }
+void Direct3D11_Shroud_Memory() {}
 void Direct3D11_Set_Glow_Draw(bool) {}
 void Direct3D11_Set_Scene_Stand_In(struct IDirect3DBaseTexture9 *, struct IDirect3DSurface9 *) {}
 
@@ -123,8 +140,11 @@ void Direct3D11_Set_VSync(bool) {}
 // understand it for, so every chain is refused.
 bool Direct3D11_Post_Chain(const char *) { return false; }
 const char * Direct3D11_Post_Diagnostic() { return "post-process off"; }
-void Direct3D11_Finish_Scene() {}
+void Direct3D11_Finish_Scene(bool) {}
 void Direct3D11_Finish_Frame() {}
+// The menu backdrop stays the plain dim here.
+bool Direct3D11_Draw_Backdrop(int, int, int, int, float) { return false; }
+void Direct3D11_Stale_Backdrop() {}
 
 unsigned char * Direct3D11_Capture_Back_Buffer(unsigned & width, unsigned & height, unsigned & pitch)
 {

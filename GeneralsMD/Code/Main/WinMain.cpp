@@ -72,12 +72,14 @@
 #include "GameClient/Mouse.h"
 #include "GameClient/IMEManager.h"
 #include "GameClient/LookAtXlat.h"
+#include "GameClient/ObserverCamera.h"	// -directorrecord's replay pass reads what the film wrote
 #include "Win32Device/GameClient/Win32Mouse.h"
 #include "Win32Device/Common/Win32GameEngine.h"
 #include "Common/Version.h"
 #include "BuildVersion.h"
 #include "GeneratedVersion.h"
 #include "Resource.h"
+#include "wwdebug.h"
 
 #include <rts/profile.h>
 
@@ -1157,6 +1159,13 @@ static LONG WINAPI dumpUnhandledException( EXCEPTION_POINTERS *e_info )
 	return EXCEPTION_EXECUTE_HANDLER;
 }
 
+/// WWRELEASE_SAY's lines from the WWVegas libraries, into the game's own log.
+static void WWDebug_ToDebugLog( DebugType /*type*/, const char *message )
+{
+	(void)message;	// DEBUG_LOG is empty in a configuration without logging
+	DEBUG_LOG(( "%s", message ));
+}
+
 /** One argument on the end of a command line, in quotes when it holds a space. */
 static void appendArgument( char *line, size_t size, const char *argument )
 {
@@ -1184,7 +1193,8 @@ static void runDirectorScout( int &argc, char **argv, int capacity )
 			recording = TRUE;
 		if (strcasecmp( argv[index], "-seed" ) == 0 || strcasecmp( argv[index], "-replay" ) == 0)
 			seeded = TRUE;
-		if (strcasecmp( argv[index], "-headless" ) == 0 || strcasecmp( argv[index], "-directortimeline" ) == 0)
+		if (strcasecmp( argv[index], "-headless" ) == 0 || strcasecmp( argv[index], "-directortimeline" ) == 0
+				|| strcasecmp( argv[index], "-directorreplays" ) == 0)
 			return;
 	}
 	if (!recording)
@@ -1269,6 +1279,140 @@ static void runDirectorScout( int &argc, char **argv, int capacity )
 	argv[argc++] = timelinePath;
 }
 
+/** The arguments after a switch that belong to it: up to most, none starting with '-'. */
+static int switchArguments( int index, int argc, char **argv, int most )
+{
+	int taken = 0;
+	while( taken < most && index + 1 + taken < argc && argv[ index + 1 + taken ][ 0 ] != '-' )
+		++taken;
+	return taken;
+}
+
+/** -directorrecord's third pass, its instant replays.  The film is done and wrote its missed big
+	moments to Videos\<name>.replays; the same match is played once more in a copy of this process with
+	-directorreplays naming that file, undrawn but for the replays' frames, which it records back to back
+	as Videos\<name>_replays.mp4 with Videos\<name>_replays.txt beside it.  The copy has the film's own
+	line, its -seed included, less the timeline, the sound recording and the log prefix, and the job that
+	holds it dies with this process.  A sound pass (-video beside -directorrecord) films no replays. */
+static void runDirectorReplays( int argc, char **argv )
+{
+	const char *replays = ObserverCamera_replaysWritten();
+	if( replays[ 0 ] == '\0' )
+		return;
+	const char *name = "director";
+	for( int index = 1; index < argc; ++index )
+	{
+		if( strcasecmp( argv[index], "-video" ) == 0 || strcasecmp( argv[index], "-directorreplays" ) == 0 || strcasecmp( argv[index], "-headless" ) == 0 )
+			return;
+		if( strcasecmp( argv[index], "-directorrecord" ) == 0 && switchArguments( index, argc, argv, 1 ) == 1 )
+			name = argv[index + 1];
+	}
+
+	char exePath[ _MAX_PATH ];
+	GetModuleFileNameA( NULL, exePath, sizeof( exePath ) );
+	char logPrefix[ 32 ] = "";
+	findEarlyCommandLineValue( L"-logPrefix", logPrefix, sizeof( logPrefix ) );
+	char replayPrefix[ 32 ];
+	snprintf( replayPrefix, sizeof( replayPrefix ), "replays_%s", logPrefix );
+	char replayName[ 96 ];
+	snprintf( replayName, sizeof( replayName ), "%s_replays", name );
+
+	static char commandLine[ 32768 ];
+	snprintf( commandLine, sizeof( commandLine ), "\"%s\"", exePath );
+	for( int index = 1; index < argc; ++index )
+	{
+		int skipped = -1;
+		if( strcasecmp( argv[index], "-directorrecord" ) == 0 )
+			skipped = switchArguments( index, argc, argv, 1 );
+		else if( strcasecmp( argv[index], "-logPrefix" ) == 0 || strcasecmp( argv[index], "-directortimeline" ) == 0 )
+			skipped = switchArguments( index, argc, argv, 1 );
+		else if( strcasecmp( argv[index], "-wav" ) == 0 )
+			skipped = switchArguments( index, argc, argv, 3 );
+		if( skipped >= 0 )
+		{
+			index += skipped;
+			continue;
+		}
+		appendArgument( commandLine, sizeof( commandLine ), argv[index] );
+	}
+	strlcat( commandLine, " -directorrecord", sizeof( commandLine ) );
+	appendArgument( commandLine, sizeof( commandLine ), replayName );
+	// -multiInstance and -logPrefix are read word by word off the raw line, so never quoted
+	strlcat( commandLine, " -multiInstance -logPrefix ", sizeof( commandLine ) );
+	strlcat( commandLine, replayPrefix, sizeof( commandLine ) );
+	strlcat( commandLine, " -directorreplays", sizeof( commandLine ) );
+	appendArgument( commandLine, sizeof( commandLine ), replays );
+
+	STARTUPINFOA startup;
+	memset( &startup, 0, sizeof( startup ) );
+	startup.cb = sizeof( startup );
+	PROCESS_INFORMATION process;
+	if( !CreateProcessA( exePath, commandLine, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &startup, &process ) )
+	{
+		DEBUG_LOG(("-directorrecord: the replay pass did not start, error %lu, the film has no replays\n", GetLastError()));
+		return;
+	}
+	HANDLE job = CreateJobObjectA( NULL, NULL );
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+	memset( &limits, 0, sizeof( limits ) );
+	limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	SetInformationJobObject( job, JobObjectExtendedLimitInformation, &limits, sizeof( limits ) );
+	AssignProcessToJobObject( job, process.hProcess );
+	const DWORD started = GetTickCount();
+	ResumeThread( process.hThread );
+	DEBUG_LOG(("-directorrecord: replay pass %lu started: %s\n", process.dwProcessId, commandLine));
+	WaitForSingleObject( process.hProcess, INFINITE );
+	DWORD exitCode = 0;
+	GetExitCodeProcess( process.hProcess, &exitCode );
+	CloseHandle( process.hThread );
+	CloseHandle( process.hProcess );
+	CloseHandle( job );
+	DEBUG_LOG(("-directorrecord: replay pass took %lu ms, exit code %lu, its log is %sDebugLogFile.txt\n",
+		GetTickCount() - started, exitCode, replayPrefix));
+}
+
+// The game started without the launcher's -rk7, from Steam's Play button or a double click on the exe:
+// start the launcher instead, if this machine has one.  It is found where its own installer put it.
+// electron-builder's per-user NSIS install writes InstallLocation under HKCU\Software\<a GUID derived
+// from the launcher's appId, com.zhreforged.launcher>, and a one-click per-user install always lands in
+// %LOCALAPPDATA%\Programs\<its package name>, which is the fallback for a registry that lost the key.
+// Started detached with its own folder as working directory; the game then quits.  False when neither
+// place holds the exe or it would not start, and the caller shows its box.
+static Bool startLauncher( void )
+{
+	static const wchar_t LAUNCHER_EXE[] = L"ZHReforged.exe";
+	wchar_t folders[ 2 ][ MAX_PATH ];
+	DWORD size = sizeof( folders[ 0 ] );
+	if( RegGetValueW( HKEY_CURRENT_USER, L"Software\\93f7407c-3e81-52cb-a8d6-4b26c85bf592", L"InstallLocation",
+			RRF_RT_REG_SZ, NULL, folders[ 0 ], &size ) != ERROR_SUCCESS )
+		folders[ 0 ][ 0 ] = 0;
+	DWORD length = GetEnvironmentVariableW( L"LOCALAPPDATA", folders[ 1 ], MAX_PATH );
+	if( length == 0 || length >= MAX_PATH || wcscat_s( folders[ 1 ], L"\\Programs\\zhreforged-launcher" ) != 0 )
+		folders[ 1 ][ 0 ] = 0;
+
+	for( int index = 0; index < 2; ++index )
+	{
+		const wchar_t *folder = folders[ index ];
+		if( folder[ 0 ] == 0 )
+			continue;
+		wchar_t exe[ MAX_PATH ];
+		if( swprintf_s( exe, L"%s\\%s", folder, LAUNCHER_EXE ) < 0 || GetFileAttributesW( exe ) == INVALID_FILE_ATTRIBUTES )
+			continue;
+		wchar_t commandLine[ MAX_PATH + 2 ];
+		swprintf_s( commandLine, L"\"%s\"", exe );
+		STARTUPINFOW startup;
+		memset( &startup, 0, sizeof( startup ) );
+		startup.cb = sizeof( startup );
+		PROCESS_INFORMATION process;
+		if( !CreateProcessW( exe, commandLine, NULL, NULL, FALSE, 0, NULL, folder, &startup, &process ) )
+			continue;
+		CloseHandle( process.hThread );
+		CloseHandle( process.hProcess );
+		return TRUE;
+	}
+	return FALSE;
+}
+
 // WinMain ====================================================================
 /** Application entry point */
 //=============================================================================
@@ -1309,6 +1453,8 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 			findEarlyCommandLineOption( L"-multiInstance" ) == NULL &&
 			!isUnattendedProcess())
 	{
+		if( startLauncher() )
+			return 0;
 		::MessageBoxA( NULL, "Please start Zero Hour Reforged from its launcher.", "Zero Hour Reforged", MB_OK | MB_ICONINFORMATION );
 		return 1;
 	}
@@ -1449,9 +1595,10 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
 
 
-		// install debug callbacks
-	//	WWDebug_Install_Message_Handler(WWDebug_Message_Callback);
-	//	WWDebug_Install_Assert_Handler(WWAssert_Callback);
+		// WW3D2 is built without RELEASE_DEBUG_LOGGING, so in Release its only voice is WWRELEASE_SAY,
+		// which says nothing until a handler is in.  This one puts those lines in DebugLogFile.txt.
+		// EA's assert handler stays out: WWASSERT already goes through DEBUG_ASSERTCRASH.
+		WWDebug_Install_Message_Handler(WWDebug_ToDebugLog);
 
 
 // Force "splash image" to be loaded from a file, not a resource so same exe can be used in different localizations.
@@ -1574,6 +1721,9 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 		// run the game main loop
 		GameMain(argc, argv);
 
+		// -directorrecord's instant replays, once the film is done
+		runDirectorReplays( argc, argv );
+
 #ifdef DO_COPY_PROTECTION
 		// Clean up copy protection
 		CopyProtect::shutdown();
@@ -1619,6 +1769,7 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 	TheUnicodeStringCriticalSection = NULL;
 	TheDmaCriticalSection = NULL;
 	TheMemoryPoolCriticalSection = NULL;
+	TheDebugLogCriticalSection = NULL;	// critSec5 is a static: gone after this return, while exit can still log
 
 	return 0;
 

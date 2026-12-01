@@ -79,6 +79,7 @@
 #include "Common/Upgrade.h"
 #include "GameClient/AnimateWindowManager.h"
 #include "GameClient/DisconnectMenu.h"
+#include "GameClient/Display.h"
 #include "GameClient/GameWindow.h"
 #include "GameClient/Gadget.h"
 #include "GameClient/GadgetTextEntry.h"
@@ -86,11 +87,13 @@
 #include "GameClient/GadgetStaticText.h"
 #include "GameClient/GameClient.h"
 #include "GameClient/GameText.h"
+#include "GameClient/HotKey.h"
 #include "GameClient/GUICallbacks.h"
 #include "GameClient/InGameUI.h"
 #include "GameClient/MetaEvent.h"
 #include "GameClient/ControlBar.h"
 #include "GameClient/ControlBarScheme.h"
+#include "GameClient/GroupPanel.h"
 #include "GameClient/DisplayStringManager.h"
 #include "GameLogic/AI.h"
 #include "GameLogic/Armor.h"
@@ -152,6 +155,34 @@ static UnicodeString metaKeySuffix( GameMessage::Type meta )
 		suffix.translate( text );
 		break;
 	}
+	return suffix;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** " (B)" for the key that presses the button `win`, empty for one with no key.  The label's '&'
+	* letter is only the game's default: the key the player gave it, a fixed order letter, the grid's
+	* letter or none at all is what setControlCommand paints on the cameo, so the card reads it there.
+	* The painted text counts only while the hotkey map binds that letter to this very window, since
+	* a power button's text is its ready count.  A command cell's card is asked for with no window
+	* (showBuildTooltipLayout, repopulateBuildTooltipLayout): the window under the pointer is
+	* prevWindow then, hence the check that it carries `command`. */
+//-------------------------------------------------------------------------------------------------
+static UnicodeString paintedKeySuffix( GameWindow *win, const CommandButton *command )
+{
+	UnicodeString suffix;
+	if( win == NULL || TheHotKeyManager == NULL || !BitTest( win->winGetStyle(), GWS_PUSH_BUTTON )
+			|| (const CommandButton *)GadgetButtonGetData( win ) != command )
+		return suffix;
+	const UnicodeString painted = win->winGetText();
+	Bool pressable = FALSE;
+	// Key Grid paints the place's letter, which the place's key presses with no hotkey map entry
+	const WideChar place = TheControlBar ? TheControlBar->keyGridLetter( win ) : 0;
+	if( painted.getLength() != 1 || ( painted.getCharAt( 0 ) != place
+			&& TheHotKeyManager->findHotKey( HotKeyManager::nameOf( painted.getCharAt( 0 ) ), &pressable ) != win ) )
+		return suffix;
+	suffix = u" (";
+	suffix.concat( painted );
+	suffix.concat( u")" );
 	return suffix;
 }
 
@@ -356,7 +387,7 @@ static WeaponFigures weaponFigures( const ThingTemplate *thing, const WeaponTemp
 static UnitFigures figuresOf( const ThingTemplate *thing, const UpgradeEffect &effect )
 {
 	UnitFigures figures = {};
-	figures.health = thing->calcMaxHealth() + effect.addHealth;
+	figures.health = thing->calcMaxHealth( TRUE ) + effect.addHealth;
 
 	WeaponSetFlags setFlags;
 	if( effect.weaponSet )
@@ -960,19 +991,21 @@ void ControlBar::populateBuildTooltipLayout( const CommandButton *commandButton,
 				//Special case: When building upgrades
 				else if( upgradeTemplate && !player->hasUpgradeInProduction( upgradeTemplate ) )
 				{
-					if( commandButton->getCommandType() == GUI_COMMAND_PLAYER_UPGRADE ||
+					// canAffordUpgrade also refuses a Pro Rules ban, and the card read that as money: Neutron
+					// Shells sat greyed on the silo saying "Not enough money" with ten thousand in the bank.
+					// The Nuke Cannon's own Neutron Shells button (NEED_UPGRADE) stays grey for the same
+					// reason and its card said nothing at all, so it says the ban too.
+					if( TheGameLogic->isProRules() && ProRulesBanUpgrade( upgradeTemplate->getUpgradeName() ) )
+					{
+						cardWarning = TheGameText->fetch( "TOOLTIP:TooltipProRulesBanUpgrade" );
+					}
+					else if( commandButton->getCommandType() == GUI_COMMAND_PLAYER_UPGRADE ||
 						  commandButton->getCommandType() == GUI_COMMAND_OBJECT_UPGRADE )
 					{
 						ProductionUpdateInterface *pui = selectedObject->getProductionUpdateInterface();
 						if( pui && pui->getProductionCount() >= getQueueCap( pui ) )
 						{
 							cardWarning = TheGameText->fetch( "TOOLTIP:TooltipCannotPurchaseBecauseQueueFull" );
-						}
-						// canAffordUpgrade also refuses a Pro Rules ban, and the card read that as money: Neutron
-						// Shells sat greyed on the silo saying "Not enough money" with ten thousand in the bank
-						else if( TheGameLogic->isProRules() && ProRulesBanUpgrade( upgradeTemplate->getUpgradeName() ) )
-						{
-							cardWarning = TheGameText->fetch( "TOOLTIP:TooltipProRulesBanUpgrade" );
 						}
 						else if( !TheUpgradeCenter->canAffordUpgrade( ThePlayerList->getLocalPlayer(), upgradeTemplate, FALSE ) )
 						{
@@ -986,21 +1019,6 @@ void ControlBar::populateBuildTooltipLayout( const CommandButton *commandButton,
 		}
 
 		name = TheGameText->fetch(commandButton->getTextLabel().str());
-
-		// an open command tab's cells take no keys, so the card marks no hotkey letter either: the '&'
-		// the name's HOTKEY_TEXT line would light goes.  A command cell's card is asked for with no
-		// window (showBuildTooltipLayout, repopulateBuildTooltipLayout): the window under the pointer
-		// is prevWindow then
-		if( commandTabCovers( tooltipWin ? tooltipWin : prevWindow ) )
-		{
-			WideCharString plain = name.str();
-			const size_t marker = plain.find( u'&' );
-			if( marker != WideCharString::npos )
-			{
-				plain.erase( marker, 1 );
-				name = plain.c_str();
-			}
-		}
 
 		if( thingTemplate && commandButton->getCommandType() != GUI_COMMAND_PURCHASE_SCIENCE )
 		{
@@ -1312,6 +1330,8 @@ void ControlBar::populateBuildTooltipLayout( const CommandButton *commandButton,
 			name.concat( metaKeySuffix( GameMessage::MSG_META_SELECT_ALL ) );
 		else if( commandButton && commandButton->getName() == "NonCommand_Beacon" )
 			name.concat( metaKeySuffix( GameMessage::MSG_META_VIEW_LAST_RADAR_EVENT ) );
+		else if( commandButton )
+			name.concat( paintedKeySuffix( tooltipWin ? tooltipWin : prevWindow, commandButton ) );
 		GadgetStaticTextSetText(win, name);
 	}
 
@@ -1370,7 +1390,46 @@ void ControlBar::populateBuildTooltipLayout( const CommandButton *commandButton,
 			ControlBarSchemeManager::radarFrameRect( frame, radarRect, &radarOuter );
 		else
 			radarOuter.lo.y = getControlBarSchemeManager()->radarArtTop( radarRect.lo.y );
-		parent->winSetPosition( pos.x, radarOuter.lo.y - REAL_TO_INT( 6 * k ) - cardHeight );
+		ICoord2D cardAt;
+		cardAt.y = radarOuter.lo.y - REAL_TO_INT( 6 * k ) - cardHeight;
+
+		// ControlBarPopupDescription.wnd stands the card at the screen's left edge, which is the HudWidth
+		// area's left edge, where the Classic radar went
+		HudLayoutRects hud;
+		getHudLayoutRects( &hud );
+		cardAt.x = hud.area.lo.x;
+
+		//
+		// The sidebar's radar is at the top right, so the card leans on the world side instead: left of
+		// the sidebar at the hovered cell's height for a sidebar cell, above the strip at the button's x for
+		// the strip's and the card's.  Kept on the screen either way.
+		//
+		GameWindow *anchor = tooltipWin ? tooltipWin : prevWindow;
+		if( isSidebarLayout() && anchor != NULL )
+		{
+			ICoord2D at;
+			anchor->winGetScreenPosition( &at.x, &at.y );
+			const Int gap = REAL_TO_INT( 6 * k );
+			if( at.x >= hud.sidebar.lo.x )
+			{
+				cardAt.x = hud.sidebar.lo.x - gap - size.x;
+				cardAt.y = at.y;
+			}
+			else
+			{
+				cardAt.x = min( max( at.x, hud.area.lo.x ), hud.sidebar.lo.x - gap - size.x );
+				// over the selection card when the pointer is on it or on the strip under it
+				cardAt.y = ( at.x < hud.card.hi.x ? hud.card.lo.y : hud.strip.lo.y ) - gap - cardHeight;
+			}
+			cardAt.x = max( cardAt.x, hud.area.lo.x );
+		}
+		else if( isSidebarLayout() )
+			cardAt.y = hud.strip.lo.y - REAL_TO_INT( 6 * k ) - cardHeight;	// no cell to lean on: over the strip
+		// a build tray button's card stands beside the tray, here and on every refill of a dirty bar
+		const ICoord2D cardSize = { size.x, cardHeight };
+		GroupPanel_buildTooltipPosition( anchor, &cardSize, &cardAt );
+		cardAt.y = max( 0, min( cardAt.y, hud.screen.hi.y - cardHeight ) );
+		parent->winSetPosition( cardAt.x, cardAt.y );
 
 		ICoord2D descPos;
 		win->winGetPosition(&descPos.x, &descPos.y);

@@ -57,6 +57,8 @@
 #include "GameLogic/AITNGuard.h"
 #include "GameLogic/AIStateMachine.h"
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/AIPlayer.h"
+#include "GameLogic/DirectStrikeDirector.h"
 #include "GameLogic/Locomotor.h"
 #include "GameLogic/PartitionManager.h"
 #include "GameLogic/PolygonTrigger.h"
@@ -72,6 +74,7 @@
 #include "GameLogic/Module/PhysicsUpdate.h"
 #include "GameLogic/Module/SpawnBehavior.h"
 #include "GameLogic/Module/StealthUpdate.h"
+#include "GameLogic/Module/TransportContain.h"
 
 #ifdef _INTERNAL
 // for occasional debugging...
@@ -1286,30 +1289,31 @@ static Bool isJetAttackingGround( const Object *source, const Object *victim )
 	return loco != NULL && loco->isJet(source) && source->isAboveTerrain() && !(victim && victim->isAirborneTarget());
 }
 
-//----------------------------------------------------------------------------------------------------------
 /**
- * A jet that has just put its last round into something on the ground and is still in the aim state: it
- * is flying its break-off (computeAttackRunGoal), and the aim state ends the attack once it is clear. Its
- * empty racks would otherwise end the attack on the frame of that round, before the break-off began:
- * AIAttackState::update leaves at once on an empty weapon set, an object attack fails cannotPossiblyAttackObject
- * since an empty weapon estimates no damage, and turning away takes the target out of range.
+ * A jet whose first round of its racks has gone at something on the ground: one run fires them all.
+ * The rest goes whatever the range (Weapon::isRackClipStarted, Weapon::fireWeapon), and whatever the
+ * angle once the jet would otherwise run out (computeAttackRunGoal), since a target swinging out of the
+ * aim cone or inside the minimum range between two rounds used to send the jet round its wide turn for
+ * a second pass with the rest of its racks.
  */
-static Bool isEmptyJetBreakingOff( const Object *source, const Object *victim, StateID attackState )
+static Bool isJetFinishingClip( const Object *source, const Object *victim )
 {
-	return attackState == AttackStateMachine::AIM_AT_TARGET && source->isOutOfAmmo() && isJetAttackingGround(source, victim);
+	const Weapon *weapon = source->getCurrentWeapon();
+	return weapon != NULL && weapon->isRackClipStarted() && isJetAttackingGround(source, victim);
 }
 
-/// out of range, for the attack machine: a jet flying its break-off turns out of range on purpose
+/// out of range, for the attack machine: a jet finishing its racks fires the rest from wherever it is
 static Bool attackOutOfRangeObject( State *thisState, void* userData )
 {
-	return !isEmptyJetBreakingOff(thisState->getMachineOwner(), thisState->getMachineGoalObject(), thisState->getID()) &&
-		outOfWeaponRangeObject(thisState, userData);
+	Object *owner = thisState->getMachineOwner();
+	Object *victim = thisState->getMachineGoalObject();
+	return !isJetFinishingClip(owner, victim) && outOfWeaponRangeObject(thisState, userData);
 }
 
 static Bool attackOutOfRangePosition( State *thisState, void* userData )
 {
-	return !isEmptyJetBreakingOff(thisState->getMachineOwner(), NULL, thisState->getID()) &&
-		outOfWeaponRangePosition(thisState, userData);
+	Object *owner = thisState->getMachineOwner();
+	return !isJetFinishingClip(owner, NULL) && outOfWeaponRangePosition(thisState, userData);
 }
 
 /**
@@ -1321,7 +1325,7 @@ static Bool cannotPossiblyAttackObject( State *thisState, void* userData )
 	Object *obj = thisState->getMachineOwner();
 	Object *victim = thisState->getMachineGoalObject();
 
-	if (obj && victim && !isEmptyJetBreakingOff(obj, victim, thisState->getID()))
+	if (obj && victim)
 	{
 		if( !obj->isAbleToAttack() )
 		{
@@ -1520,6 +1524,7 @@ StateReturnType AIIdleState::update()
 				if (enemy) 
 				{
 	 				ai->aiAttackObject(enemy, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI);
+					ai->noteIdleChase();
 					// weird but true. return state_continue, because if we're here, we're actually an attack state
 					// since we just changed the state, it doesn't really matter what we return here.
 					return STATE_CONTINUE;
@@ -1647,6 +1652,16 @@ void AIInternalMoveToState::xfer( Xfer *xfer )
 	xfer->xferUnsignedInt(&m_blockedRepathTimestamp);
 	xfer->xferBool(&m_adjustDestinations);
 }  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+void AIInternalMoveToState::xferIdle( Xfer *xfer, XferVersion version )
+{
+	xfer->xferBool(&m_adjustDestinations);
+	// an attack move that fails before its new path comes back measures its retry from this
+	// (AIAttackMoveToState::update), so a load must not zero it
+	if (version >= 3)
+		xfer->xferCoord3D(&m_pathGoalPosition);
+}
 
 // ------------------------------------------------------------------------------------------------
 /** Load post process */
@@ -2320,14 +2335,16 @@ void AIMoveAndTightenState::crc( Xfer *xfer )
 void AIMoveAndTightenState::xfer( Xfer *xfer )
 {
   // version
-  XferVersion currentVersion = 1;
+  XferVersion currentVersion = 2;
   XferVersion version = currentVersion;
   xfer->xferVersion( &version, currentVersion );
- 
+
  // extend base class
 	AIInternalMoveToState::xfer(xfer);
 	xfer->xferInt(&m_okToRepathTimes);
 	xfer->xferBool(&m_checkForPath);
+	if (version >= 2)
+		xfer->xferReal(&m_stuckDist);
 }  // end xfer
 
 // ------------------------------------------------------------------------------------------------
@@ -2345,6 +2362,7 @@ StateReturnType AIMoveAndTightenState::onEnter()
 	Object *obj = getMachineOwner();
 	AIUpdateInterface *ai = obj->getAI();
 	m_okToRepathTimes = 1;
+	m_stuckDist = 0.0f;
 	m_checkForPath = true;
 	TheAI->pathfinder()->removeGoal(obj);
 	m_goalPosition = *getMachineGoalPosition();
@@ -2373,6 +2391,19 @@ Bool AIMoveAndTightenState::computePath()
 	Object *obj = getMachineOwner();
 	AIUpdateInterface *ai = obj->getAI();
 	if (ai->isBlockedAndStuck()) {
+		/* A player's gather used to end on the second hold-up wherever it happened, so a unit behind
+			 a parked stranger stood half the map short.  Each hold-up nearer the point than the last by
+			 a cell earns another route; one no nearer means it is as tight as it gets.  The distance
+			 only falls, so this ends.  The computer's gathers keep the single repath. */
+		if (ai->getLastCommandSource() == CMD_FROM_PLAYER)
+		{
+			const Real dx = obj->getPosition()->x - m_goalPosition.x;
+			const Real dy = obj->getPosition()->y - m_goalPosition.y;
+			const Real dist = (Real)sqrt( dx * dx + dy * dy );
+			if (m_stuckDist > 0.0f && dist < m_stuckDist - PATHFIND_CELL_SIZE_F && m_okToRepathTimes < 1)
+				m_okToRepathTimes = 1;
+			m_stuckDist = dist;
+		}
 		if (m_okToRepathTimes>0) {
 			m_okToRepathTimes--;
 			m_waitingForPath = true;
@@ -2657,6 +2688,19 @@ void AIAttackApproachTargetState::xfer( Xfer *xfer )
 	xfer->xferBool(&m_stopIfInRange);
 	xfer->xferBool(&m_isInitialApproach);
 }  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** The first approach is the only one that may turn the turret on whatever passes, and once it is
+	* over it stays over for the attack machine's life: onExit clears the flag and onEnter never sets it.
+	* Loaded back as the constructor's TRUE, a unit that had chased once scanned again on its next
+	* approach and drew the mood check's random offset, which split a loaded game from the one saved
+	* within a few hundred frames. */
+void AIAttackApproachTargetState::xferIdle( Xfer *xfer, XferVersion version )
+{
+	AIInternalMoveToState::xferIdle( xfer, version );
+	if (version >= 3)
+		xfer->xferBool(&m_isInitialApproach);
+}
 
 // ------------------------------------------------------------------------------------------------
 /** Load post process */
@@ -3072,6 +3116,15 @@ void AIAttackPursueTargetState::xfer( Xfer *xfer )
 	xfer->xferBool(&m_stopIfInRange);
 	xfer->xferBool(&m_isInitialApproach);
 }  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** As AIAttackApproachTargetState::xferIdle: the first pursuit's flag, which only onExit touches. */
+void AIAttackPursueTargetState::xferIdle( Xfer *xfer, XferVersion version )
+{
+	AIInternalMoveToState::xferIdle( xfer, version );
+	if (version >= 3)
+		xfer->xferBool(&m_isInitialApproach);
+}
 
 // ------------------------------------------------------------------------------------------------
 /** Load post process */
@@ -3661,8 +3714,11 @@ AIAttackMoveToState::AIAttackMoveToState( StateMachine *machine ) : AIMoveToStat
 	m_isMoveTo = false;
 	m_frameToSleepUntil = 0;
 	m_retryCount = ATTACK_RETRY_COUNT;
+	m_retryDist = 0.0f;
+	m_commandSrc = CMD_FROM_AI;
 	m_engageOrigin.zero();
 	m_victimID = INVALID_ID;
+	clearUntouchables();
 	m_engageStartFrame = 0;
 	m_ammoAtEngage = 0;
 	m_frameToScanOn = 0;
@@ -3703,7 +3759,7 @@ void AIAttackMoveToState::crc( Xfer *xfer )
 void AIAttackMoveToState::xfer( Xfer *xfer )
 {
   // version
-  XferVersion currentVersion = 6;
+  XferVersion currentVersion = 8;
   XferVersion version = currentVersion;
   xfer->xferVersion( &version, currentVersion );
 
@@ -3737,6 +3793,15 @@ void AIAttackMoveToState::xfer( Xfer *xfer )
 	if (version>=6) {
 		xfer->xferUnsignedInt(&m_frameToApproachOn);
 	}
+	if (version>=7) {
+		xfer->xferReal(&m_retryDist);
+		// update branches on it (a player's order retries to the end), so a load must not invent it
+		xfer->xferUser(&m_commandSrc, sizeof(m_commandSrc));
+	}
+	if (version>=8) {
+		for (Int i = 0; i < ATTACK_MOVE_UNTOUCHABLE_SLOTS; ++i)
+			xfer->xferObjectID(&m_untouchableIDs[i]);
+	}
 	xfer->xferSnapshot(m_attackMoveMachine);
 }  // end xfer
 
@@ -3768,11 +3833,13 @@ StateReturnType AIAttackMoveToState::onEnter()
 	m_attackMoveMachine->setState( AI_IDLE );	
 	m_commandSrc = ai->getLastCommandSource();
 	m_retryCount = ATTACK_RETRY_COUNT;
+	m_retryDist = 0.0f;
 	m_frameToSleepUntil = 0;
 
 	m_isEngaging = FALSE;
 	m_chaseWasAllowed = ai->isAllowedToChase();
 	m_victimID = INVALID_ID;
+	clearUntouchables();
 	m_engageStartFrame = 0;
 	m_engageOrigin = *owner->getPosition();
 	m_reengageGoalDistSqr = 0.0f;
@@ -3817,6 +3884,142 @@ static Int countRemainingAmmo( const Object *obj )
 	return total;
 }
 
+//----------------------------------------------------------------------------------------------------------
+/**
+ * Riders who fire out of a transport are its guns on attack move too.  A player's attack order hands
+ * the victim to them (AIGroup.cpp, groupAttackObject), but attack move engaged the transport alone, and
+ * a rider's own scan takes no buildings: an Infantry General's Troop Crawler, whose own weapon is a
+ * stand-in that does next to nothing, drove up to a building and sat there for good while its eight
+ * soldiers looked on.
+ *
+ * Gives victim to every rider that may fire out and can hit it - all of them when the transport has
+ * just picked it, only the idle ones after that, so a rider busy with an enemy of its own finishes it.
+ * TRUE when any rider aboard can hit victim from where the transport stands.
+ */
+static Bool AIAttackMove_putRidersOn( Object *owner, Object *victim, Bool everyone )
+{
+	ContainModuleInterface *contain = owner->getContain();
+	if (contain == NULL || !contain->isPassengerAllowedToFire())
+		return FALSE;
+
+	const ContainedItemsList *riders = contain->getContainedItemsList();
+	if (riders == NULL)
+		return FALSE;
+
+	Bool anyCan = FALSE;
+	for (ContainedItemsList::const_iterator it = riders->begin(); it != riders->end(); ++it)
+	{
+		Object *rider = *it;
+		if (!contain->isPassengerAllowedToFire(rider->getID()) || !rider->isAbleToAttack())
+			continue;
+
+		CanAttackResult result = rider->getAbleToAttackSpecificObject(ATTACK_NEW_TARGET, victim, CMD_FROM_AI);
+		if (result != ATTACKRESULT_POSSIBLE && result != ATTACKRESULT_POSSIBLE_AFTER_MOVING)
+			continue;
+
+		anyCan = TRUE;
+		AIUpdateInterface *riderAI = rider->getAI();
+		if (riderAI != NULL && (everyone || riderAI->isIdle()))
+			riderAI->aiAttackObject(victim, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI);
+	}
+	return anyCan;
+}
+
+/** Whether a template's own weapon set is only its riders' (ArmedRidersUpgradeMyWeaponSet): the
+	* Troop Crawler's dummy gun, which says the riders can shoot and does no work of its own. */
+static Bool AIAttackMove_gunIsTheRiders( const ThingTemplate *tmpl )
+{
+	const ModuleInfo &modules = tmpl->getBehaviorModuleInfo();
+	for (Int m = 0; m < modules.getCount(); ++m)
+		if (modules.getNthName(m).compare("TransportContain") == 0)
+			return ((const TransportContainModuleData *)modules.getNthData(m))->m_armedRidersUpgradeWeaponSet;
+	return FALSE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/**
+ * For a transport whose riders fire out: keeps the riders on the victim, and says when the fight is
+ * one nobody can win from here - no rider can hit the victim, our own gun reaches it but is only the
+ * riders' stand-in (or does it no harm).  Still approaching is not that: a rider out of reach reads as
+ * unable, so the answer waits until our own weapon is in range.
+ */
+Bool AIAttackMoveToState::ridersLeftNothingToFight( void )
+{
+	Object *owner = getMachineOwner();
+	Object *victim = TheGameLogic->findObjectByID(m_victimID);
+	if (victim == NULL || victim->isEffectivelyDead())
+		return FALSE;
+
+	ContainModuleInterface *contain = owner->getContain();
+	if (contain == NULL || !contain->isPassengerAllowedToFire())
+		return FALSE;		// no firing seats: the fight is the owner's own, as before
+
+	if (AIAttackMove_putRidersOn(owner, victim, FALSE))
+		return FALSE;
+
+	// Only a weapon that may aim at the victim says where the fight is: the Battle Bus's 320-range
+	// anti-air dummy counted a building far beyond its riders as in reach, and the bus gave up on it
+	// before it had driven a yard closer.
+	const Bool gunIsTheRiders = AIAttackMove_gunIsTheRiders(owner->getTemplate());
+	const Int antiMask = WeaponSet::getVictimAntiMask(victim);
+	Bool inReach = FALSE;
+	for (Int slot = 0; slot < WEAPONSLOT_COUNT; ++slot)
+	{
+		Weapon *weapon = owner->getWeaponInWeaponSlot((WeaponSlotType)slot);
+		if (weapon == NULL || (weapon->getAntiMask() & antiMask) == 0 || !weapon->isWithinAttackRange(owner, victim))
+			continue;
+		inReach = TRUE;
+		if (!gunIsTheRiders && weapon->estimateWeaponDamage(owner, victim) > 0.0f)
+			return FALSE;
+	}
+	return inReach;
+}
+
+//----------------------------------------------------------------------------------------------------------
+Bool AIAttackMoveToState::isUntouchable( const Object *obj ) const
+{
+	for (Int i = 0; i < ATTACK_MOVE_UNTOUCHABLE_SLOTS; ++i)
+		if (m_untouchableIDs[i] != INVALID_ID && m_untouchableIDs[i] == obj->getID())
+			return TRUE;
+	return FALSE;
+}
+
+/** Newest first; a full list drops its oldest, which at worst lets that one be tried once more. */
+void AIAttackMoveToState::markUntouchable( ObjectID id )
+{
+	for (Int i = 0; i < ATTACK_MOVE_UNTOUCHABLE_SLOTS; ++i)
+		if (m_untouchableIDs[i] == id)
+			return;
+	for (Int i = ATTACK_MOVE_UNTOUCHABLE_SLOTS - 1; i > 0; --i)
+		m_untouchableIDs[i] = m_untouchableIDs[i - 1];
+	m_untouchableIDs[0] = id;
+}
+
+void AIAttackMoveToState::clearUntouchables( void )
+{
+	for (Int i = 0; i < ATTACK_MOVE_UNTOUCHABLE_SLOTS; ++i)
+		m_untouchableIDs[i] = INVALID_ID;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/**
+ * Turkiye's talent 8A, the Firtina firing on the move.  A gun that has to stop to shoot spends an
+ * attack move parked behind the army, so a unit with FIRES_ON_THE_MOVE (StatusBitsUpgrade on the card)
+ * whose current weapon sits on a turret never stops for a fight here: the move runs on, and the turret
+ * takes whatever is in reach on its own clock, the way it does on a plain move (TurretAI's idle and hold
+ * states, friend_checkForIdleMoodTarget).  Nothing out of reach is chased.  Ground units only; an
+ * aircraft keeps its passes.  Read every time, never kept: the bit comes and goes with the card and the
+ * weapon with a weapon set.
+ */
+Bool AIAttackMoveToState::firesOnTheMove() const
+{
+	const Object *owner = getMachineOwner();
+	if (!owner->testStatus(OBJECT_STATUS_FIRES_ON_THE_MOVE) || owner->isUsingAirborneLocomotor())
+		return FALSE;
+	const AIUpdateInterface *ai = owner->getAI();
+	return ai != NULL && ai->getWhichTurretForCurWeapon() != TURRET_INVALID;
+}
+
 void AIAttackMoveToState::startEngaging( Object *victim, Bool allowChase )
 {
 	Object *owner = getMachineOwner();
@@ -3859,6 +4062,9 @@ void AIAttackMoveToState::startEngaging( Object *victim, Bool allowChase )
 	// as on every frame after it.
 	ai->friend_setLastCommandSource(CMD_FROM_AI);
 	m_attackMoveMachine->setState( AI_ATTACK_OBJECT );
+
+	// and riders who fire out of us take the same victim (see AIAttackMove_putRidersOn)
+	AIAttackMove_putRidersOn(owner, victim, TRUE);
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -3975,9 +4181,13 @@ Bool AIAttackMoveToState::hasLeftTheLeash( void )
 	if (!m_isEngaging)
 		return FALSE;
 
+	/* Direct Strike: nobody's hand is on a wave unit, every attack move there is the director's march, so a
+		 human seat's copies fight as a computer seat's do.  Leashed, a Bomb Truck that picked its target from
+		 further than the leash broke off half way there and crawled on at the wave's slowest pace (player
+		 report B8, 2026-11-28). */
 	Object *owner = getMachineOwner();
 	return AIAttackMove_leashBroken(
-						owner->getControllingPlayer()->getPlayerType() == PLAYER_HUMAN,
+						owner->getControllingPlayer()->getPlayerType() == PLAYER_HUMAN && !TheDirectStrikeDirector->isActive(),
 						owner->isUsingAirborneLocomotor(),
 						owner->getPosition()->x - m_engageOrigin.x,
 						owner->getPosition()->y - m_engageOrigin.y,
@@ -4025,6 +4235,10 @@ Object *AIAttackMoveToState::findRetaliationTarget( void )
 
 	Object *attacker = TheGameLogic->findObjectByID( damage->in.m_sourceID );
 	if (attacker == NULL || attacker->isEffectivelyDead())
+		return NULL;
+
+	// nobody aboard could hurt it last time either, so turning on it would only park us again
+	if (isUntouchable( attacker ))
 		return NULL;
 
 	Bool canShootBack = owner->isAbleToAttack() && owner->getRelationship( attacker ) == ENEMIES;
@@ -4152,7 +4366,16 @@ StateReturnType AIAttackMoveToState::update()
 
 	if (!m_attackMoveMachine->isInIdleState())
 	{
-		if (hasLeftTheLeash())
+		if (m_isEngaging && firesOnTheMove())
+		{
+
+			// the card came in mid-fight: break it off and drive on, the turret takes it from here
+			m_attackMoveMachine->setState( AI_IDLE );
+			stopEngaging();
+			ai->friend_setLastCommandSource(m_commandSrc);
+			shouldRepathThisFrame = true;
+		}
+		else if (hasLeftTheLeash())
 		{
 
 			// the victim is walking us off the attack move - let it go and get back on the path.
@@ -4163,15 +4386,27 @@ StateReturnType AIAttackMoveToState::update()
 			requireProgressTowardGoal();
 			shouldRepathThisFrame = true;
 		}
+		else if (((TheGameLogic->getFrame() + owner->getID()) % (UnsignedInt)ATTACK_MOVE_SCAN_RATE) == 0
+						 && ridersLeftNothingToFight())
+		{
+			// Nobody aboard can hurt it, and our own gun is only the riders' or no use against it either:
+			// drive on, and leave it alone for the rest of this order rather than come back and park at it.
+			markUntouchable(m_victimID);
+			m_attackMoveMachine->setState( AI_IDLE );
+			stopEngaging();
+			ai->friend_setLastCommandSource(m_commandSrc);
+			shouldRepathThisFrame = true;
+		}
 		else
 		{
 			//
 			// Something is shooting us while we are busy with somebody else: turn on it instead,
 			// unless the one we are on is in reach and nearly dead (see aiTargetTier).
 			// On our own scan clock, so a fight cannot be restarted every frame by splash damage.
+			// A gun that fires on the move turns on nobody, not even from a crate pickup.
 			//
 			UnsignedInt now = TheGameLogic->getFrame();
-			if (now >= m_frameToScanOn)
+			if (now >= m_frameToScanOn && !firesOnTheMove())
 			{
 				Object *shooter = findRetaliationTarget();
 				Object *victim = TheGameLogic->findObjectByID(m_victimID);
@@ -4215,8 +4450,9 @@ StateReturnType AIAttackMoveToState::update()
 			return STATE_CONTINUE;
 		}
 
+		// a gun that fires on the move takes no fight from here (see firesOnTheMove); scansThisFrame asks the same
 		UnsignedInt now = TheGameLogic->getFrame();
-		if (now >= m_frameToScanOn)
+		if (now >= m_frameToScanOn && !firesOnTheMove())
 		{
 			m_frameToScanOn = now + ATTACK_MOVE_SCAN_RATE;
 			// Scan on our own clock rather than the unit's idle mood clock (seconds apart, long
@@ -4249,6 +4485,8 @@ StateReturnType AIAttackMoveToState::update()
 				Object *scanned = ai->getNextMoodTarget( true, false, true, !mayApproach || nextObjectToAttack != NULL );
 				if (scanned != NULL && !mayApproach && scanned->getID() == m_victimID)
 					scanned = NULL;		// the one we just failed on
+				if (scanned != NULL && isUntouchable(scanned))
+					scanned = NULL;		// the one nobody aboard could hurt (see ridersLeftNothingToFight)
 				if (scanned != NULL && (nextObjectToAttack == NULL || TheAI->prefersTarget(owner, scanned, nextObjectToAttack)))
 					nextObjectToAttack = scanned;
 			}
@@ -4275,6 +4513,31 @@ StateReturnType AIAttackMoveToState::update()
 	}
 
 	StateReturnType ret = AIMoveToState::update();
+	if (ret != STATE_CONTINUE && m_commandSrc == CMD_FROM_PLAYER) {
+		/* A player's attack move ends where the player pointed, not up to eight cells off it after five
+			 tries three seconds apart.  It ends at once when the unit drove a full route to its own spot
+			 by the goal (success on a route that was not the closest-path fallback).  A fallback route that ran out short is
+			 tried again a second later, and keeps being tried while each try stops a cell nearer; five
+			 tries in a row that gain nothing mean the goal cannot be reached from here.  A failure, the
+			 pathfinder coming back with nothing, gets the same five tries: a unit shoved inside a
+			 building's footprint or boxed in by a crowd for a moment is not a goal that cannot be had. */
+		if (ret == STATE_SUCCESS && !ai->getRetryPath())
+			return ret;
+		const Real dx = owner->getPosition()->x - m_pathGoalPosition.x;
+		const Real dy = owner->getPosition()->y - m_pathGoalPosition.y;
+		const Real dist = (Real)sqrt( dx * dx + dy * dy );
+		if (dist < PATHFIND_CELL_SIZE_F * 2.0f)
+			return ret;
+		if (m_retryDist > 0.0f && dist < m_retryDist - PATHFIND_CELL_SIZE_F)
+			m_retryCount = ATTACK_RETRY_COUNT;		// still closing in: the order is being carried out
+		m_retryDist = dist;
+		if (m_retryCount < 1)
+			return ret;
+		m_retryCount--;
+		// we can still shoot while we wait, just not move
+		m_frameToSleepUntil = TheGameLogic->getFrame() + LOGICFRAMES_PER_GAME_SECOND;
+		return STATE_CONTINUE;
+	}
 	if (ret != STATE_CONTINUE) {
 		if (m_retryCount<1) return ret;
 		/* check for close enough. */
@@ -4561,7 +4824,8 @@ void AIFollowWaypointPathState::computeGoal(Bool useGroupOffsets)
 
 	if (!extent.isInRegionNoZ(&m_goalPosition)) {
 		setAdjustsDestination(false); // moving off the map.
-		ai->getCurLocomotor()->setAllowInvalidPosition(true); // allow it to move off the map.
+		if (ai->getCurLocomotor())	// a unit with no locomotor a map script sends along a path
+			ai->getCurLocomotor()->setAllowInvalidPosition(true); // allow it to move off the map.
 		m_appendGoalPosition = true; // Moving off the map.
 	}
 }
@@ -4630,6 +4894,27 @@ const Waypoint *AIFollowWaypointPath_groupInitialWaypoint( const Waypoint *goalW
 }
 
 //----------------------------------------------------------------------------------------------------------
+/** Whether a unit sent down a path "as a team" keeps to its script team's place on the path.  EA's path
+	state shares one current waypoint per team and, for a skirmish computer, calls a waypoint reached once the
+	team's middle stands within SkirmishGroupFudgeDistance (5) per member of it.  The fork's skirmish AI sends
+	the units of its default team out with its waves, and that team is no squad: it holds every unit no script
+	team took, hundreds of them late in a match, spread over the whole map.  Read as one team its middle was
+	within that distance of every waypoint at once (400 members reach 2,000), so the road was walked in as
+	many frames as it had points and the units stood idle where they had been sent from.  An Elo 4200 Infantry
+	General against a walled human had 674 of its 680 units at home at minute 25 and 280,000 in the bank at
+	minute 40, re-sending the same three hundred every sixteen seconds.  Such a unit walks with its AIGroup
+	alone: the group's pace and its place in it, as before, and a waypoint of its own. */
+//----------------------------------------------------------------------------------------------------------
+static Bool walksWithScriptTeam( Object *obj )
+{
+	Player *owner = obj->getControllingPlayer();
+	if( owner == NULL || obj->getTeam() == NULL || obj->getTeam() != owner->getDefaultTeam() )
+		return TRUE;
+	AIPlayer *ai = owner->getAIPlayer();
+	return ai == NULL || !ai->runsOwnAI();
+}
+
+//----------------------------------------------------------------------------------------------------------
 StateReturnType AIFollowWaypointPathState::onEnter()
 {
 	m_appendGoalPosition = false; // not moving off the map at this point.
@@ -4677,7 +4962,8 @@ StateReturnType AIFollowWaypointPathState::onEnter()
 
 	Real speed = FAST_AS_POSSIBLE;
 	if (m_moveAsGroup && m_currentWaypoint) {
-		obj->getTeam()->setCurrentWaypoint(m_currentWaypoint);
+		if (walksWithScriptTeam(obj))
+			obj->getTeam()->setCurrentWaypoint(m_currentWaypoint);
 		AIGroup *group = ai->getGroup();
 		if (group) {
 			speed = group->getSpeed();
@@ -4767,7 +5053,9 @@ StateReturnType AIFollowWaypointPathState::update()
 			m_appendGoalPosition = false; // just did it.
 		}
 	}
-	if (m_moveAsGroup && m_currentWaypoint != obj->getTeam()->getCurrentWaypoint()) {
+	// a unit of a fork AI's default team keeps its own waypoint and arrives by its own feet (walksWithScriptTeam)
+	const Bool withTeam = m_moveAsGroup && walksWithScriptTeam(obj);
+	if (withTeam && m_currentWaypoint != obj->getTeam()->getCurrentWaypoint()) {
 		m_priorWaypoint = m_currentWaypoint;
 		m_currentWaypoint = obj->getTeam()->getCurrentWaypoint();
 		if (m_currentWaypoint == NULL) {
@@ -4796,7 +5084,7 @@ StateReturnType AIFollowWaypointPathState::update()
 	// We may want to allow ourselves to bail out of this one early. In order to do this, we check and
 	// see if we're moving as a group, and then if our team is owned by an AI Skirmish player. 
 	// If it is, then we compute the group centroid, and see if it is within some distance of the 
-	if (m_moveAsGroup) {
+	if (withTeam) {
 		if (obj->getControllingPlayer()->isSkirmishAIPlayer()) {
 			Team *team = obj->getTeam();
 			AIGroup *group = TheAI->createGroup();
@@ -4839,9 +5127,9 @@ StateReturnType AIFollowWaypointPathState::update()
 			ai->setCompletedWaypoint(m_priorWaypoint);			
 			return STATE_SUCCESS;
 		}
-		if (m_moveAsGroup) {
+		if (withTeam) {
 			obj->getTeam()->setCurrentWaypoint(m_currentWaypoint);
-		} 
+		}
 		
 		computeGoal(false);
 		if (getAdjustsDestination() && ai->isDoingGroundMovement()) {
@@ -4944,7 +5232,10 @@ StateReturnType AIFollowWaypointPathExactState::onEnter()
 	StateReturnType ret = AIInternalMoveToState::onEnter();
 	ai->setPathFromWaypoint(currentWaypoint, &groupOffset);	
 	m_lastWaypoint = currentWaypoint;
-	ai->getCurLocomotor()->setAllowInvalidPosition(true); // allow it to move off the map.
+	// A map script can run TEAM_FOLLOW_WAYPOINTS_EXACT on a unit with no locomotor (a repack's shell map
+	// did, eight v4.0.0 reports); the move below goes nowhere for it, as every other state's does.
+	if (ai->getCurLocomotor())
+		ai->getCurLocomotor()->setAllowInvalidPosition(true); // allow it to move off the map.
 
 	//Kris: October 4, 2002 -- Commented out by guidance of John A.
 	//			Artist couldn't load his map, and turned out that it was because
@@ -4968,7 +5259,8 @@ void AIFollowWaypointPathExactState::onExit( StateExitType status )
 	if (ai) {
 		ai->setCompletedWaypoint(m_lastWaypoint);			
 		ai->setCanPathThroughUnits(false);
-		ai->getCurLocomotor()->setAllowInvalidPosition(false); // turn off allow it to move off the map.
+		if (ai->getCurLocomotor())
+			ai->getCurLocomotor()->setAllowInvalidPosition(false); // turn off allow it to move off the map.
 	}
 }
 
@@ -5679,7 +5971,7 @@ Bool AIAttackAim_needsRunOut( Real relX, Real relY, Real turnRadius, Real cosAim
  * the straight chase.
  */
 Coord3D AIAttackAimAtTargetState::computeAttackRunGoal( Object *source, const Weapon *weapon, const Coord3D &targetPos,
-																												Real relAngle, Real aimDelta )
+																												Real relAngle, Real &aimDelta )
 {
 	const Locomotor *loco = source->getAI()->getCurLocomotor();
 	const Object *victim = m_isAttackingObject ? getMachineGoalObject() : NULL;
@@ -5716,14 +6008,14 @@ Coord3D AIAttackAimAtTargetState::computeAttackRunGoal( Object *source, const We
 	// back round on a Scorpion 120 off its wing) broke off before the cone every pass and never fired.
 	// A clip already started is finished first, as EA's jets did: a break-off between two rounds turned
 	// the nose out of the cone before the next, and a Stealth Fighter lining up late on a moving Scorpion
-	// put one missile of two out a pass. An unlimited clip still breaks off by distance.
+	// put one missile of two out a pass. An unlimited clip still breaks off by distance. A jet's racks are
+	// all fired on the run that started them (isJetFinishingClip): a round still in the aim cone waits for
+	// it as before, and only a run-out between two rounds is traded for firing the rest there and then,
+	// which aimDelta, handed back to the aim state, lets through.
 	// A jet whose racks are empty until it lands (the Raptor, the MiG, the Aurora, the Stealth Fighter)
-	// spends its clip on the frame of its last round, and that used to end the attack there and then:
-	// the break-off never happened, and the flight home went on over the target or turned across it.
-	// It now turns away the moment the last round is gone, wherever that was, and holds the turn until
-	// the target is behind it and the run-out distance away; AIAttackState::update keeps the attack
-	// alive for that.
-	const Bool racksEmpty = source->isOutOfAmmo();
+	// ends the attack on the frame of its last round and its flight home turns it back from there
+	// (AIAttackState::update, Locomotor::flyJet). From 4.0 it flew a break-off away from the target
+	// first, a quarter turn the owner saw as a wide 90 before the jet came round for home.
 	const Bool clipSpent = weapon->getClipSize() == 0 || weapon->getRemainingAmmo() == 0;
 	const Real distSqr = dx*dx + dy*dy;
 	const Real along = dx*dir->x + dy*dir->y;
@@ -5732,16 +6024,24 @@ Coord3D AIAttackAimAtTargetState::computeAttackRunGoal( Object *source, const We
 	Real reach = weapon->getAttackRange(source) + source->getGeometryInfo().getBoundingSphereRadius();
 	if (victim)
 		reach += victim->getGeometryInfo().getBoundingSphereRadius();
-	const Bool breaksOff = !m_isRunningOut && (racksEmpty ? along > 0.0f :
-												 clipSpent && fabs(relAngle) < aimDelta && breakOffDist < reach && distSqr < sqr(breakOffDist));
+	const Bool breaksOff = !m_isRunningOut && clipSpent && fabs(relAngle) < aimDelta && breakOffDist < reach &&
+												 distSqr < sqr(breakOffDist);
 
 	if (breaksOff)
 		m_isRunningOut = TRUE;
 	else if (m_isRunningOut)
-		m_isRunningOut = distSqr < sqr(runOutDist) || (racksEmpty && along > 0.0f);
-	else if (!racksEmpty && fabs(relAngle) >= aimDelta)
+		m_isRunningOut = distSqr < sqr(runOutDist);
+	else if (fabs(relAngle) >= aimDelta)
 		m_isRunningOut = AIAttackAim_needsRunOut(along - entryDist, dir->x*dy - dir->y*dx, turnRadius,
 																						 Cos(aimDelta), minRange);
+
+	// halfway through its racks, a jet that would have to run out and come round for the rest fires it
+	// now at whatever angle instead, and the missiles steer themselves
+	if (m_isRunningOut && isJetFinishingClip(source, victim))
+	{
+		m_isRunningOut = FALSE;
+		aimDelta = PI + 0.035f;
+	}
 
 	// -scenario only: the run, frame by frame, which jetbreak.txt reads
 	if (!TheGlobalData->m_scenarioFile.isEmpty())
@@ -5755,20 +6055,10 @@ Coord3D AIAttackAimAtTargetState::computeAttackRunGoal( Object *source, const We
 		return targetPos;
 
 	// still facing the target: turn away from it, to the side it is not on; once it is behind, hold the
-	// heading until there is room to come back round. With the racks empty the side is the one whose turn,
-	// flown from the bank the jet is already in, passes the target wider (Locomotor_jetBreakOffSide), and
-	// the goal is put well round on it so the turn is flown hard that way.
+	// heading until there is room to come back round.
 	Coord3D goal = *pos;
 	const Real dist = sqrt(distSqr);
-	if (along > 0.0f && dist > 0.0f && racksEmpty)
-	{
-		const Real side = loco->calcJetBreakOffSide(source, along, dir->x*dy - dir->y*dx);
-		const Real COS_BREAK = -0.5f;					// 120 degrees round from the nose
-		const Real SIN_BREAK = 0.8660254f;
-		goal.x += (dir->x*COS_BREAK - side*dir->y*SIN_BREAK) * runOutDist;
-		goal.y += (dir->y*COS_BREAK + side*dir->x*SIN_BREAK) * runOutDist;
-	}
-	else if (along > 0.0f && dist > 0.0f)
+	if (along > 0.0f && dist > 0.0f)
 	{
 		goal.x -= dx / dist * runOutDist;
 		goal.y -= dy / dist * runOutDist;
@@ -5878,7 +6168,7 @@ StateReturnType AIAttackAimAtTargetState::update()
 		Weapon* weapon = source->getCurrentWeapon();
 		Real aimDelta = weapon ? weapon->getAimDelta() : 0.0f;
 		
-		if (aimDelta < REL_THRESH) 
+		if (aimDelta < REL_THRESH)
 		{
 			aimDelta = REL_THRESH;
 		}
@@ -5899,17 +6189,11 @@ StateReturnType AIAttackAimAtTargetState::update()
 		}
 		else
 		{
+			// a jet whose last round just went has nothing left to aim: its flight home takes over
+			if (source->isOutOfAmmo())
+				return STATE_FAILURE;
 			const Coord3D &targetPos = m_isAttackingObject ? *victim->getPosition() : *getMachineGoalPosition();
 			sourceAI->setLocomotorGoalPositionExplicit(computeAttackRunGoal(source, weapon, targetPos, relAngle, aimDelta));
-			// A jet with its racks empty is only still here to fly its break-off, and the attack ends with it.
-			// Nothing is shot any more, so nothing takes it for a jet that is attacking: an Aurora stays
-			// supersonic and hard to hit while it is, and the run's end gave that up as soon as the bomb went.
-			if (source->isOutOfAmmo())
-			{
-				source->clearStatus( MAKE_OBJECT_STATUS_MASK2( OBJECT_STATUS_IS_ATTACKING, OBJECT_STATUS_IS_AIMING_WEAPON ) );
-				source->clearModelConditionState( MODELCONDITION_ATTACKING );
-				return m_isRunningOut ? STATE_CONTINUE : STATE_FAILURE;
-			}
 		}
 
 		if (fabs(relAngle) < aimDelta /*&& !m_preAttackFrames*/ )
@@ -6084,6 +6368,9 @@ static void holdToRetailFireCycle( Object *obj, const Weapon *fired )
 
 	// every slot that fired this frame (linked turrets fire them all), and every slot a shared reload
 	// stamped; rounding a frame already on the grid leaves it there, so a slot met twice is no matter
+	// Ticks at every GAME_SPEED_PERCENT, not game time: the grid is the aim-fire loop's two state hops,
+	// which take two ticks whatever a tick is worth.  Retail's grid at 150 would be 1.33 ticks, which no
+	// frame count holds, and a one-tick grid would lift every weapon this state fires off its rate.
 	const UnsignedInt CYCLE = 2 * LOGICFRAMES_PER_RETAIL_FRAME;
 	const Bool shared = obj->isReloadTimeShared();
 	for( Int slot = PRIMARY_WEAPON; slot < WEAPONSLOT_COUNT; ++slot )
@@ -6155,9 +6442,10 @@ StateReturnType AIAttackFireWeaponState::update()
 	// The victim can leave range between the aim and the shot: a vehicle driving off while Jarmen Kell
 	// turns to snipe it. fireWeaponTemplate then refuses the shot, but the round is already off the
 	// clip, so a one-round ability went on cooldown with nothing hit. Back to aiming instead, which
-	// closes the distance. A contained shooter is left alone, its range comes from a fire point.
+	// closes the distance. A contained shooter is left alone, its range comes from a fire point, and so
+	// is a jet finishing its racks, which fires them whatever the range.
 	if (m_att->isAttackingObject() && !weapon->getTemplate()->isLeechRangeWeapon() && !obj->isContained()
-			&& !weapon->isWithinAttackRange(obj, victim))
+			&& !isJetFinishingClip(obj, victim) && !weapon->isWithinAttackRange(obj, victim))
 	{
 		return STATE_FAILURE;
 	}
@@ -6218,6 +6506,13 @@ StateReturnType AIAttackFireWeaponState::update()
 				{
 					getMachine()->setGoalObject(victim);
 					m_att->notifyNewVictimChosen(victim);
+					/* A dozer that goes to clear a mine on its own is given one shot (DozerAIUpdate's bored
+						 look), so the attack ended on the first mine of a field even with the next one picked
+						 here, and the dozer stood idle beside it.  A Demo Trap spares a dozer only while it is
+						 attacking with its disarm tools, so the next barrels of the cluster went off under it.
+						 The mine it moves on to gets its shot too. */
+					if (weapon->getMaxShotCount() <= 0)
+						weapon->setMaxShotCount(1);
 				}
 			}
 		}
@@ -6369,6 +6664,31 @@ void AIAttackState::xfer( Xfer *xfer )
 }  // end xfer
 
 // ------------------------------------------------------------------------------------------------
+void AIGuard_xferSubStates( Xfer *xfer, StateMachine *machine, AttackExitConditionsInterface *exitConditions,
+	Bool follow, AIAttackState *&attackState, AIEnterState **enterState )
+{
+	Bool hasAttack = attackState != NULL;
+	xfer->xferBool( &hasAttack );
+	if (hasAttack)
+	{
+		if (attackState == NULL)
+			attackState = newInstance(AIAttackState)( machine, follow, TRUE, FALSE, exitConditions );
+		xfer->xferSnapshot( attackState );
+	}
+	if (enterState)
+	{
+		Bool hasEnter = *enterState != NULL;
+		xfer->xferBool( &hasEnter );
+		if (hasEnter)
+		{
+			if (*enterState == NULL)
+				*enterState = newInstance(AIEnterState)( machine );
+			xfer->xferSnapshot( *enterState );
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
 /** Load post process */
 // ------------------------------------------------------------------------------------------------
 void AIAttackState::loadPostProcess( void )
@@ -6443,7 +6763,10 @@ static ObjectID mobNexusOf( const Object *victim )
 /** An order to attack one member of an Angry Mob is an order to attack the mob.  The mob is selected
 	  and ordered as one, and the attacker that killed the one it was pointed at stood idle beside the
 	  other nine.  So the attack carries on to whichever of the victim's mob is nearest, until the nexus has nobody left, by the same means ContinueAttackRange swaps the victim
-	  inside this state.  An attack that ends for any other reason still ends. */
+	  inside this state.  An attack that ends for any other reason still ends.
+	  The nearest member has to stand within the attacker's reach plus MOB_CARRY_ON_MARGIN: one that ran
+	  off across the map is not part of the fight any more, and chasing it took the attacker after it. */
+#define MOB_CARRY_ON_MARGIN (5.0f * PATHFIND_CELL_SIZE_F)
 Bool AIAttackState::carryOnThroughMob()
 {
 	if (!m_isAttackingObject || m_victimNexusID == INVALID_ID || m_attackMachine == NULL)
@@ -6454,6 +6777,12 @@ Bool AIAttackState::carryOnThroughMob()
 	Object *source = getMachineOwner();
 	Object *mate = spawn ? spawn->getClosestSlave( source->getPosition() ) : NULL;
 	if (mate == NULL || mate->isEffectivelyDead() || mate == source)
+		return FALSE;
+
+	const Real reach = source->getLargestWeaponRange() + MOB_CARRY_ON_MARGIN;
+	const Real dx = mate->getPosition()->x - source->getPosition()->x;
+	const Real dy = mate->getPosition()->y - source->getPosition()->y;
+	if (dx*dx + dy*dy > sqr(reach))
 		return FALSE;
 
 	AIUpdateInterface *ai = source->getAI();
@@ -6570,22 +6899,26 @@ StateReturnType AIAttackState::update()
 {
 	USE_PERF_TIMER(AIAttackState)
 	// if we've met the conditions specified by m_attackParameters, we consider ourselves "successful."
-	if (m_attackParameters && m_attackParameters->shouldExit(getMachine())) 
+	if (m_attackParameters && m_attackParameters->shouldExit(getMachine()))
 	{
 		return STATE_SUCCESS;
 	}
 
 	Object* source = getMachineOwner();
-	
+
+	// the aggressive stance's leash: a victim that has left the circle the unit took it in is let go,
+	// and the unit walks back to its post (AIUpdateInterface::isPastLeash)
+	if (m_isAttackingObject && source->getAI()->isPastLeash(getMachineGoalObject()))
+	{
+		return STATE_SUCCESS;
+	}
+
 	// if all of our weapons are out of ammo, can't attack.
-	// (this can happen for units which never auto-reload, like the Raptor)
-	// ... except to fly the break-off of the run that emptied them (isEmptyJetBreakingOff), which is all
-	// the attack has left to do, so nothing below it applies
+	// (this can happen for units which never auto-reload, like the Raptor, whose flight home then turns
+	// it back at once: JetAIUpdate's return and Locomotor::flyJet's hard turn)
 	if (source->isOutOfAmmo() && !source->isKindOf(KINDOF_PROJECTILE))
 	{
-		if (!isEmptyJetBreakingOff(source, getMachineGoalObject(), m_attackMachine->getCurrentStateID()))
-			return STATE_FAILURE;
-		return CONVERT_SLEEP_TO_CONTINUE(m_attackMachine->updateStateMachine());
+		return STATE_FAILURE;
 	}
 
 	if (m_isAttackingObject)

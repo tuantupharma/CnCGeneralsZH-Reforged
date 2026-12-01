@@ -122,6 +122,14 @@ WindowMsgHandledType GadgetTextEntryInput( GameWindow *window, UnsignedInt msg,
 				return MSG_HANDLED;
 			};
 
+			// A control character is no letter.  Backspace takes the last one off, as its key does; every other
+			// one stays out of the text, where the font drew it as a box.  IMEManager keeps them from the keyboard,
+			// but a character sent another way (the -control socket's uitype) came straight in.
+			if( ch == u'\b' )
+				return GadgetTextEntryInput( window, GWM_CHAR, KEY_BACKSPACE, KEY_STATE_DOWN );
+			if( ch < 32 || ch == 127 )
+				return MSG_HANDLED;
+
 			if( ch )
 			{
 				// Constrain keys based on rules for entry box.
@@ -229,10 +237,11 @@ WindowMsgHandledType GadgetTextEntryInput( GameWindow *window, UnsignedInt msg,
 						parent = window->winGetParent();
 						if(parent && !BitTest(parent->winGetStyle(), GWS_COMBO_BOX))
 							parent = NULL;
-						if(parent)
-							TheWindowManager->winNextTab(parent);
+						GameWindow *from = parent ? parent : window;
+						if( mData1 == KEY_TAB && BitTest( mData2, KEY_STATE_SHIFT ) )	// Shift+Tab goes back
+							TheWindowManager->winPrevTab(from);
 						else
-							TheWindowManager->winNextTab(window);
+							TheWindowManager->winNextTab(from);
 					}
 					
 					break;

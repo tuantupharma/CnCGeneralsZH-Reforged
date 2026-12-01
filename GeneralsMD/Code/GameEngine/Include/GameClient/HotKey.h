@@ -130,9 +130,11 @@ public:
 		* grid's letter (commandBarGridKey) comes before the fixed and label letters. */
 	static WideChar playerButtonKey( const AsciiString& button, WideChar labelKey, Int commandType,
 		Int barSlot = -1, Int upgradeRank = -1 );
-	/// playerButtonKey over `keys` (lower case button name to letter, 0 for none) in place of the file's
+	/** playerButtonKey over `keys` (lower case button name to letter, 0 for none) in place of the file's,
+		* under keyboard scheme `scheme` (HOTKEY_SCHEME_*, -1 the scheme in force).  Under Red Alert a
+		* label's letter the player did not choose also gives way when the scheme's table binds it bare. */
 	static WideChar buttonKeyIn( const AsciiString& button, WideChar labelKey, Int commandType,
-		const std::map< std::string, WideChar >& keys, Int barSlot = -1, Int upgradeRank = -1 );
+		const std::map< std::string, WideChar >& keys, Int barSlot = -1, Int upgradeRank = -1, Int scheme = -1 );
 	/** The grid's letter for command bar window slot barSlot: column barSlot / 2, row barSlot % 2,
 		* Q W E R T Y U I O along the top and A S D F G H J K L along the bottom.  The k-th upgrade
 		* (upgradeRank k) takes X C V B N instead, a sixth or later its slot's letter.  0 past the grid. */
@@ -157,13 +159,15 @@ public:
 	/// CommandBarGrid in Hotkeys.ini: every command bar button keyed by its window slot
 	static Bool commandBarGrid( void );
 	static void setCommandBarGrid( Bool grid );
-	static WideChar fixedKey( const AsciiString& button, Int commandType );	///< the bar's fixed letter, or 0
+	/// the bar's fixed letter under `scheme` (-1 the scheme in force), or 0; Red Alert's Sell is L
+	static WideChar fixedKey( const AsciiString& button, Int commandType, Int scheme = -1 );
 	/// FixedOrderKeys in Hotkeys.ini: FALSE gives the orders their labels' letters, as shipped
 	static Bool fixedOrderKeys( void );
 	static void setFixedOrderKeys( Bool fixed );
 
-	/// Hotkeys.ini out of the user data folder: the button letters afresh, its CommandMap blocks over
-	/// the records the MetaMap holds.  A block that will not parse ends the file there.
+	/// The scheme in force (MetaMap::applyScheme) over the records, then its file out of the user data
+	/// folder (HotkeyScheme_fileName: Hotkeys.ini, HotkeysRedAlert.ini): the button letters afresh, its
+	/// CommandMap blocks over the records the MetaMap holds.  A block that will not parse ends the file there.
 	static void loadPlayerKeys( void );
 	/// Every key as the engine started with them, from the language's CommandMap.ini and Hotkeys.ini
 	/// again, so a file the options menu has just written counts from the next key press.
@@ -222,6 +226,9 @@ struct HotkeysFile
 	* and the holds it puts on a modifier alone: Force Attack, waypoints and prefer selection
 	* (loadCommands in hotkeys.js). */
 std::vector< HotkeyCommandRow > Hotkeys_commandRows( const std::string& commandMapText );
+/** Whether two commands on one chord clash: the observer HUD's OBSERVER_ commands keep a space of
+	* their own, so one of them and a player's command share a key freely (MetaEventTranslator). */
+Bool Hotkeys_canClash( const std::string& one, const std::string& other );
 /** The player's part of a Hotkeys.ini text, and the launcher's part as it stands (parseOverrides). */
 HotkeysFile Hotkeys_parse( const std::string& text, const std::vector< HotkeyCommandRow >& rows );
 /** The file for these keys, byte for byte what the launcher writes for the same player part. */
@@ -229,6 +236,17 @@ std::string Hotkeys_format( const HotkeysFile& file, const std::vector< HotkeyCo
 /** The launcher's part's own blocks, by name to its Key line (CommandMap) or letter (CommandButtonHotKey). */
 void Hotkeys_launcherKeys( const std::string& launcherPart, std::map< std::string, HotkeyBinding > *commands,
 	std::map< std::string, std::string > *buttons );
+/** The CommandButtonHotKey block that holds a button's key in bar slot barSlot (0 up, -1 off the bar),
+	* where the options menu's page writes it: "<button>@<barSlot + 1>" when the player's part or the
+	* launcher's has one, the game reading that before the bare "<button>" (HotKeyManager::buttonKeyIn),
+	* else the bare block.  Spelled as the file already spells it, so the launcher's block of that name is
+	* the one Hotkeys_format drops. */
+std::string Hotkeys_buttonBlock( const HotkeysFile& file, const std::map< std::string, std::string >& launcherButtons,
+	const std::string& button, Int barSlot );
+/** The player's own key for a button in bar slot barSlot back to gameLetter ("" for none), the key it has
+	* without his blocks: his slot block goes, or takes gameLetter while his bare block would say otherwise
+	* in that slot; without a slot block his bare block goes. */
+void Hotkeys_resetButton( HotkeysFile *file, const std::string& button, Int barSlot, const std::string& gameLetter );
 /** Whether a KEY_ name is one the launcher reads (hotkeys.js, KEY_NAMES). */
 Bool Hotkeys_isKeyName( const std::string& key );
 /** English words for a binding, the launcher's chordText: "Ctrl + F", "Alt", "Num 4"; empty for none. */

@@ -105,7 +105,8 @@
 W3DVideoBuffer::W3DVideoBuffer( VideoBuffer::Type format )
 : VideoBuffer(format),
 	m_texture(NULL),
-	m_surface(NULL)
+	m_surface(NULL),
+	m_staging(NULL)
 {
 
 }
@@ -142,8 +143,21 @@ Bool W3DVideoBuffer::allocate( UnsignedInt width, UnsignedInt height )
 
 	if ( lock() == NULL )
 	{
-		free();
-		return FALSE;
+		// The texture's own level would not lock at a pitch that holds a row (report 3866, an Intel
+		// UHD 730, answered 16 for 1024 pixels).  The movie is then written into a system memory
+		// surface, whose rows the runtime lays out itself, and the device moves it onto a default
+		// pool texture with UpdateSurface on unlock; the Direct3D 11 copy is filled from the same
+		// system memory rows.  Nothing reads or writes the texture's lock any more.
+		m_texture->Release_Ref();
+		m_texture = MSGNEW("TextureClass") TextureClass ( m_textureWidth, m_textureHeight, w3dFormat, MIP_LEVELS_1, TextureClass::POOL_DEFAULT );
+		m_staging = NEW_REF( SurfaceClass, ( m_textureWidth, m_textureHeight, w3dFormat ) );
+		DEBUG_LOG(( "W3DVideoBuffer::allocate - %ux%u movie goes through a system memory copy\n", m_width, m_height ));
+
+		if ( lock() == NULL )
+		{
+			free();
+			return FALSE;
+		}
 	}
 
 	unlock();
@@ -174,14 +188,66 @@ void*		W3DVideoBuffer::lock( void )
 		unlock();
 	}
 
-	m_surface = m_texture->Get_Surface_Level();		
+	if ( m_staging != NULL )
+	{
+		m_staging->Add_Ref();
+		m_surface = m_staging;
+	}
+	else
+	{
+		m_surface = m_texture->Get_Surface_Level();
+	}
 
 	if ( m_surface )
 	{
 		mem = m_surface->Lock( (Int*) &m_pitch );
 	}
 
+	// BinkCopyToBuffer writes m_height rows of m_width pixels at m_pitch, trusting the surface to
+	// hold them.  Report 3866 (v4.0.0, Intel UHD 730) locked the EA logo's texture with a pitch of
+	// 16: the 486 rows of 2880 bytes went 10 KB past the pixels in opaque black and over the
+	// surface's own object.  A level too small for the movie is refused, so the frame is skipped
+	// instead of written over the heap; allocate() then moves the movie to the system memory copy.
+	if ( mem != NULL )
+	{
+		SurfaceClass::SurfaceDescription desc;
+		m_surface->Get_Description( desc );
+		const UnsignedInt rowBytes = ( m_xPos + m_width ) * bytesPerPixel( m_format );
+		if ( rowBytes == 0 || (Int)m_pitch <= 0 || m_pitch < rowBytes || desc.Height < m_yPos + m_height )
+		{
+			static Bool reported = FALSE;
+			if ( !reported )
+			{
+				reported = TRUE;
+				DEBUG_LOG(( "W3DVideoBuffer::lock - refused a %ux%u format %d %s locked at pitch %d for a %ux%u movie needing %u bytes a row\n",
+					desc.Width, desc.Height, (Int)desc.Format, m_staging != NULL ? "system memory copy" : "level",
+					(Int)m_pitch, m_width, m_height, rowBytes ));
+			}
+			// Not unlock(): that would carry the refused copy onto the texture.
+			m_surface->Unlock();
+			m_surface->Release_Ref();
+			m_surface = NULL;
+			mem = NULL;
+		}
+	}
+
 	return mem;
+}
+
+//============================================================================
+// W3DVideoBuffer::bytesPerPixel
+//============================================================================
+
+UnsignedInt W3DVideoBuffer::bytesPerPixel( VideoBuffer::Type format )
+{
+	switch ( format )
+	{
+		case TYPE_X8R8G8B8:	return 4;
+		case TYPE_R8G8B8:		return 3;
+		case TYPE_R5G6B5:
+		case TYPE_X1R5G5B5:	return 2;
+	}
+	return 0;
 }
 
 //============================================================================
@@ -193,6 +259,15 @@ void		W3DVideoBuffer::unlock( void )
 	if ( m_surface != NULL )
 	{
 		m_surface->Unlock();
+		if ( m_surface == m_staging )
+		{
+			SurfaceClass *level = m_texture->Get_Surface_Level();
+			if ( level != NULL )
+			{
+				level->Copy( m_xPos, m_yPos, m_xPos, m_yPos, m_width, m_height, m_staging );
+				level->Release_Ref();
+			}
+		}
 		m_surface->Release_Ref();
 		m_surface = NULL;
 	}
@@ -222,6 +297,7 @@ void	W3DVideoBuffer::free( void )
 		m_texture = NULL;
 	}
 	m_surface = NULL;
+	REF_PTR_RELEASE( m_staging );
 
 	VideoBuffer::free();
 }

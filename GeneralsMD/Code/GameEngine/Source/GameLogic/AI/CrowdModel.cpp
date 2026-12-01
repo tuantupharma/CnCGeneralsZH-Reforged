@@ -28,6 +28,37 @@
 #include "GameLogic/CrowdModel.h"
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Object.h"
+#include "Common/GameState.h"
+#include "Common/Xfer.h"
+
+//-------------------------------------------------------------------------------------------------
+void CrowdCorridor::xferSamples( Xfer *xfer )
+{
+	UnsignedInt count = (UnsignedInt)m_samples.size();
+	xfer->xferUnsignedInt( &count );
+	if( xfer->getXferMode() == XFER_LOAD )
+	{
+		// build() caps the samples at CROWD_MAX_SAMPLES; a count far past that is a damaged save
+		if( count > 4 * (UnsignedInt)CROWD_MAX_SAMPLES )
+			throw SC_INVALID_DATA;
+		m_samples.resize( count );
+	}
+	for( UnsignedInt i = 0; i < count; ++i )
+	{
+		Sample &s = m_samples[ i ];
+		xfer->xferCoord3D( &s.pos );
+		xfer->xferReal( &s.tan.x );
+		xfer->xferReal( &s.tan.y );
+		xfer->xferReal( &s.left );
+		xfer->xferReal( &s.right );
+		xfer->xferReal( &s.along );
+		Int layer = (Int)s.layer;
+		xfer->xferInt( &layer );
+		if( xfer->getXferMode() == XFER_LOAD && ( layer < LAYER_GROUND || layer > LAYER_LAST ) )
+			throw SC_INVALID_DATA;
+		s.layer = (PathfindLayerEnum)layer;
+	}
+}
 
 //-------------------------------------------------------------------------------------------------
 CrowdCorridor::CrowdCorridor( void )
@@ -66,54 +97,6 @@ static Real crowdExtent( const Object *obj, const LocomotorSet& locomotorSet, Pa
 		room -= obj->getGeometryInfo().getBoundingCircleRadius();
 
 	return room > 0.0f ? room : 0.0f;
-}
-
-//-------------------------------------------------------------------------------------------------
-void Crowd_routeFromPath( Path *path, CrowdRoute *out )
-{
-	out->clear();
-	for (const PathNode *n = path->getFirstNode(); n; n = n->getNextOptimized())
-	{
-		CrowdRoutePoint p;
-		p.pos = *n->getPosition();
-		p.layer = n->getLayer();
-		out->push_back( p );
-	}
-}
-
-static const Real CROWD_LANE_MIN_COS = 0.5f;		///< a hairpin stretches a corner's offset no more than twice
-
-//-------------------------------------------------------------------------------------------------
-Bool Crowd_laneCorner( const Coord3D& a, const Coord3D& c, const Coord3D& b, Real offset, Coord2D *shift )
-{
-	Coord2D in, onward;
-	in.x = c.x - a.x;				in.y = c.y - a.y;
-	onward.x = b.x - c.x;		onward.y = b.y - c.y;
-	if (in.length() < 0.01f || onward.length() < 0.01f)
-		return FALSE;
-	in.normalize();
-	onward.normalize();
-
-	Coord2D miter;
-	miter.x = -in.y - onward.y;
-	miter.y = in.x + onward.x;
-	Real stretch = 1.0f;
-	if (miter.length() < 0.01f)
-	{
-		// the route doubles straight back: the lane keeps the side it was on
-		miter.x = -in.y;
-		miter.y = in.x;
-	}
-	else
-	{
-		miter.normalize();
-		const Real cosHalf = miter.x * -in.y + miter.y * in.x;
-		stretch = 1.0f / ((cosHalf > CROWD_LANE_MIN_COS) ? cosHalf : CROWD_LANE_MIN_COS);
-	}
-	const Real reach = offset * stretch;
-	shift->x = miter.x * reach;
-	shift->y = miter.y * reach;
-	return TRUE;
 }
 
 //-------------------------------------------------------------------------------------------------

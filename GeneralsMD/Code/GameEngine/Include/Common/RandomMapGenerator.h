@@ -34,7 +34,7 @@
 	rather than desyncing partway through it. The fingerprint test in
 	test_gameengine.cpp fails until the version and the recorded CRCs agree, so
 	the bump cannot be forgotten. */
-#define RANDOM_MAP_GENERATOR_VERSION 18
+#define RANDOM_MAP_GENERATOR_VERSION 26
 
 /** How much ground the map gives everybody, before the per-player share. Players see them as
 	Tiny, Small, Medium, Large and Extra Large. */
@@ -59,7 +59,7 @@ struct RandomMapSettings
 	Int m_numPlayers;				///< start positions to place
 	Int m_style;					///< 0: the seed picks the kind of map; else a shipped map's style (RandomMapGenerator::styleNamed)
 	AsciiString m_template;			///< the shipped map the layout is synthesised from, as MapCache names it ("maps\twilight flame\twilight flame.map", lowercase); empty: the generator above, untouched
-	UnsignedInt m_templateCRC;		///< CRC of that map's stored bytes; 0 until clampSettings reads it off the installed file. It is in the name, so a machine holding other bytes under the same path does not build a different map under it
+	UnsignedInt m_templateCRC;		///< CRC of that map's stored bytes and the map.ini beside it; 0 until clampSettings reads it off the installed files. It is in the name, so a machine holding other bytes or rules under the same path does not build a different map under it
 
 	RandomMapSettings() : m_seed(0), m_playableCells(0), m_numPlayers(2), m_style(0), m_templateCRC(0) { }
 };
@@ -90,6 +90,18 @@ public:
 		builds that agree on this agree on the map; the test suite pins it. */
 	static UnsignedInt fingerprint( const RandomMapSettings& settings );
 
+	/** Whether the plain or styled generator's map for these settings came out playable: every start on
+		dry ground of its own, every start walkable from the first and every supply dock, derrick and pile
+		reachable, on the finished ground. A map that is not is still built, and logged; this is how a
+		test or a tool tells. A template map's own report (RMGTemplateReport) says the same for it. */
+	static Bool isPlayable( const RandomMapSettings& settings );
+
+	/** Every way the plain or styled generator carved or paved for these settings, as the map cells
+		(y * width + x, border included) along each one in order: the passes and repairs cut between
+		bases and to the money, the massif ramps and the town streets. For the measuring tools; the map
+		itself does not carry the carved ones. */
+	static void roadCells( const RandomMapSettings& settings, std::vector< std::vector<Int> >& roads, Int *mapWidth );
+
 	/** How big a map of this size is for this many players. Every player brings
 		ground with them, so an eight-way game is not eight bases crammed onto a
 		duel map. */
@@ -103,6 +115,10 @@ public:
 	/** That rule on a template's playable cells and seats, for the tests. */
 	static Int cellsForTemplate( RandomMapSize size, Int numPlayers, Int cellsX, Int cellsY, Int seats );
 
+	/** A symmetric team map's size (style "sym<teams>"): the plain table for teams times perTeam players,
+		never under the ground the slices need. */
+	static Int cellsForTeams( RandomMapSize size, Int teams, Int perTeam );
+
 	/** Settings clamped the way generate() clamps them, so callers can report the truth. A template
 		drops the style, and one that is not an installed shipped map is dropped itself. */
 	static void clampSettings( RandomMapSettings& settings );
@@ -110,6 +126,24 @@ public:
 	/** The style a name such as "twilight" stands for, 0 when none does. A style is baked into the
 		exe rather than read from a file, because every machine rebuilds the map from its name. */
 	static Int styleNamed( const char *name );
+
+	/** A ranked Quick Match's map, from the match seed the server handed every player and the number
+		of seats: no template, so nothing hangs on which shipped maps a machine has installed, the seed
+		picking the kind of map, Medium for that many players. Every peer derives the same settings and
+		so stages the same name and bytes. */
+	static RandomMapSettings quickMatchSettings( Int matchSeed, Int numPlayers );
+
+	/** The Art of Defense style's lane families (RMGLayout::buildAod): how many, each one's name, the one an
+		aod map's settings came out with (-1 for any other map), and its theme in words, ground and hour. */
+	static Int aodFamilyCount( void );
+	static const char *aodFamilyName( Int family );
+	static Int aodFamilyOf( const RandomMapSettings& settings );
+	/// how many families that map gave way past from the seed's own; aodFamilyCount() when none fit and it fell back
+	static Int aodFamiliesSkipped( const RandomMapSettings& settings );
+	static AsciiString aodThemeName( Int seed );
+	/** For the tests and the variants sheet alone: build every aod map with this family first, -1 the seed's.
+		Nothing else may call it: the family is not in the map's name. */
+	static void setAodFamilyForTests( Int family );
 };
 
 /** Generate the map and its preview and keep both in memory under a path in the
@@ -121,8 +155,28 @@ extern Bool stageRandomMap( const RandomMapSettings& settings, AsciiString& mapP
 
 /** The generated map at this path made again for another number of players and staged: the same
 	seed, template or style and size, the size read back from the cells the name carries. A room
-	calls it when its seat count changes. FALSE when the path is not a generated map. */
-extern Bool restageRandomMap( const AsciiString& path, Int numPlayers, AsciiString& mapPathOut );
+	calls it when its seat count changes. FALSE when the path is not a generated map. teams, from 2 up,
+	makes a symmetric team map for that many teams instead of the name's; any other map ignores it. */
+extern Bool restageRandomMap( const AsciiString& path, Int numPlayers, AsciiString& mapPathOut, Int teams = 0 );
+
+/** A Direct Strike lane map from this seed for the starts set in seats (bit n for start n + 1: team A's
+	seats on the even bits, team B's on the odd), staged as stageRandomMap stages one. The map lays a build
+	plot for each of those starts and none for the others; a team with none gets its seat 1. */
+extern Bool stageLaneMap( Int seed, UnsignedInt seats, AsciiString& mapPathOut );
+
+/** The lane map at this path made again for other seats, the same seed. FALSE when it is not a lane map. */
+extern Bool restageLaneMap( const AsciiString& path, UnsignedInt seats, AsciiString& mapPathOut );
+
+/** The starts the lane map at this path has plots for, in stageLaneMap's bits; 0 for any other path. */
+extern UnsignedInt generatedLaneSeats( const AsciiString& path );
+
+/** How many team slices the symmetric team map at this path has; 0 for any other path. */
+extern Int generatedMapTeams( const AsciiString& path );
+
+/** The colours, ARGB, a Direct Strike plot's slot grid is drawn in on the lane map at this path: its
+	lines between slots and its outline, picked per theme to read on the theme's own ground. FALSE
+	when the path is not a generated lane map. Client side only; nothing in the simulation reads it. */
+extern Bool LaneGridColours( const AsciiString& mapPath, UnsignedInt *lineARGB, UnsignedInt *edgeARGB );
 
 /** Is this the path of a generated map or its preview, or the map.ini beside a
 	map that snows? The settings are in the name, which is what lets a replay, a
@@ -148,9 +202,9 @@ extern Bool generatedMapTemplate( const AsciiString& path, AsciiString& template
 
 /** A generated map's folder name as the lobby's options string carries it, and back. The string
 	has 400 bytes for eight seats, so the numbers go in base 36 and "_t<CRC>_<template folder>" as
-	"~" and four base-36 letters of the folder's name; the template's CRC stays home, since the map's
-	own CRC beside it already tells a machine whose template differs. FALSE for any other folder, or
-	a wire name no shipped map here answers. */
+	"~", four base-36 letters of the folder's name and two of the CRC: a machine whose template or its
+	rules differ almost never matches those two, so the name does not read back. FALSE for any other
+	folder, or a wire name no shipped map here answers with matching CRC letters. */
 extern Bool generatedMapWireName( const AsciiString& folder, AsciiString& wireOut );
 extern Bool generatedMapFromWireName( const AsciiString& wire, AsciiString& folderOut );
 

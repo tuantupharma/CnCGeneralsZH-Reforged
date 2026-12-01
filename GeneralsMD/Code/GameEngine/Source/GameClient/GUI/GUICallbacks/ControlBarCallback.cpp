@@ -676,7 +676,8 @@ WindowMsgHandledType ControlBarSystem( GameWindow *window, UnsignedInt msg,
 			}
 			else if( controlID == buttonIdleWorker || controlID == buttonIdleInfantry || controlID == buttonIdleVehicle || controlID == buttonIdleAircraft )
 			{
-				// the Next Idle keys' cycle, camera left alone; Shift takes every idle one of the kind
+				// the Next Idle keys' cycle, camera left alone but for the worker's (Classic, or IdleWorkerCamera on)
+				// (selectNextIdleWorker); Shift takes every idle one of the kind
 				HideQuitMenu( );
 				KindOfMaskType mustBeSet, mustBeClear;
 				InGameUI::idleUnitKinds( controlID == buttonIdleWorker ? GameMessage::MSG_META_SELECT_NEXT_IDLE_WORKER
@@ -685,6 +686,8 @@ WindowMsgHandledType ControlBarSystem( GameWindow *window, UnsignedInt msg,
 																 : GameMessage::MSG_META_SELECT_NEXT_IDLE_AIRCRAFT, &mustBeSet, &mustBeClear );
 				if( TheKeyboard->isShift() )
 					TheInGameUI->selectAllIdleUnits( mustBeSet, mustBeClear );
+				else if( controlID == buttonIdleWorker )
+					TheInGameUI->selectNextIdleWorker();
 				else
 					TheInGameUI->selectNextIdleUnit( mustBeSet, mustBeClear );
 			}
@@ -757,7 +760,8 @@ void ShowControlBar( Bool immediate )
 			TheControlBar->switchControlBarStage(CONTROL_BAR_STAGE_DEFAULT);
 			// full height: the three panels are drawn over the world, they do not crop it (see InGameUI::init)
 			TheTacticalView->setHeight((Int)(TheDisplay->getHeight()));
-			if (TheControlBar->m_animateWindowManager && !immediate)
+			// the sidebar does not slide: its panels draw from HudLayoutRects and would stand while the windows moved
+			if (TheControlBar->m_animateWindowManager && !immediate && !TheControlBar->isSidebarLayout())
 			{
 				TheControlBar->m_animateWindowManager->reset();
 				//TheControlBar->m_animateWindowManager->registerGameWindow(window, WIN_ANIMATION_SLIDE_BOTTOM_TIMED, TRUE, 1000, 0);
@@ -788,25 +792,27 @@ void HideControlBar( Bool immediate )
 		Int id = (Int)TheNameKeyGenerator->nameToKey(AsciiString("ControlBar.wnd:ControlBarParent"));
 		GameWindow *window = TheWindowManager->winGetWindowFromId(NULL, id);
 
+		// No ControlBarParent when ControlBar.wnd did not build (InGameUI::createControlBar says why);
+		// winHide on it read address 8 at startup.
 		if (window)
 		{
 #ifdef SLIDE_LETTERBOX
-				TheTacticalView->setHeight((Int)(TheDisplay->getHeight() * 0.80f)); 
+				TheTacticalView->setHeight((Int)(TheDisplay->getHeight() * 0.80f));
 #else
 				TheTacticalView->setHeight(TheDisplay->getHeight());
 #endif
-		}
-		if (immediate)
-		{
-			window->winHide(TRUE);
-			if(TheControlBar)
-				TheControlBar->hideSpecialPowerShortcut();
-	
-		}
-		else
-		{
-			TheControlBar->m_animateWindowManager->reverseAnimateWindow();
-			TheControlBar->animateSpecialPowerShortcut(FALSE);
+			if (immediate || (TheControlBar && TheControlBar->isSidebarLayout()))
+			{
+				window->winHide(TRUE);
+				if(TheControlBar)
+					TheControlBar->hideSpecialPowerShortcut();
+
+			}
+			else if (TheControlBar && TheControlBar->m_animateWindowManager)
+			{
+				TheControlBar->m_animateWindowManager->reverseAnimateWindow();
+				TheControlBar->animateSpecialPowerShortcut(FALSE);
+			}
 		}
 
 		//Always get rid of the purchase science screen!
@@ -840,7 +846,7 @@ void ToggleControlBar( Bool immediate )
 				TheTacticalView->setHeight((Int)(TheDisplay->getHeight()));
 				window->winHide(!window->winIsHidden());
 				TheControlBar->switchControlBarStage(CONTROL_BAR_STAGE_DEFAULT);
-				if (TheControlBar->m_animateWindowManager && !immediate)
+				if (TheControlBar->m_animateWindowManager && !immediate && !TheControlBar->isSidebarLayout())
 				{
 					TheControlBar->m_animateWindowManager->reset();
 					//TheControlBar->m_animateWindowManager->registerGameWindow(window, WIN_ANIMATION_SLIDE_BOTTOM_TIMED, FALSE, 500, 0);

@@ -44,6 +44,7 @@
 #include "Common/NameKeyGenerator.h"
 #include "Common/ThingFactory.h"
 #include "Common/Player.h"
+#include "Common/Science.h"
 #include "Common/PlayerList.h"
 #include "Common/PlayerTemplate.h"
 #include "Common/MessageStream.h"
@@ -58,8 +59,11 @@
 #include "Common/Radar.h"
 
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/ApocalypseDirector.h"
 #include "GameLogic/ExperienceTracker.h"
 #include "GameLogic/GameLogic.h"
+#include "GameLogic/DirectStrikeDirector.h"
+#include "GameLogic/DirectStrikeStats.h"
 #include "GameLogic/Locomotor.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/ObjectCreationList.h"
@@ -129,8 +133,57 @@ static void considerBuilderProc( Object *obj, void *userData )
 {
 	considerBuilder( obj, (BuilderPick *)userData );
 }
+
+//-------------------------------------------------------------------------------------------------
+/** The sidebar's repair cursor (MSG_DO_REPAIR with its second argument): of the player's builders
+	* the game lets repair `target` (ActionManager::canRepairObject, what a right click with one
+	* selected asks: a dozer or worker, out of any transport, the target damaged, finished, no bridge
+	* or rebuild hole), the free one nearest it, failing that the nearest one at all, the lower
+	* ObjectID on an equal distance.  Free as BuilderPick has it.  NULL when none can. */
+//-------------------------------------------------------------------------------------------------
+struct RepairPick
+{
+	const Object *target;
+	Object *best[ 2 ];				///< [0] the free one, [1] any
+	Real bestDistSqr[ 2 ];
+};
+
+static void considerRepairer( Object *obj, void *userData )
+{
+	RepairPick *pick = (RepairPick *)userData;
+	if( obj->isEffectivelyDead() || obj->testStatus( OBJECT_STATUS_SOLD ) )
+		return;
+	AIUpdateInterface *ai = obj->getAI();
+	DozerAIInterface *dozer = ai ? ai->getDozerAIInterface() : NULL;
+	if( dozer == NULL || !TheActionManager->canRepairObject( obj, pick->target, CMD_FROM_PLAYER ) )
+		return;
+
+	const Real dx = obj->getPosition()->x - pick->target->getPosition()->x;
+	const Real dy = obj->getPosition()->y - pick->target->getPosition()->y;
+	const Real distSqr = dx*dx + dy*dy;
+	const SupplyTruckAIInterface *supply = ai->getSupplyTruckAIInterface();
+	const Bool free = !dozer->isAnyTaskPending() && !( supply && supply->isCurrentlyFerryingSupplies() );
+	for( Int k = free ? 0 : 1; k < 2; k++ )
+	{
+		if( pick->best[ k ] == NULL || distSqr < pick->bestDistSqr[ k ]
+				|| ( distSqr == pick->bestDistSqr[ k ] && obj->getID() < pick->best[ k ]->getID() ) )
+		{
+			pick->best[ k ] = obj;
+			pick->bestDistSqr[ k ] = distSqr;
+		}
+	}
+}
+
+static Object *pickRepairBuilder( Player *player, const Object *target )
+{
+	RepairPick pick = { target, { NULL, NULL }, { 0.0f, 0.0f } };
+	player->iterateObjects( considerRepairer, &pick );
+	return pick.best[ 0 ] ? pick.best[ 0 ] : pick.best[ 1 ];
+}
 #include "GameLogic/Module/BodyModule.h"
+#include "GameLogic/Module/OCLSpecialPower.h"
 #include "GameLogic/Module/OpenContain.h"
+#include "GameLogic/Module/RadarCoverageBehavior.h"
 #include "GameLogic/Module/ProductionUpdate.h"
 #include "GameLogic/Module/SpecialPowerModule.h"
 #include "GameLogic/ScriptActions.h"
@@ -208,7 +261,7 @@ static void doMoveTo( Object *obj, const Coord3D *pos )
 
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
-static void doSetRallyPoint( Object *obj, const Coord3D& pos )
+static void doSetRallyPoint( Object *obj, const Coord3D& pos, Object *enterTarget = NULL )
 {
 	Bool isLocalPlayer = obj->isLocallyControlled();
 
@@ -228,7 +281,9 @@ static void doSetRallyPoint( Object *obj, const Coord3D& pos )
 	NameKeyType key = NAMEKEY( "BasicHumanLocomotor" );
 	LocomotorSet locomotorSet;
 	locomotorSet.addLocomotor( TheLocomotorStore->findLocomotorTemplate( key ) );
-	if( TheAI->pathfinder()->clientSafeQuickDoesPathExist( locomotorSet, obj->getPosition(), &pos ) == FALSE )
+	// A building's middle is inside its footprint, where no path ends; each unit's own door check
+	// answers for a rally point set on one, when it comes out.
+	if( enterTarget == NULL && TheAI->pathfinder()->clientSafeQuickDoesPathExist( locomotorSet, obj->getPosition(), &pos ) == FALSE )
 	{
 
 		// user feedback
@@ -276,8 +331,10 @@ static void doSetRallyPoint( Object *obj, const Coord3D& pos )
 	ExitInterface *exitInterface = obj->getObjectExitInterface();
 	if( exitInterface )
 	{
-		// set the rally point
+		// set the rally point, and what stands on it to get into (setRallyPoint forgets the last one)
 		exitInterface->setRallyPoint( &pos );
+		if( enterTarget )
+			exitInterface->setRallyPointTarget( enterTarget->getID() );
 
 	}
 
@@ -389,8 +446,11 @@ void GameLogic::clearGameData( Bool showScoreScreen )
 
 	TheScriptActions->closeWindows(FALSE); // Close victory or defeat windows.
 
+	// a Direct Strike match showed its own end over the world (DirectStrikeEndScreen) and goes straight back to
+	// the screen it was started from, without the stock score screen
+	const Bool directStrikeEnd = showScoreScreen && !isInShellGame() && TheDirectStrikeDirector->isActive();
 	Bool shellGame = FALSE;
-	if ((!isInShellGame() || !isInGame()) && showScoreScreen)
+	if ((!isInShellGame() || !isInGame()) && showScoreScreen && !directStrikeEnd)
 	{
 		shellGame = TRUE;
 		TheTransitionHandler->setGroup("FadeWholeScreen");
@@ -416,6 +476,8 @@ void GameLogic::clearGameData( Bool showScoreScreen )
 
 	TheGameEngine->reset();
 	setGameMode(GAME_NONE);
+	if (directStrikeEnd)
+		TheShell->showShell();	// what the score screen's OK does as it pops: the screen under it runs its init
 //	m_background->bringForward();
 //	if(shellGame)
 
@@ -505,23 +567,10 @@ static const SignalLook SIGNAL_LOOKS[ SIGNAL_KIND_COUNT ] =
 	{ RADAR_EVENT_INFORMATION,	"GUI:SignalAttentionPlaced" },
 };
 
-static const char *SIGNAL_SMOKE_TEMPLATE = "BeaconSmokeFFFFFF";
-/// the smoke, the mark on the ground and the radar ping all go together, as long as the feed's line
+/// the mark on the ground and the radar ping go together, as long as the feed's line
 static const Real SIGNAL_SECONDS = 10.0f;
 
-/// the smoke is fed for the first half of the signal and its last puff fades out over the second
-static const UnsignedInt SIGNAL_HALF_FRAMES = (UnsignedInt)( SIGNAL_SECONDS * LOGICFRAMES_PER_SECOND / 2 );
-
 static const UnsignedInt SIGNAL_COOLDOWN_FRAMES = LOGICFRAMES_PER_SECOND;
-
-// The beacon template draws a column nine units wide that needs five seconds to climb, which at the
-// signal's first three seconds and the default camera height is a dark speck.  Measured on screen,
-// not derived: these make it a plume a tank's width across that a player finds at a glance.
-static const Real SIGNAL_SMOKE_SIZE_SCALE = 5.0f;
-static const Real SIGNAL_SMOKE_DENSITY_SCALE = 3.0f;
-static const Real SIGNAL_SMOKE_RISE_SCALE = 3.0f;
-static const Real SIGNAL_SMOKE_ALPHA_MIN = 0.6f;
-static const Real SIGNAL_SMOKE_ALPHA_MAX = 0.8f;
 
 //-------------------------------------------------------------------------------------------------
 /** Is a signal on this frame too soon after the player's last one?  A last frame ahead of now is
@@ -547,17 +596,22 @@ static void makeObjectHeroic( Object *obj, void *userData )
 	* playable link keeps well under a second. */
 static const Int BLIND_ORDER_CLICK_WINDOW_FRAMES = LOGICFRAMES_PER_SECOND;
 
+/// the target's top speed, distance a frame, 0 for anything that does not drive
+static Real BlindOrder_targetSpeed( const Object *target )
+{
+	const AIUpdateInterface *ai = target->getAI();
+	if( ai && ai->getCurLocomotor() )
+		return ai->getCurLocomotor()->getMaxSpeedForCondition( BODY_PRISTINE );
+	return 0.0f;
+}
+
 /** Could the issuer have seen the target when the order was clicked?  The order executes a run-ahead
 	* after the click, and in that time the target can have walked out of sight.  So any cell the issuer
 	* has in sight within the distance the target covers in BLIND_ORDER_CLICK_WINDOW_FRAMES, plus a
 	* cell, counts as seen. */
 static Bool BlindOrder_targetWasInReach( const Object *target, Int playerIndex )
 {
-	Real speed = 0.0f;
-	const AIUpdateInterface *ai = target->getAI();
-	if( ai && ai->getCurLocomotor() )
-		speed = ai->getCurLocomotor()->getMaxSpeedForCondition( BODY_PRISTINE );		// distance a frame
-
+	const Real speed = BlindOrder_targetSpeed( target );
 	const Real cellSize = ThePartitionManager->getCellSize();
 	const Real reach = cellSize + speed * (Real)BLIND_ORDER_CLICK_WINDOW_FRAMES;
 	const Int cells = (Int)ceilf( reach / cellSize );
@@ -576,6 +630,16 @@ static Bool BlindOrder_targetWasInReach( const Object *target, Int playerIndex )
 	return FALSE;
 }
 
+/** Could the issuer have clicked the target's radar ring?  The client offers a fogged enemy to an
+	* attack only as a ring from the last sweep (InGameUI::attackListSpot), so the ring is up to a sweep
+	* plus a run-ahead older than the order; the target can have driven that far out of the circle. */
+static Bool BlindOrder_targetOnRadar( const Object *target, const Player *issuer )
+{
+	const Real slack = BlindOrder_targetSpeed( target )
+		* (Real)( RadarCoverageBehavior::sweepFrames() + BLIND_ORDER_CLICK_WINDOW_FRAMES );
+	return RadarCoverageBehavior::mayShowContact( issuer, target, slack );
+}
+
 //-------------------------------------------------------------------------------------------------
 /** The cheat witness's half of an order: one that names an enemy object the issuer could not have
 	* seen when clicking it.  The client draws an enemy only while it is in sight or, for a structure,
@@ -587,7 +651,8 @@ static Bool BlindOrder_targetWasInReach( const Object *target, Int playerIndex )
 	* on an order at a tank parked beside the enemy's command centre, across a map nobody had scouted.
 	* What it asks is Object::isUnknownTo, the logic's own "neither in sight nor remembered" (ally
 	* sight and reveals included, a passenger never unknown), and then whether the target can have
-	* been in sight a run-ahead earlier.  Never getShroudedStatus, whose "ever seen" each machine's
+	* been in sight a run-ahead earlier, or on the issuer's radar as a ring the attack circle offers
+	* (BlindOrder_targetOnRadar).  Never getShroudedStatus, whose "ever seen" each machine's
 	* drawing notes differently.  Detection only: it decides nothing and is no part of the CRC.
 	* ponytail: a target with no sight anywhere near it, so the hack it catches shows armies and bases
 	* across the map, not a unit a screen past the edge of sight. */
@@ -625,7 +690,8 @@ void GameLogic::witnessBlindOrder( const GameMessage *msg, const Player *issuer 
 			|| ( target->getContain() && target->getContain()->isGarrisonable() ) )
 		return;
 
-	if( target->isUnknownTo( index ) && !BlindOrder_targetWasInReach( target, index ) )
+	if( target->isUnknownTo( index ) && !BlindOrder_targetWasInReach( target, index )
+			&& !BlindOrder_targetOnRadar( target, issuer ) )
 	{
 		++m_blindOrders[ index ];
 		DEBUG_LOG(( "CHEATWITNESS: frame %d, player %d ordered %s at object %d, out of its sight\n", m_frame, index,
@@ -874,7 +940,20 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 			// checks it - without it a doctored client could set rally points on enemy factories.
 			if (obj && obj->getControllingPlayer() == thisPlayer)
 			{
-				doSetRallyPoint( obj, dest );
+				// A third argument (issue #299, after v4.x) names a building or transport to send what
+				// comes out into; an older message, a replay's included, has two.  The rally point is then
+				// where the logic has it, not where the message says, and whether each unit may get in is
+				// asked when it comes out.
+				Object *enterTarget = NULL;
+				if (msg->getArgumentCount() >= 3 && msg->getArgumentDataType( 2 ) == ARGUMENTDATATYPE_OBJECTID)
+				{
+					enterTarget = TheGameLogic->findObjectByID( msg->getArgument( 2 )->objectID );
+					if (enterTarget == NULL || enterTarget == obj || enterTarget->getContain() == NULL || enterTarget->isEffectivelyDead())
+						enterTarget = NULL;
+					else
+						dest = *enterTarget->getPosition();
+				}
+				doSetRallyPoint( obj, dest, enterTarget );
 			}
 
 			break;
@@ -922,6 +1001,14 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 			const Int amount = msg->getArgument( 1 )->integer;
 			if( amount <= 0 || targetIndex < 0 || targetIndex >= ThePlayerList->getPlayerCount() )
 				break;
+			// No gifts in Direct Strike or Apocalypse: each director decides from the map, the same on every
+			// machine.  The bots' own bank-to-bank sharing never sends this message and is left alone.
+			if( ( TheDirectStrikeDirector != NULL && TheDirectStrikeDirector->isActive() )
+					|| ( TheApocalypseDirector != NULL && TheApocalypseDirector->isActive() ) )
+			{
+				DEBUG_LOG(( "MONEY TRANSFER: frame %d player %d refused, mode match\n", getFrame(), thisPlayer->getPlayerIndex() ));
+				break;
+			}
 			Player *target = ThePlayerList->getNthPlayer( targetIndex );
 			if( target == thisPlayer || !thisPlayer->isPlayableSide() || !thisPlayer->isPlayerActive()
 					|| !target->isPlayableSide() || !target->isPlayerActive() )
@@ -969,6 +1056,25 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 			DEBUG_LOG(( "TEAM REQUEST: frame %d player %d asks %d, enemy %d at (%.0f,%.0f)\n", getFrame(),
 									thisPlayer->getPlayerIndex(), kind, enemy, pos.x, pos.y ));
 			aiPostTeamRequest( thisPlayer, (AITeamRequestKind)kind, enemy, &pos );
+			break;
+		}
+
+		//---------------------------------------------------------------------------------------------
+		// A Direct Strike purchase (fork): (Int DirectStrikeOrderKind, then that kind's integers).  Only integers
+		// count, at most six after the kind (a move takes five); the director checks what they mean
+		case GameMessage::MSG_DIRECTSTRIKE_ORDER:
+		{
+			if( msg->getArgumentCount() < 1 || msg->getArgumentDataType( 0 ) != ARGUMENTDATATYPE_INTEGER )
+				break;
+			Int args[ 6 ];
+			Int argCount = 0;
+			for( Int i = 1; i < msg->getArgumentCount() && argCount < 6; ++i )
+			{
+				if( msg->getArgumentDataType( i ) != ARGUMENTDATATYPE_INTEGER )
+					break;
+				args[ argCount++ ] = msg->getArgument( i )->integer;
+			}
+			TheDirectStrikeDirector->onOrder( thisPlayer, msg->getArgument( 0 )->integer, args, argCount );
 			break;
 		}
 
@@ -1808,8 +1914,29 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 		}  // end get repaired
 
 		// --------------------------------------------------------------------------------------------
+		// One argument, the target: the selected builders go, as they always did.  A second one, a
+		// Boolean TRUE, is the sidebar's repair cursor: the selection is left alone and the logic sends
+		// one builder of the sender's own (pickRepairBuilder) to his own structure.  Any other shape is
+		// dropped.  The arguments came over the network, so their shape is checked.
 		case GameMessage::MSG_DO_REPAIR:
 		{
+			if( msg->getArgumentCount() == 2 )
+			{
+				if( msg->getArgumentDataType( 0 ) != ARGUMENTDATATYPE_OBJECTID
+						|| msg->getArgumentDataType( 1 ) != ARGUMENTDATATYPE_BOOLEAN || !msg->getArgument( 1 )->boolean )
+					break;
+				Object *target = TheGameLogic->findObjectByID( msg->getArgument( 0 )->objectID );
+				if( target == NULL || target->getControllingPlayer() != thisPlayer || target->isEffectivelyDead()
+						|| !target->isKindOf( KINDOF_STRUCTURE ) )
+					break;
+				Object *builder = pickRepairBuilder( thisPlayer, target );
+				if( builder != NULL )
+					builder->getAI()->aiRepair( target, CMD_FROM_PLAYER );
+				break;
+			}
+			if( msg->getArgumentCount() != 1 )
+				break;
+
 			Object *repairTarget = TheGameLogic->findObjectByID( msg->getArgument( 0 )->objectID );
 
 			// sanity
@@ -2136,12 +2263,17 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 		// and the unit joins that hotkey squad when it comes out.  A squad with nobody in it takes
 		// nothing.  Squad -1 is the command bar's unit tabs: no squad, the unit comes out to the
 		// factory's rally point as any other, and the factory with the shortest queue takes it.
+		// An optional third argument, ObjectID factory, is the sidebar's factory picker: squad -1 only,
+		// the sender's own factory, and it must take the unit now (Player::factoryTakesGroupUnit) or the
+		// order is dropped, with no fallback to another factory.  Two arguments play as they always did.
 		// The arguments came over the network, so their shape is checked.
 		case GameMessage::MSG_QUEUE_UNIT_FOR_GROUP:
 		{
-			if( thisPlayer == NULL || msg->getArgumentCount() < 2
+			const Int argCount = msg->getArgumentCount();
+			if( thisPlayer == NULL || argCount < 2 || argCount > 3
 					|| msg->getArgumentDataType( 0 ) != ARGUMENTDATATYPE_INTEGER
-					|| msg->getArgumentDataType( 1 ) != ARGUMENTDATATYPE_INTEGER )
+					|| msg->getArgumentDataType( 1 ) != ARGUMENTDATATYPE_INTEGER
+					|| ( argCount == 3 && msg->getArgumentDataType( 2 ) != ARGUMENTDATATYPE_OBJECTID ) )
 				break;
 
 			const ThingTemplate *whatToCreate = TheThingFactory->findByTemplateID( msg->getArgument( 0 )->integer );
@@ -2150,19 +2282,91 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 					|| ( squad != -1 && !isValidHotkeySquadIndex( squad ) ) )
 				break;
 
-			Coord3D centre;
-			if( squad != -1 && !thisPlayer->getHotkeySquadCentroid( squad, &centre ) )
-				break;
+			Object *factory = NULL;
+			if( argCount == 3 )
+			{
+				if( squad != -1 )
+					break;
+				factory = TheGameLogic->findObjectByID( msg->getArgument( 2 )->objectID );
+				if( !thisPlayer->factoryTakesGroupUnit( factory, whatToCreate ) )
+					break;
+			}
+			else
+			{
+				Coord3D centre;
+				if( squad != -1 && !thisPlayer->getHotkeySquadCentroid( squad, &centre ) )
+					break;
 
-			Object *factory = thisPlayer->findFactoryForGroupUnit( whatToCreate, squad != -1 ? &centre : NULL );
-			if( factory == NULL )
-				break;
+				factory = thisPlayer->findFactoryForGroupUnit( whatToCreate, squad != -1 ? &centre : NULL );
+				if( factory == NULL )
+					break;
+			}
 
 			ProductionUpdateInterface *pu = factory->getProductionUpdateInterface();
 			pu->queueCreateUnit( whatToCreate, pu->requestUniqueUnitID(), squad );
 			break;
 
 		}  // end GameMessage::MSG_QUEUE_UNIT_FOR_GROUP
+
+		//---------------------------------------------------------------------------------------------
+		// An airlift power's load (fork): (Int special power ID, Location, ObjectID source, then Int
+		// template ID, Int count pairs) from its panel.  The arguments came over the network, so their
+		// shape is checked; the power checks the rest from logic state again, the science, the
+		// countdown, the factories and the money, as any other fire of a power does
+		// (OCLSpecialPower::doAirliftOrder).
+		case GameMessage::MSG_DO_AIRLIFT_ORDER:
+		{
+			const Int argCount = msg->getArgumentCount();
+			if( thisPlayer == NULL || argCount < 5 || ( argCount - 3 ) % 2 != 0 || argCount > 3 + 2 * 32
+					|| msg->getArgumentDataType( 0 ) != ARGUMENTDATATYPE_INTEGER
+					|| msg->getArgumentDataType( 1 ) != ARGUMENTDATATYPE_LOCATION
+					|| msg->getArgumentDataType( 2 ) != ARGUMENTDATATYPE_OBJECTID )
+				break;
+
+			const SpecialPowerTemplate *power = TheSpecialPowerStore->findSpecialPowerTemplateByID( msg->getArgument( 0 )->integer );
+			const Coord3D target = msg->getArgument( 1 )->location;
+			Object *source = TheGameLogic->findObjectByID( msg->getArgument( 2 )->objectID );
+			if( power == NULL || source == NULL || source->isEffectivelyDead() || source->getControllingPlayer() != thisPlayer )
+				break;
+			if( power->getRequiredScience() != SCIENCE_INVALID && !thisPlayer->hasScience( power->getRequiredScience() ) )
+				break;
+			OCLSpecialPower *airlift = OCLSpecialPower::findAirlift( source, power );
+			if( airlift == NULL || !TheActionManager->canDoSpecialPowerAtLocation( source, &target, CMD_FROM_PLAYER, power, NULL, 0 ) )
+			{
+				DEBUG_LOG(( "AIRLIFT: frame %u player %d order refused: no airlift, not ready, or no drop at (%.0f,%.0f)\n",
+										getFrame(), thisPlayer->getPlayerIndex(), target.x, target.y ));
+				break;
+			}
+
+			// one line a unit type, in the panel's order; a type named twice adds up
+			OCLSpecialPower::AirliftOrder order;
+			Bool shaped = TRUE;
+			for( Int a = 3; a + 1 < argCount && shaped; a += 2 )
+			{
+				shaped = msg->getArgumentDataType( a ) == ARGUMENTDATATYPE_INTEGER && msg->getArgumentDataType( a + 1 ) == ARGUMENTDATATYPE_INTEGER;
+				const ThingTemplate *thing = shaped ? TheThingFactory->findByTemplateID( msg->getArgument( a )->integer ) : NULL;
+				const Int count = shaped ? msg->getArgument( a + 1 )->integer : 0;
+				shaped = thing != NULL && count > 0 && count <= 1000;
+				if( !shaped )
+					break;
+				OCLSpecialPower::AirliftOrder::iterator same = order.begin();
+				while( same != order.end() && same->thing != thing )
+					++same;
+				if( same != order.end() )
+					same->count = min( same->count + count, 1000 );
+				else
+				{
+					OCLSpecialPower::AirliftLine line;
+					line.thing = thing;
+					line.count = count;
+					order.push_back( line );
+				}
+			}
+			if( shaped )
+				airlift->doAirliftOrder( &target, order );
+			break;
+
+		}  // end GameMessage::MSG_DO_AIRLIFT_ORDER
 
 		//-------------------------------------------------------------------------------------------------
 		case GameMessage::MSG_CANCEL_UNIT_CREATE:
@@ -2259,7 +2463,24 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 			pick.loc = loc;
 			pick.idle = pick.any = NULL;
 			pick.idleDistSqr = pick.anyDistSqr = 1e30f;
-			if( currentlySelectedGroup )
+
+			//
+			// The sidebar's builder pick (fork): one ObjectID after the fixed arguments names the builder
+			// to take the job, selected or not.  It came over the network, so it is only taken when it
+			// is a builder this player owns that can put this up (considerBuilder, and the control check
+			// below); anything else drops the order.  Without it, the old pick.
+			//
+			const Int fixedArgs = msg->getType() == GameMessage::MSG_DOZER_CONSTRUCT_LINE ? 4 : 3;
+			const Int argCount = msg->getArgumentCount();
+			if( argCount > fixedArgs )
+			{
+				if( argCount != fixedArgs + 1 || msg->getArgumentDataType( fixedArgs ) != ARGUMENTDATATYPE_OBJECTID || place == NULL )
+					break;
+				considerBuilder( TheGameLogic->findObjectByID( msg->getArgument( fixedArgs )->objectID ), &pick );
+				if( pick.any == NULL )
+					break;
+			}
+			else if( currentlySelectedGroup )
 			{
 				const VecObjectID& ids = currentlySelectedGroup->getAllIDs();
 				for( VecObjectID::const_iterator it = ids.begin(); it != ids.end(); ++it )
@@ -2399,8 +2620,25 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 		}  // end cancel dozer construction
 
 		// --------------------------------------------------------------------------------------------
+		// With no argument it sells what is selected, as it always did.  An optional ObjectID is the
+		// sidebar's sell cursor: that one structure and not the selection, only the sender's own and
+		// only one the bar would offer Sell on (AIGroup::mayPlayerSell); anything else drops the order.
 		case GameMessage::MSG_SELL:
 		{
+			const Int argCount = msg->getArgumentCount();
+			if( argCount == 1 )
+			{
+				if( msg->getArgumentDataType( 0 ) != ARGUMENTDATATYPE_OBJECTID )
+					break;
+				Object *target = TheGameLogic->findObjectByID( msg->getArgument( 0 )->objectID );
+				if( target == NULL || target->getControllingPlayer() != thisPlayer || target->isEffectivelyDead()
+						|| target->testStatus( OBJECT_STATUS_SOLD ) || !AIGroup::mayPlayerSell( target ) )
+					break;
+				TheBuildAssistant->sellObject( target );
+				break;
+			}
+			if( argCount != 0 )
+				break;
 
 			// use the selected group
 			if( currentlySelectedGroup )
@@ -2476,6 +2714,10 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 				if (!obj) {
 					continue;
 				}
+				// a Direct Strike wave unit is the director's alone: no player's order reaches it, whatever a client sends
+				if (TheDirectStrikeDirector->isActive() && !obj->isSelectable()) {
+					continue;
+				}
 
 				TheGameLogic->selectObject(obj, createNewGroup && firstObject, player->getPlayerMask());
 				firstObject = FALSE;
@@ -2539,7 +2781,8 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 			TheTerrainLogic->getExtent(&r);
 			if (!r.isInRegionNoZ(&pos))
 				pos = TheTerrainLogic->findClosestEdgePoint(&pos);
-			const ThingTemplate *thing = TheThingFactory->findTemplate( thisPlayer->getPlayerTemplate()->getBeaconTemplate() );
+			const PlayerTemplate *beaconOwnerTemplate = thisPlayer->getPlayerTemplate();
+			const ThingTemplate *thing = beaconOwnerTemplate ? TheThingFactory->findTemplate( beaconOwnerTemplate->getBeaconTemplate() ) : NULL;
 			if (thing && !TheVictoryConditions->hasSinglePlayerBeenDefeated(thisPlayer))
 			{
 				Int count;
@@ -2652,28 +2895,14 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 			const SignalLook &look = SIGNAL_LOOKS[ kind ];
 			Coord3D pos = msg->getArgument( 0 )->location;
 
-			ParticleSystem *smoke = TheParticleSystemManager->createParticleSystem(
-				TheParticleSystemManager->findTemplate( SIGNAL_SMOKE_TEMPLATE ) );
-			if( smoke )
-			{
-				smoke->setPosition( &pos );
-				smoke->tintAllColors( clientPlayerColor( thisPlayer ) );
-				// the tint leaves the first key alone, and in this template that key is an orange flash
-				smoke->m_colorKey[ 0 ].color = smoke->m_colorKey[ 1 ].color;
-				smoke->setFiniteSystemLifetime( SIGNAL_HALF_FRAMES );
-				smoke->setLifetimeRange( SIGNAL_HALF_FRAMES, SIGNAL_HALF_FRAMES );
-				// the template's second alpha key is its fade to nothing, timed for a five second puff
-				smoke->m_alphaKey[ 1 ].frame.setRaw( ConvertFramesToRetail( SIGNAL_HALF_FRAMES ) );	// the template keeps retail frames
-				smoke->m_alphaKey[ 0 ].var.setRange( SIGNAL_SMOKE_ALPHA_MIN, SIGNAL_SMOKE_ALPHA_MAX );
-				smoke->setSizeMultiplier( SIGNAL_SMOKE_SIZE_SCALE );
-				smoke->setBurstCountMultiplier( SIGNAL_SMOKE_DENSITY_SCALE );
-				Coord3D rise = { 1.0f, 1.0f, SIGNAL_SMOKE_RISE_SCALE };
-				smoke->setVelocityMultiplier( &rise );
-				TheInGameUI->addSignalMark( (SignalKind)kind, pos, clientPlayerColor( thisPlayer ), smoke->getSystemID() );
-			}
+			// the mark on the ground, no smoke (the owner had the coloured column taken out, 2026-11-29),
+			// gone on the frame the radar's mark dies
+			TheInGameUI->addSignalMark( (SignalKind)kind, pos, clientPlayerColor( thisPlayer ),
+				getFrame() + (UnsignedInt)( LOGICFRAMES_PER_SECOND * SIGNAL_SECONDS ) );
 
-			// the signal's own mark on the radar: its types are borrowed, and a "defend" is no finished building
-			TheRadar->createEvent( &pos, look.radarEvent, SIGNAL_SECONDS, RADAR_MARK_SIGNAL );
+			// the signal's own mark on the radar, in the sender's colour: its types are borrowed (the
+			// radar tells the three apart by them), and a "defend" is no finished building
+			TheRadar->createPlayerEvent( thisPlayer, &pos, look.radarEvent, SIGNAL_SECONDS, RADAR_MARK_SIGNAL );
 
 			UnicodeString announcement;
 			announcement.format( TheGameText->fetch( look.announcementLabel ), thisPlayer->getPlayerDisplayName().str() );
@@ -2776,10 +3005,12 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 				for (VecObjectID::const_iterator it = selectedObjects.begin(); it != selectedObjects.end(); ++it)
 				{
 					Object *beacon = findObjectByID(*it);
-					if (beacon)
+					// the selection can hold a civilian's or a neutral thing, whose player has no template and no beacon
+					const PlayerTemplate *beaconOwnerTemplate = beacon ? beacon->getControllingPlayer()->getPlayerTemplate() : NULL;
+					if (beaconOwnerTemplate)
 					{
-						const ThingTemplate *thing = TheThingFactory->findTemplate( beacon->getControllingPlayer()->getPlayerTemplate()->getBeaconTemplate() );
-						if (thing->isEquivalentTo(beacon->getTemplate()))
+						const ThingTemplate *thing = TheThingFactory->findTemplate( beaconOwnerTemplate->getBeaconTemplate() );
+						if (thing && thing->isEquivalentTo(beacon->getTemplate()))
 						{
 							if (beacon->getControllingPlayer() == thisPlayer)
 							{
@@ -2853,7 +3084,11 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 		// --------------------------------------------------------------------------------------------
 		case GameMessage::MSG_SELF_DESTRUCT:
 		{
-			thisPlayer->surrender(msg->getArgument(0)->boolean);
+			// Direct Strike: his units die with him, his team's buildings go to a teammate (DirectStrikeStats.h)
+			const Bool directStrike = TheDirectStrikeDirector->isActive();
+			if (directStrike)
+				TheDirectStrikeStats->onPlayerLeft(thisPlayer);
+			thisPlayer->surrender(msg->getArgument(0)->boolean && !directStrike);
 			// There is no reason to do any notification here, it now takes place in the victory conditions.
 			// bonehead.
 			break;
@@ -3017,7 +3252,8 @@ void GameLogic::logicMessageDispatcher( GameMessage *msg, AIGroup *orderedGroup 
 		//---------------------------------------------------------------------------------------------
 		case GameMessage::MSG_PURCHASE_SCIENCE:
 		{
-			ScienceType science = (ScienceType)msg->getArgument( 0 )->integer;
+			// the store's place, not the ScienceType: that is a NameKey, numbered per process
+			ScienceType science = TheScienceStore->getScienceFromMessageID( msg->getArgument( 0 )->integer );
 
 			// sanity
 			if( science == SCIENCE_INVALID )

@@ -60,6 +60,8 @@
 #include "GameClient/GadgetTextEntry.h"
 #include "GameClient/GadgetPushButton.h"
 #include "GameClient/Display.h"
+#include "GameClient/DisplayString.h"
+#include "GameClient/DisplayStringManager.h"
 #include "GameClient/UIStyle.h"
 #include "GameClient/MessageBox.h"
 #include "GameClient/ShellHooks.h"
@@ -94,7 +96,7 @@ static Bool useWebBrowserForTOS = FALSE;
 
 static Bool isShuttingDown = false;
 static Bool buttonPushed = false;
-static char *nextScreen = NULL;
+static const char *nextScreen = NULL;
 
 static const UnsignedInt loginTimeoutInMS = 10000;
 static UnsignedInt loginAttemptTime = 0;
@@ -360,6 +362,8 @@ static void startPings( void )
 //-------------------------------------------------------------------------------------------------
 /** This is called when a shutdown is complete for this menu */
 //-------------------------------------------------------------------------------------------------
+static void onlineLoginScreenDone( void );
+
 static void shutdownComplete( WindowLayout *layout )
 {
 
@@ -367,6 +371,7 @@ static void shutdownComplete( WindowLayout *layout )
 
 	// hide the layout
 	layout->hide( TRUE );
+	onlineLoginScreenDone();
 
 	// our shutdown is complete
 	TheShell->shutdownComplete( layout, (nextScreen != NULL) );
@@ -836,15 +841,40 @@ static void checkLogin( void )
 	}
 }
 
+/// Sign In as a click on it, while it takes one: Enter in either field, and the automatic sign-ins
+static void pressLogin( void )
+{
+	if (buttonPushed || !parentWOLLogin || !buttonLogin || !BitTest( buttonLogin->winGetStatus(), WIN_STATUS_ENABLED )
+		|| buttonLogin->winIsHidden())
+		return;
+	TheWindowManager->winSendSystemMsg( parentWOLLogin, GBM_SELECTED, (WindowMsgData)buttonLogin, buttonLoginID );
+}
+
 /* -onlineuser/-onlinepass: fill the fields and press Login as a player would, once per process; a refusal
-	 leaves the screen to a person.  No password logs in with the token a remembered login saved. */
+	 leaves the screen to a person.  No password logs in with the token a remembered login saved.  Without
+	 them, Keep me signed in does the same on the first visit after a start: the login came back ticked
+	 with its token saved, so the player is signed in without pressing anything.  Back on this screen
+	 later in the same run (signed out, or another account wanted) it waits for a press. */
 static void onlineAutoLogin( void )
 {
 	static Bool s_done = FALSE;
-	if (s_done || !OnlineIsEnabled() || OnlineGetStatus() != ONLINE_WELCOMED || TheGlobalData->m_onlineUser.isEmpty() || loginAttemptTime
-		|| !comboBoxEmail || !textEntryPassword || !parentWOLLogin || !buttonLogin)
+	if (s_done || !OnlineIsEnabled() || OnlineGetStatus() != ONLINE_WELCOMED || loginAttemptTime
+		|| !comboBoxEmail || !textEntryPassword || !parentWOLLogin || !buttonLogin
+		|| !BitTest( buttonLogin->winGetStatus(), WIN_STATUS_ENABLED ))		// the welcome wakes it a pass later
 		return;
 	s_done = TRUE;
+
+	if (TheGlobalData->m_onlineUser.isEmpty())
+	{
+		AsciiString email;
+		email.translate( GadgetComboBoxGetText( comboBoxEmail ) );
+		if (!checkBoxRememberPassword || !GadgetCheckBoxIsChecked( checkBoxRememberPassword ) || email.isEmpty()
+			|| !GadgetTextEntryGetText( textEntryPassword ).isEmpty() || OnlineGetSavedToken( email ).isEmpty())
+			return;
+		DEBUG_LOG(("ONLINE AUTOLOGIN kept\n"));
+		pressLogin();
+		return;
+	}
 
 	UnicodeString text;
 	text.translate( TheGlobalData->m_onlineUser );
@@ -855,82 +885,303 @@ static void onlineAutoLogin( void )
 		GadgetCheckBoxSetChecked( checkBoxRememberPassword, TRUE );
 
 	DEBUG_LOG(("ONLINE AUTOLOGIN login\n"));
-	TheWindowManager->winSendSystemMsg( parentWOLLogin, GBM_SELECTED, (WindowMsgData)buttonLogin, buttonLoginID );
+	pressLogin();
 }
 
-/* -online's status line under the fields and the help text in the panel's right half, made in code: the
-	 layout is EA's, read from the retail archive.  Both die with the layout. */
-static GameWindow *s_onlineStatus = NULL;
-static GameWindow *s_onlineHelp = NULL;
+/* -online, on GameSpyLoginProfile.wnd as Tools/online_layout.py writes it, in the menu language (menu
+	 package 9, screens/online-entry/README-online-entry.md "Login"): a dialog on the shell map, 340,241 to
+	 1580,839 at 1080, the online head with the wordmark, the server column on the left (the server and its
+	 ping, the three counts, the message of the day, the notice, who picks the server), the sign-in column on
+	 the right.  The heads, the server column and the foot's rule are drawn in code on the dialog's panel;
+	 the message of the day and the status line are the master's static texts. */
+static GameWindow *s_onlineStatus = NULL;		///< under Sign In: a page opened, or fields left empty
+static GameWindow *s_onlineMOTD = NULL;
 static Bool s_onlineAwaitWelcome = FALSE;		///< the screen dialled and waits for the service's welcome
-static Color s_onlineInk = 0;
-static Color s_onlineInkBorder = 0;
+static Bool s_savedSignIn = FALSE;					///< the password is empty and a token is saved for the login typed
+static GameWinDrawFunc s_passwordDraw = NULL;
+static DisplayString *s_savedHint = NULL;		///< GUI:OnlineLoginSavedToken, inside the empty password field
 
-static Int onlineLayoutX( Int v ) { return (Int)(v * (TheDisplay->getWidth() / 800.0f)); }
-static Int onlineLayoutY( Int v ) { return (Int)(v * (TheDisplay->getHeight() / 600.0f)); }
+/// players online, open games and players in Quick Match: a label and a figure each
+enum { ONLINE_COUNTS = 3 };
+static DisplayString *s_countLabel[ONLINE_COUNTS];
+static DisplayString *s_countFigure[ONLINE_COUNTS];
+static Int s_countShown[ONLINE_COUNTS];
+static Bool s_countsShown = FALSE;
+/// the dialog's other words: the two heads, the server and its round trip, the notice, the launcher line
+enum LoginWord { WORD_SERVER_HEAD, WORD_SIGN_IN_HEAD, WORD_SERVER, WORD_PING, WORD_NOTICE_CHIP, WORD_NOTICE, WORD_LAUNCHER,
+	LOGIN_WORDS };
+static DisplayString *s_loginWords[LOGIN_WORDS];
+static Bool s_serverLaidOut = FALSE;
+static AsciiString s_serverName, s_serverCity;
+static Int s_pingShown = -2;
+static Bool s_noticeOn = FALSE;
+static UnsignedInt s_noticeSerial = 0;
 
-/// a retail gadget moved to a point of the layout's own 800x600 page; its size stays
-static void onlineMove( GameWindow *win, Int x, Int y )
-{
-	if (!win)
-		return;
-	Int px = 0, py = 0;
-	if (win->winGetParent())
-		win->winGetParent()->winGetScreenPosition( &px, &py );
-	win->winSetPosition( onlineLayoutX( x ) - px, onlineLayoutY( y ) - py );
-}
+/// the dialog's columns at 1080 (online_layout.py LOGIN_*): the server from 368 to 928, the sign-in from 976
+/// to 1552, both from 343 (the online head draws the foot's rule at 749)
+static const Int LOGIN_LEFT = 368, LOGIN_SERVER_RIGHT = 928, LOGIN_SIGN_IN_LEFT = 976, LOGIN_RIGHT = 1552;
+static const Int LOGIN_TOP = 343;
 
-static void onlineResize( GameWindow *win, Int x0, Int y0, Int x1, Int y1 )
-{
-	if (win)
-		win->winSetSize( onlineLayoutX( x1 ) - onlineLayoutX( x0 ), onlineLayoutY( y1 ) - onlineLayoutY( y0 ) );
-}
+static const Color STATUS_ERROR = GameMakeColor( 255, 96, 96, 255 );
 
-/// a static text on the layout's page, in the labels' colours, see-through
-static GameWindow *onlineText( GameWindow *parent, Int x0, Int y0, Int x1, Int y1, GameFont *font, Bool middle )
-{
-	if (!parent)
-		return NULL;
-	WinInstanceData inst;
-	inst.init();
-	BitSet( inst.m_style, GWS_STATIC_TEXT );
-	TextData data;
-	memset( &data, 0, sizeof(data) );
-	data.centeredVertically = middle;
-	Int px = 0, py = 0;
-	parent->winGetScreenPosition( &px, &py );
-	GameWindow *win = TheWindowManager->gogoGadgetStaticText( parent, WIN_STATUS_ENABLED | WIN_STATUS_NO_INPUT,
-		onlineLayoutX( x0 ) - px, onlineLayoutY( y0 ) - py, onlineLayoutX( x1 ) - onlineLayoutX( x0 ), onlineLayoutY( y1 ) - onlineLayoutY( y0 ),
-		&inst, &data, font, FALSE );
-	if (win)
-	{
-		win->winSetEnabledTextColors( s_onlineInk, s_onlineInkBorder );
-		win->winSetEnabledColor( 0, GameMakeColor( 0, 0, 0, 0 ) );
-		win->winSetEnabledBorderColor( 0, GameMakeColor( 0, 0, 0, 0 ) );
-	}
-	return win;
-}
-
-/// the status line: what the screen is doing, or what went wrong in red
+/// the status line: what happened, or what went wrong in red
 static void onlineStatus( const UnicodeString &text, Bool error = FALSE )
 {
 	if (!s_onlineStatus)
 		return;
-	s_onlineStatus->winSetEnabledTextColors( error ? GameMakeColor( 255, 96, 96, 255 ) : s_onlineInk, GameMakeColor( 0, 0, 0, 255 ) );
+	s_onlineStatus->winSetEnabledTextColors( error ? STATUS_ERROR : UIStyle::MUTED, UIStyle::SHADOW );
 	GadgetStaticTextSetText( s_onlineStatus, text );
 	DEBUG_LOG(("ONLINE LOGINSTATUS error=%d %s\n", (Int)error, WideCharAsUtf8( text.str() ).str()));
 }
 
-/// an empty password with a token saved for this login signs in with the token: say so
+/* A maintenance notice, from the welcome on or -testNotice, says so on the status line under Sign In before
+	 anyone tries, with when the service should be back; the line goes when the notice does. */
+static Bool s_maintenanceShown = FALSE;
+static UnsignedInt s_maintenanceSerial = 0;
+static void onlineMaintenanceLine( void )
+{
+	OnlineNotice notice;
+	const Bool on = OnlineGetNotice( notice ) && notice.maintenance;
+	if (on == s_maintenanceShown && (!on || notice.serial == s_maintenanceSerial))
+		return;
+	if (on)
+		onlineStatus( OnlineMaintenanceText( notice.until ), TRUE );
+	else
+		onlineStatus( UnicodeString::TheEmptyString );
+	s_maintenanceShown = on;
+	s_maintenanceSerial = notice.serial;
+}
+
+/// Sign In's label: what the screen is doing while it cannot be pressed (connecting, signing in), else Sign In
+static void onlineLoginLabel( const char *key )
+{
+	if (buttonLogin)
+		GadgetButtonSetText( buttonLogin, UIStyle::capitals( TheGameText->fetch( key ) ) );
+}
+
+/// an empty password with a token saved for this login signs in with the token: the field says so
 static void onlineSavedLoginHint( void )
 {
-	if (!OnlineIsEnabled() || !s_onlineStatus || loginAttemptTime || s_onlineAwaitWelcome || !comboBoxEmail || !textEntryPassword)
+	s_savedSignIn = FALSE;
+	if (!OnlineIsEnabled() || !comboBoxEmail || !textEntryPassword)
 		return;
 	AsciiString email;
 	email.translate( GadgetComboBoxGetText( comboBoxEmail ) );
-	const Bool saved = email.isNotEmpty() && GadgetTextEntryGetText( textEntryPassword ).isEmpty()
+	s_savedSignIn = email.isNotEmpty() && GadgetTextEntryGetText( textEntryPassword ).isEmpty()
 		&& OnlineGetSavedToken( email ).isNotEmpty();
-	onlineStatus( saved ? TheGameText->fetch( "GUI:OnlineLoginSavedToken" ) : UnicodeString::TheEmptyString );
+}
+
+/// the password field as EA draws it, with the saved sign-in's line in it while it is empty
+static void drawPasswordEntry( GameWindow *window, WinInstanceData *instData )
+{
+	if (s_passwordDraw)
+		s_passwordDraw( window, instData );
+	if (!s_savedSignIn || !s_savedHint)
+		return;
+	Int x, y, width, height, w, h;
+	window->winGetScreenPosition( &x, &y );
+	window->winGetSize( &width, &height );
+	s_savedHint->getSize( &w, &h );
+	s_savedHint->draw( x + UIStyle::px( 14.0f ), y + ( height - h ) / 2, UIStyle::MUTED, UIStyle::SHADOW );
+}
+
+/// words with their left edge at x, centred on middle; their width
+static Int drawWords( DisplayString *words, Int x, Int middle, Color color )
+{
+	Int w, h;
+	words->getSize( &w, &h );
+	words->draw( x, middle - h / 2, color, UIStyle::SHADOW );
+	return w;
+}
+
+/** The dialog's panel, before the gadgets over it: the online head (glass, frame A, title, wordmark), the
+	* two columns' heads, the server column and the foot's rule.  While Sign In waits (connecting, signing
+	* in, checking files) a lit segment runs along a track under it. */
+static void drawLoginPage( GameWindow *window, WinInstanceData *instData )
+{
+	UIStyle::onlineHeader( UnicodeString::TheEmptyString );
+	if (s_loginWords[WORD_SERVER_HEAD] == NULL)
+		return;
+	const Int left = UIStyle::boardX( (Real)LOGIN_LEFT ), right = UIStyle::boardX( (Real)LOGIN_SERVER_RIGHT );
+	const Int top = UIStyle::onlineSection( s_loginWords[WORD_SERVER_HEAD], left, right, UIStyle::boardY( (Real)LOGIN_TOP ) );
+	UIStyle::onlineSection( s_loginWords[WORD_SIGN_IN_HEAD], UIStyle::boardX( (Real)LOGIN_SIGN_IN_LEFT ),
+		UIStyle::boardX( (Real)LOGIN_RIGHT ), UIStyle::boardY( (Real)LOGIN_TOP ) );
+
+	// the server, 24, its ping light and its round trip; 29 under the head's rule (header-relative at 1080)
+	const Int nameMiddle = top + UIStyle::px( 29.0f );
+	Int x = left + drawWords( s_loginWords[WORD_SERVER], left, nameMiddle, UIStyle::INK ) + UIStyle::px( 16.0f );
+	if (s_pingShown >= 0)
+	{
+		const Image *light = UIStyle::pingImage( s_pingShown );
+		const Int size = UIStyle::px( 18.0f );
+		if (light)
+			TheDisplay->drawImage( light, x, nameMiddle - size / 2, x + size, nameMiddle - size / 2 + size );
+		drawWords( s_loginWords[WORD_PING], x + size + UIStyle::px( 8.0f ), nameMiddle, UIStyle::MUTED );
+	}
+
+	// the counts, a 14 px label over a 40 px figure, 190 apart
+	if (s_countsShown)
+	{
+		for (Int i = 0; i < ONLINE_COUNTS; ++i)
+		{
+			const Int cx = left + UIStyle::px( 190.0f * i );
+			s_countLabel[i]->draw( cx, top + UIStyle::px( 66.0f ), UIStyle::MUTED, UIStyle::SHADOW );
+			s_countFigure[i]->draw( cx, top + UIStyle::px( 86.0f ), UIStyle::INK, UIStyle::SHADOW );
+		}
+	}
+
+	// the notice, a chip and its words, under the message of the day; who picks the server at the foot
+	if (s_noticeOn)
+	{
+		const Int middle = top + UIStyle::px( 252.0f );
+		const Int chip = UIStyle::onlineChip( s_loginWords[WORD_NOTICE_CHIP], left, middle, TRUE );
+		drawWords( s_loginWords[WORD_NOTICE], left + chip + UIStyle::px( 14.0f ), middle, UIStyle::INK );
+	}
+	s_loginWords[WORD_LAUNCHER]->draw( left, top + UIStyle::px( 338.0f ), UIStyle::MUTED, UIStyle::SHADOW );
+
+	if (buttonLogin && !buttonLogin->winIsHidden() && !BitTest( buttonLogin->winGetStatus(), WIN_STATUS_ENABLED )
+		&& (s_onlineAwaitWelcome || loginAttemptTime))
+	{
+		Int bx, by, bw, bh;
+		buttonLogin->winGetScreenPosition( &bx, &by );
+		buttonLogin->winGetSize( &bw, &bh );
+		const Int y = by + bh + UIStyle::px( 6.0f ), h = max( 1, UIStyle::px( 2.0f ) );
+		TheDisplay->drawFillRect( bx, y, bw, h, UIStyle::withAlpha( UIStyle::FRAME, 90 ) );
+		const Int run = bw / 4, at = (Int)( Clock_Milliseconds() % 1500 ) * ( bw - run ) / 1500;
+		UIStyle::litLine( bx + at, y, run, h, UIStyle::EDGE );
+	}
+}
+
+static UnicodeString fromUtf8( const AsciiString &bytes )
+{
+	return UnicodeString( MultiByteToWideCharSingleLine( bytes.str() ).c_str() );
+}
+
+/// the server as it names itself, "EU1 · Nuremberg" joined as the header joins its parts; the host alone
+/// from a server that sends no name.  Its round trip as it moves.
+static void onlineServerHeading( void )
+{
+	AsciiString name, city;
+	Int ms = -1;
+	if (!OnlineIsEnabled() || !s_loginWords[WORD_SERVER])
+		return;
+	if (!OnlineGetServerInfo( name, city, ms ))
+		name = city = AsciiString::TheEmptyString;
+	if (ms != s_pingShown)
+	{
+		s_pingShown = ms;
+		UnicodeString ping;
+		if (ms >= 0)
+			ping.format( u"%d ms", ms );
+		s_loginWords[WORD_PING]->setText( ping );
+	}
+	if (s_serverLaidOut && name == s_serverName && city == s_serverCity)
+		return;
+	s_serverLaidOut = TRUE;
+	s_serverName = name;
+	s_serverCity = city;
+	UnicodeString heading = fromUtf8( name );
+	if (city.isNotEmpty())
+	{
+		if (!heading.isEmpty())
+			heading.concat( UIStyle::HEADER_JOINER );
+		heading.concat( fromUtf8( city ) );
+	}
+	if (heading.isEmpty())
+		heading.translate( TheGlobalData->m_onlineHost );
+	s_loginWords[WORD_SERVER]->setText( UIStyle::fitName( heading, s_loginWords[WORD_SERVER]->getFont(),
+		UIStyle::px( (Real)( LOGIN_SERVER_RIGHT - LOGIN_LEFT - 160 ) ) ) );
+}
+
+/// the notice in the server column: its chip and its words with when it ends, as the online head has it
+static void onlineNoticeLine( void )
+{
+	OnlineNotice notice;
+	const Bool on = OnlineIsEnabled() && s_loginWords[WORD_NOTICE] && OnlineGetNotice( notice );
+	if (on == s_noticeOn && (!on || notice.serial == s_noticeSerial))
+		return;
+	s_noticeOn = on;
+	if (!on)
+		return;
+	s_noticeSerial = notice.serial;
+	s_loginWords[WORD_NOTICE_CHIP]->setText( TheGameText->fetch( notice.maintenance ? "GUI:OnlineNoticeMaintenance" : "GUI:OnlineNoticeInfo" ) );
+	const AsciiString utf8 = OnlineNoticeWords( notice, TheGlobalData->m_textLanguage );
+	UnicodeString words = utf8.isNotEmpty() ? fromUtf8( utf8 ) : TheGameText->fetch( "GUI:OnlineNoticeMaintenanceWords" );
+	const UnicodeString when = OnlineUntilText( notice.until );
+	if (!when.isEmpty())
+	{
+		UnicodeString until;
+		until.format( TheGameText->fetch( notice.maintenance ? "GUI:OnlineNoticeBack" : "GUI:OnlineNoticeUntil" ), when.str() );
+		words.concat( UIStyle::HEADER_JOINER );
+		words.concat( until );
+	}
+	Int chipWidth, chipHeight;
+	s_loginWords[WORD_NOTICE_CHIP]->getSize( &chipWidth, &chipHeight );
+	const Int room = UIStyle::px( (Real)( LOGIN_SERVER_RIGHT - LOGIN_LEFT - 32 ) ) - chipWidth;
+	s_loginWords[WORD_NOTICE]->setText( UIStyle::fitText( words, s_loginWords[WORD_NOTICE]->getFont(), room ) );
+}
+
+/// every update: the server's name and round trip, the counts the server sent, the notice
+static void onlineServerPanel( void )
+{
+	onlineServerHeading();
+	onlineNoticeLine();
+	Int counts[ONLINE_COUNTS];
+	const Bool have = OnlineIsEnabled() && s_countFigure[0] && OnlineGetCounts( counts[0], counts[1], counts[2] );
+	for (Int i = 0; have && i < ONLINE_COUNTS; ++i)
+	{
+		if (counts[i] != s_countShown[i])
+		{
+			s_countShown[i] = counts[i];
+			s_countFigure[i]->setText( UIStyle::grouped( counts[i] ) );
+		}
+	}
+	s_countsShown = have;
+}
+
+/// the welcome's message of the day as one text, EA's colour prefixes ("\aarrggbb", "\\") dropped as the
+/// hub drops them; empty when the server sent none
+static UnicodeString onlineMOTDText( void )
+{
+	AsciiString motd = OnlineGetMOTD();
+	motd.trim();
+	UnicodeString text;
+	AsciiString line;
+	while (motd.nextToken( &line, "\n" ))
+	{
+		line.trim();
+		if (line.startsWith( "\\\\" ))
+			line = line.str() + 1;
+		else if (line.startsWith( "\\" ) && line.getLength() > 9)
+			line = line.str() + 9;
+		if (!text.isEmpty())
+			text.concat( u"\n" );
+		text.concat( UnicodeString( MultiByteToWideCharSingleLine( line.str() ).c_str() ) );
+	}
+	return text;
+}
+
+/// Create Account and Forgot Password show when the welcome named their pages
+static void onlineSiteButtons( void )
+{
+	if (buttonCreateAccount)
+		buttonCreateAccount->winHide( OnlineGetRegisterUrl().isEmpty() );
+	if (buttonTOS)
+		buttonTOS->winHide( OnlineGetResetUrl().isEmpty() );
+}
+
+/* The box for a login the screen keeps nothing of.  EA unticked it, so under -online, where the email is
+	 typed rather than picked, every letter of it took back a tick given first and the login was never
+	 kept.  -online leaves it as the player set it, and ticks it for a login whose token is saved under
+	 another spelling (tokens are kept lower case, the screen's own list as typed). */
+static void onlineRememberUnsaved( const AsciiString &email )
+{
+	if (!checkBoxRememberPassword)
+		return;
+	if (!OnlineIsEnabled())
+		GadgetCheckBoxSetChecked( checkBoxRememberPassword, FALSE );
+	else if (email.isNotEmpty() && OnlineGetSavedToken( email ).isNotEmpty())
+		GadgetCheckBoxSetChecked( checkBoxRememberPassword, TRUE );
 }
 
 /// Create Account and Forgot Password: the site's page in the player's browser.  A test server's copies
@@ -948,16 +1199,63 @@ static void onlineOpenPage( const AsciiString &url, const char *what )
 		onlineStatus( TheGameText->fetch( "GUI:OnlineBrowserFailed" ), TRUE );
 }
 
-/* A refused or failed sign-in, in the status line: the server's code worded honestly (a wrong password
-	 and an unknown login read the same), EA's disconnect text when no refusal arrived.  The password is
-	 cleared and focused for the next try; a token the server no longer takes is forgotten. */
+static void focusPassword( void )
+{
+	if (textEntryPassword && !buttonPushed)
+		TheWindowManager->winSetFocus( textEntryPassword );
+}
+
+/// what went wrong, in EA's message box over the panel as retail shows it; OK puts the cursor in the password
+static void onlineLoginError( const UnicodeString &text )
+{
+	DEBUG_LOG(("ONLINE LOGINERROR %s\n", WideCharAsUtf8( text.str() ).str()));
+	GSMessageBoxOk( TheGameText->fetch( "GUI:OnlineLoginFailed" ), text, focusPassword );
+}
+
+/* A ban's line: its end and the site's reason, each left out when the refusal had none (no end is an
+	 indefinite ban).  A format string missing from the language falls back to the plain line. */
+static UnicodeString onlineBannedText( const AsciiString &until, const AsciiString &reason )
+{
+	const UnicodeString when = OnlineUntilText( until );
+	const UnicodeString why( MultiByteToWideCharSingleLine( reason.str() ).c_str() );		// the site's UTF-8, on one line
+	const char *key = when.isEmpty()
+		? (why.isEmpty() ? NULL : "GUI:OnlineLoginBannedReason")
+		: (why.isEmpty() ? "GUI:OnlineLoginBannedUntil" : "GUI:OnlineLoginBannedUntilReason");
+	Bool exists = FALSE;
+	const UnicodeString format = key ? TheGameText->fetch( key, &exists ) : UnicodeString::TheEmptyString;
+	if (!exists)
+		return TheGameText->fetch( "GUI:OnlineLoginBanned" );
+	UnicodeString text;
+	if (when.isEmpty())
+		text.format( format, why.str() );
+	else if (why.isEmpty())
+		text.format( format, when.str() );
+	else
+		text.format( format, when.str(), why.str() );
+	return text;
+}
+
+/* A refused or failed sign-in: the server's code worded honestly (a wrong password and an unknown login
+	 read the same), EA's disconnect text when no refusal arrived.  The password is cleared and focused for
+	 the next try; a token the server no longer takes is forgotten. */
 static void onlineLoginFailed( Int reason )
 {
 	Int retry = 0;
-	const AsciiString code = OnlineGetLoginFailure( &retry );
+	AsciiString file, until, banReason;
+	const AsciiString code = OnlineGetLoginFailure( &retry, &file, &until, &banReason );
 	UnicodeString text;
-	if (code == "badlogin" || code == "badtoken")
-		text = TheGameText->fetch( "GUI:OnlineLoginBadLogin" );
+	if (code == "maintenance")
+		text = OnlineMaintenanceText( until );
+	else if (code == "files" && file.isEmpty())
+		text = TheGameText->fetch( "GUI:OnlineLoginFilesNone" );		// no list reached it, or none was hashed
+	else if (code == "files")
+	{
+		UnicodeString name;
+		name.translate( file );
+		text.format( TheGameText->fetch( "GUI:OnlineLoginFiles" ), name.str() );
+	}
+	else if (code == "badlogin" || code == "badtoken")
+		text = TheGameText->fetch( "GUI:OnlineLoginBadBody" );
 	else if (code == "throttled" && retry > 0)
 		text.format( TheGameText->fetch( "GUI:OnlineLoginThrottled" ), retry );
 	else if (code == "throttled")
@@ -967,7 +1265,7 @@ static void onlineLoginFailed( Int reason )
 	else if (code == "expired")
 		text = TheGameText->fetch( "GUI:OnlineLoginExpired" );
 	else if (code == "banned")
-		text = TheGameText->fetch( "GUI:OnlineLoginBanned" );
+		text = onlineBannedText( until, banReason );
 	else if (code == "elsewhere")
 		text = TheGameText->fetch( "GUI:OnlineLoginElsewhere" );
 	else
@@ -981,7 +1279,9 @@ static void onlineLoginFailed( Int reason )
 	GadgetTextEntrySetText( textEntryPassword, UnicodeString::TheEmptyString );
 	TheWindowManager->winSetFocus( textEntryPassword );
 	DEBUG_LOG(("ONLINE LOGINFOCUS password=%d\n", (Int)(textEntryPassword && TheWindowManager->winGetFocus() == textEntryPassword)));
-	onlineStatus( text, TRUE );
+	onlineSavedLoginHint();
+	onlineLoginLabel( "GUI:OnlineSignIn" );
+	onlineLoginError( text );
 }
 
 /* -online: the screen opens at once and dials the service itself; Sign In waits for the welcome.  EA put a
@@ -999,7 +1299,8 @@ static void onlineStartConnect( void )
 	OnlineUpdate();
 	if (buttonLogin)
 		buttonLogin->winEnable( FALSE );
-	onlineStatus( TheGameText->fetch( "GUI:OnlineConnecting" ) );
+	onlineLoginLabel( "GUI:OnlineConnecting" );
+	onlineStatus( UnicodeString::TheEmptyString );
 }
 
 /// every update while the screen waits: the welcome, or a server that cannot be reached (Sign In retries)
@@ -1019,54 +1320,160 @@ static void onlineAwaitWelcome( void )
 	DEBUG_LOG(("ONLINE CONNECT fail status=%d\n", (Int)status));
 	if (buttonLogin)
 		buttonLogin->winEnable( TRUE );
-	onlineStatus( TheGameText->fetch( "GUI:OnlineCannotReachServer" ), TRUE );
+	onlineLoginLabel( "GUI:OnlineSignIn" );
+	// -testNotice has no server behind it: the proof shot of the maintenance line wants no box over it
+	if (TheGlobalData->m_testNotice.isEmpty())
+		onlineLoginError( TheGameText->fetch( "GUI:OnlineCannotReachServer" ) );
 }
 
-/* -online: the game only logs in, the site makes accounts (the owner's call of 2026-11-06).  One field takes
-	 the email or the nick, so the nick box and the birth date go and the rows under them close up; Create
-	 Account and Forgot Password open the site's pages the server named in its welcome, and go when it named
-	 none.  The right half explains the account, the status line says what is happening. */
+static GameWindow *loginWindow( const char *name )
+{
+	AsciiString full;
+	full.format( "GameSpyLoginProfile.wnd:%s", name );
+	return TheWindowManager->winGetWindowFromId( NULL, NAMEKEY( full ) );
+}
+
+/// a master's static text in one of UIStyle's colours, with text when given
+static GameWindow *loginText( const char *name, Color color, const UnicodeString &text = UnicodeString::TheEmptyString )
+{
+	GameWindow *win = loginWindow( name );
+	if (win)
+	{
+		win->winSetEnabledTextColors( color, UIStyle::SHADOW );
+		if (!text.isEmpty())
+			GadgetStaticTextSetText( win, text );
+	}
+	return win;
+}
+
+static DisplayString *newLoginString( GameFont *font, const UnicodeString &text )
+{
+	DisplayString *words = TheDisplayStringManager->newDisplayString();
+	words->setFont( font );
+	words->setText( text );
+	return words;
+}
+
+static void freeLoginString( DisplayString *&words )
+{
+	if (words)
+		TheDisplayStringManager->freeDisplayString( words );
+	words = NULL;
+}
+
+/** A text entry in the language on EA's own colour draw (its caret and its words stay EA's): black under a
+	* 1 px FRAME line, cyan while the mouse is on it, body type.  EA's art would otherwise draw, as the
+	* master gives the entry its images. */
+static void menuEntry( GameWindow *entry )
+{
+	if (entry == NULL)
+		return;
+	entry->winClearStatus( WIN_STATUS_IMAGE );
+	entry->winSetDrawFunc( TheWindowManager->getTextEntryDrawFunc() );
+	const Color well = GameMakeColor( 0, 0, 0, 140 );
+	GadgetTextEntrySetEnabledColor( entry, well );
+	GadgetTextEntrySetEnabledBorderColor( entry, UIStyle::FRAME );
+	GadgetTextEntrySetHiliteColor( entry, well );
+	GadgetTextEntrySetHiliteBorderColor( entry, UIStyle::EDGE_LIT );
+	GadgetTextEntrySetDisabledColor( entry, GameMakeColor( 0, 0, 0, 100 ) );
+	GadgetTextEntrySetDisabledBorderColor( entry, UIStyle::withAlpha( UIStyle::FRAME, 140 ) );
+	entry->winSetFont( UIStyle::menuFont( UIStyle::MENU_TEXT_BODY ) );
+}
+
+/* -online: the game only logs in, the site makes accounts (the owner's call of 2026-11-06).  The master
+	 holds one field for the email or the nick and hides the nick box and the birth date; Create Account and
+	 Forgot Password open the site's pages the server named in its welcome, and go when it named none. */
 static void onlineLoginScreen( void )
 {
 	s_onlineStatus = NULL;
-	s_onlineHelp = NULL;
+	s_onlineMOTD = NULL;
 	s_onlineAwaitWelcome = FALSE;
+	s_savedSignIn = FALSE;
+	s_countsShown = FALSE;
+	s_maintenanceShown = FALSE;
 	if (!OnlineIsEnabled())
 		return;
-	const char *hidden[] = { "GameSpyLoginProfile.wnd:WinAge", "GameSpyLoginProfile.wnd:StaticTextLoginName",
-		"GameSpyLoginProfile.wnd:ComboBoxLoginName", "GameSpyLoginProfile.wnd:ParentESRB" };
-	for (Int i = 0; i < (Int)ARRAY_SIZE(hidden); ++i)
-	{
-		GameWindow *win = TheWindowManager->winGetWindowFromId( NULL, NAMEKEY( hidden[i] ) );
-		if (win)
-			win->winHide( TRUE );
-	}
-	GameWindow *emailLabel = TheWindowManager->winGetWindowFromId( NULL, NAMEKEY( "GameSpyLoginProfile.wnd:StaticTextEmail" ) );
-	if (emailLabel)
-		GadgetStaticTextSetText( emailLabel, TheGameText->fetch( "GUI:OnlineLoginName" ) );
-	GameWindow *title = TheWindowManager->winGetWindowFromId( NULL, NAMEKEY( "GameSpyLoginProfile.wnd:StaticTextTitle" ) );
-	if (title)
-	{
-		onlineResize( title, 113, 114, 680, 158 );
-		GadgetStaticTextSetText( title, TheGameText->fetch( "GUI:OnlineLoginTitle" ) );
-	}
-	if (buttonLogin)
-		GadgetButtonSetText( buttonLogin, TheGameText->fetch( "GUI:OnlineSignIn" ) );
+	UIStyle::onlinePageInit( parentWOLLogin, "GameSpyLoginProfile.wnd", UIStyle::ONLINE_TAB_NONE );
 
-	/* The layout's page is 800x600.  Password, its label and the checkbox move up into the nick's rows, the
-		 status line takes the next, the buttons follow and the panel ends 12 under them, as EA's did. */
-	GameWindow *passwordLabel = TheWindowManager->winGetWindowFromId( NULL, NAMEKEY( "GameSpyLoginProfile.wnd:StaticTextPassword" ) );
-	GameWindow *gadgetParent = TheWindowManager->winGetWindowFromId( NULL, NAMEKEY( "GameSpyLoginProfile.wnd:GadgetParent" ) );
-	onlineMove( passwordLabel, 125, 228 );
-	onlineMove( textEntryPassword, 128, 258 );
-	GameFont *labelFont = passwordLabel ? passwordLabel->winGetFont() : NULL;
-	if (labelFont)
+	// the dialog's panel draws the head, the server column and the heads before the gadgets over it
+	if (GameWindow *panel = loginWindow( "GadgetParent" ))
+		panel->winSetDrawFunc( drawLoginPage );
+	GameFont *label = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
+	const struct { const char *key; GameFont *font; Bool capitals; } words[LOGIN_WORDS] = {
+		{ "GUI:OnlineServerHead", label, TRUE }, { "GUI:OnlineLoginHeading", label, TRUE },
+		{ NULL, UIStyle::menuFont( UIStyle::MENU_TEXT_ROW_FIGURE ), FALSE }, { NULL, body, FALSE }, { NULL, label, FALSE },
+		{ NULL, body, FALSE }, { "GUI:OnlineLauncherPicks", label, TRUE } };
+	for (Int i = 0; i < LOGIN_WORDS; ++i)
 	{
-		// what is typed in the labels' face; EA set the fields in Arial 10
-		if (comboBoxEmail)
-			comboBoxEmail->winSetFont( labelFont );
-		if (textEntryPassword)
-			textEntryPassword->winSetFont( labelFont );
+		freeLoginString( s_loginWords[i] );
+		const UnicodeString text = words[i].key ? TheGameText->fetch( words[i].key ) : UnicodeString::TheEmptyString;
+		s_loginWords[i] = newLoginString( words[i].font, words[i].capitals ? UIStyle::capitals( text ) : text );
+	}
+	s_serverLaidOut = FALSE;
+	s_pingShown = -2;
+	s_noticeOn = FALSE;
+	const char *countKeys[ONLINE_COUNTS] = { "GUI:OnlineLoginOnlineNow", "GUI:OnlineOpenGamesLabel", "GUI:OnlineLoginInQuickMatch" };
+	for (Int i = 0; i < ONLINE_COUNTS; ++i)
+	{
+		freeLoginString( s_countLabel[i] );
+		freeLoginString( s_countFigure[i] );
+		s_countLabel[i] = newLoginString( label, UIStyle::capitals( TheGameText->fetch( countKeys[i] ) ) );
+		s_countFigure[i] = newLoginString( UIStyle::menuFont( UIStyle::MENU_TEXT_TEAM_FIGURE ), UnicodeString::TheEmptyString );
+		s_countShown[i] = -1;
+	}
+	s_onlineMOTD = loginText( "StaticTextMOTD", UIStyle::INK );
+	if (s_onlineMOTD)
+	{
+		s_onlineMOTD->winSetFont( body );
+		// from its top, as a page reads, where a static text centres its words in the box
+		TextData *motd = (TextData *)s_onlineMOTD->winGetUserData();
+		if (motd)
+			motd->centeredVertically = FALSE;
+	}
+
+	// the sign-in column: the labels in 14 px capitals, the entries and the keys in the language
+	s_onlineStatus = loginText( "StaticTextStatus", UIStyle::MUTED );
+	if (s_onlineStatus)
+		s_onlineStatus->winSetFont( body );
+	// the email's label has no text in the master: a one-line box of its font counts as a fixed label, and
+	// this one spans the column
+	const char *labels[] = { "StaticTextEmail", "StaticTextPassword" };
+	for (Int i = 0; i < (Int)ARRAY_SIZE(labels); ++i)
+	{
+		if (GameWindow *field = loginText( labels[i], UIStyle::MUTED ))
+		{
+			field->winSetFont( label );
+			const UnicodeString words = i == 0 ? TheGameText->fetch( "GUI:OnlineLoginName" ) : GadgetStaticTextGetText( field );
+			GadgetStaticTextSetText( field, UIStyle::capitals( words ) );
+		}
+	}
+	UIStyle::setMenuKey( buttonLogin, TRUE );
+	GameWindow *keys[] = { buttonCreateAccount, buttonTOS, buttonBack };
+	for (Int i = 0; i < (Int)ARRAY_SIZE(keys); ++i)
+	{
+		if (keys[i] == NULL)
+			continue;
+		UIStyle::setMenuKey( keys[i], FALSE );
+		GadgetButtonSetText( keys[i], UIStyle::capitals( keys[i]->winGetText() ) );
+	}
+	UIStyle::setMenuCheckBox( checkBoxRememberPassword );
+	if (comboBoxEmail)
+	{
+		UIStyle::setMenuComboBox( comboBoxEmail );
+		menuEntry( GadgetComboBoxGetEditBox( comboBoxEmail ) );
+	}
+	if (textEntryPassword)
+	{
+		menuEntry( textEntryPassword );
+		s_passwordDraw = textEntryPassword->winGetDrawFunc();
+		textEntryPassword->winSetDrawFunc( drawPasswordEntry );
+		Int width, height;
+		textEntryPassword->winGetSize( &width, &height );
+		freeLoginString( s_savedHint );
+		GameFont *font = textEntryPassword->winGetFont();
+		s_savedHint = newLoginString( font,
+			UIStyle::fitText( TheGameText->fetch( "GUI:OnlineLoginSavedToken" ), font, width - 2 * UIStyle::px( 14.0f ) ) );
 	}
 	// a fresh profile has no remembered logins: no arrow over an empty list, the field takes its room
 	GameWindow *dropDown = comboBoxEmail ? GadgetComboBoxGetDropDownButton( comboBoxEmail ) : NULL;
@@ -1081,33 +1488,12 @@ static void onlineLoginScreen( void )
 	}
 	if (checkBoxRememberPassword)
 	{
-		onlineMove( checkBoxRememberPassword, 128, 290 );
-		onlineResize( checkBoxRememberPassword, 128, 290, 266, 315 );		// Forgot Password shares the row
 		GadgetCheckBoxSetText( checkBoxRememberPassword, TheGameText->fetch( "GUI:OnlineKeepSignedIn" ) );
 		checkBoxRememberPassword->winSetTooltip( TheGameText->fetch( "TOOLTIP:OnlineKeepSignedIn" ) );
-		if (labelFont)
-			checkBoxRememberPassword->winSetFont( labelFont );
 	}
-	onlineMove( buttonLogin, 127, 351 );
-	onlineMove( buttonCreateAccount, 319, 351 );
-	onlineMove( buttonBack, 511, 351 );
-	if (buttonLogin && buttonLogin->winGetParent())
-		onlineResize( buttonLogin->winGetParent(), 111, 114, 683, 395 );		// the panel, a window with no name
-
-	if (buttonTOS)
-	{
-		// on the checkbox's row, its right edge on the password field's
-		onlineMove( buttonTOS, 270, 290 );
-		onlineResize( buttonTOS, 270, 290, 396, 315 );
-		buttonTOS->winSetFont( UIStyle::titleFont( 13 ) );
-		GadgetButtonSetText( buttonTOS, TheGameText->fetch( "GUI:OnlineForgotPassword" ) );
-	}
-
-	s_onlineInk = passwordLabel ? passwordLabel->winGetEnabledTextColor() : GameMakeColor( 255, 255, 255, 255 );
-	s_onlineInkBorder = passwordLabel ? passwordLabel->winGetEnabledTextBorderColor() : GameMakeColor( 0, 0, 0, 255 );
-	s_onlineHelp = onlineText( gadgetParent, 456, 168, 669, 318, UIStyle::font( UIStyle::TEXT_STRONG ), FALSE );
-	// the status line in the labels' face, over the busy shell map on their black drop shadow
-	s_onlineStatus = onlineText( gadgetParent, 127, 319, 671, 349, labelFont ? labelFont : UIStyle::font( UIStyle::TEXT_HEADING ), TRUE );
+	onlineSiteButtons();		// none before a welcome names the pages
+	onlineSavedLoginHint();
+	onlineServerHeading();		// the host before any welcome
 
 	if (OnlineGetStatus() == ONLINE_WELCOMED)
 		onlineWelcomed( FALSE );
@@ -1115,9 +1501,27 @@ static void onlineLoginScreen( void )
 		onlineStartConnect();
 }
 
-/* The service's welcome is in: Create Account and Forgot Password show when it named their pages, the help
-	 text says what they do, Sign In wakes up.  reload remakes the queues with the welcome's MOTD and config,
-	 which the screen opened without. */
+/// what onlineLoginScreen made, from shutdownComplete before the next screen goes up
+static void onlineLoginScreenDone( void )
+{
+	UIStyle::onlinePageShutdown( parentWOLLogin );
+	for (Int i = 0; i < ONLINE_COUNTS; ++i)
+	{
+		freeLoginString( s_countLabel[i] );
+		freeLoginString( s_countFigure[i] );
+	}
+	for (Int i = 0; i < LOGIN_WORDS; ++i)
+		freeLoginString( s_loginWords[i] );
+	freeLoginString( s_savedHint );
+	s_countsShown = FALSE;
+	s_noticeOn = FALSE;
+	s_onlineStatus = NULL;
+	s_onlineMOTD = NULL;
+}
+
+/* The service's welcome is in: Create Account and Forgot Password show when it named their pages, the
+	 message of the day goes in, Sign In wakes up.  reload remakes the queues with the welcome's MOTD and
+	 config, which the screen opened without. */
 static void onlineWelcomed( Bool reload )
 {
 	s_onlineAwaitWelcome = FALSE;
@@ -1128,30 +1532,14 @@ static void onlineWelcomed( Bool reload )
 	}
 	DEBUG_LOG(("ONLINE CONNECT ok\n"));
 
-	const AsciiString resetUrl = OnlineGetResetUrl();
-	if (buttonTOS)
-		buttonTOS->winHide( resetUrl.isEmpty() );
 	const AsciiString url = OnlineGetRegisterUrl();
-	if (buttonCreateAccount)
-		buttonCreateAccount->winHide( url.isEmpty() );
+	onlineSiteButtons();
 	if (buttonLogin)
 		buttonLogin->winEnable( TRUE );
-	if (s_onlineHelp)
-	{
-		UnicodeString help = TheGameText->fetch( "GUI:OnlineLoginHelp" );
-		if (url.isNotEmpty())
-		{
-			help.concat( u"\n\n" );
-			help.concat( TheGameText->fetch( "GUI:OnlineLoginHelpRegister" ) );
-		}
-		if (resetUrl.isNotEmpty())
-		{
-			help.concat( u"\n\n" );
-			help.concat( TheGameText->fetch( "GUI:OnlineLoginHelpReset" ) );
-		}
-		GadgetStaticTextSetText( s_onlineHelp, help );
-	}
-	onlineSavedLoginHint();		// replaces "Connecting..."
+	onlineLoginLabel( "GUI:OnlineSignIn" );
+	if (s_onlineMOTD)
+		GadgetStaticTextSetText( s_onlineMOTD, onlineMOTDText() );
+	onlineSavedLoginHint();
 
 	// what a player can type into, for online_check.py: a window counts when neither it nor a parent is hidden
 	AsciiString shown;
@@ -1183,6 +1571,12 @@ void WOLLoginMenuUpdate( WindowLayout * layout, void *userData)
 
 	if (s_onlineAwaitWelcome && !buttonPushed && !isShuttingDown)
 		onlineAwaitWelcome();
+	if (!isShuttingDown)
+	{
+		onlineServerPanel();
+		if (OnlineIsEnabled())
+			onlineMaintenanceLine();
+	}
 
 	if (TheShell->isAnimFinished() && !buttonPushed && TheGameSpyPeerMessageQueue)
 	{
@@ -1229,6 +1623,11 @@ void WOLLoginMenuUpdate( WindowLayout * layout, void *userData)
 					GameSpyMiscPreferences miscPref;
 					TheGameSpyInfo->setMaxMessagesPerUpdate(miscPref.getMaxMessagesPerUpdate());
 
+					// the kept login goes to disk at sign-in too, not only when the screen closes, so a run that
+					// ends on the way out still finds it next time
+					if (loginPref)
+						loginPref->write();
+
 					if (OnlineIsEnabled())
 					{
 						// the session token is what is remembered, never the password
@@ -1250,7 +1649,7 @@ void WOLLoginMenuUpdate( WindowLayout * layout, void *userData)
 					loginAttemptTime = 0;
 					if (OnlineIsEnabled())
 					{
-						// the status line, not EA's box; read before the teardown below
+						// the server's refusal worded, read before the teardown below
 						EnableLoginControls( TRUE );
 						onlineLoginFailed( resp.discon.reason );
 					}
@@ -1277,6 +1676,18 @@ void WOLLoginMenuUpdate( WindowLayout * layout, void *userData)
 		}
 
 		checkLogin();
+	}
+
+	// a login held back until the install files are hashed: the status line says so, and the timeout
+	// starts once the hashes and the login are out
+	static Bool s_checkingFiles = FALSE;
+	const Bool checkingFiles = OnlineIsEnabled() && loginAttemptTime && OnlineIsCheckingFiles();
+	if (checkingFiles)
+		loginAttemptTime = Clock_Milliseconds();
+	if (checkingFiles != s_checkingFiles && !isShuttingDown)
+	{
+		s_checkingFiles = checkingFiles;
+		onlineStatus( checkingFiles ? TheGameText->fetch( "GUI:OnlineCheckingFiles" ) : UnicodeString::TheEmptyString );
 	}
 
 	if (TheGameSpyInfo && !buttonPushed && loginAttemptTime && (loginAttemptTime + loginTimeoutInMS < Clock_Milliseconds()))
@@ -1550,7 +1961,7 @@ WindowMsgHandledType WOLLoginMenuSystem( GameWindow *window, UnsignedInt msg,
 					}
 					else
 					{
-						GadgetCheckBoxSetChecked(checkBoxRememberPassword, false);						
+						onlineRememberUnsaved( email );
 						GadgetTextEntrySetText(textEntryMonth, UnicodeString::TheEmptyString);
 						GadgetTextEntrySetText(textEntryDay, UnicodeString::TheEmptyString);
 						GadgetTextEntrySetText(textEntryYear, UnicodeString::TheEmptyString);
@@ -1580,6 +1991,13 @@ WindowMsgHandledType WOLLoginMenuSystem( GameWindow *window, UnsignedInt msg,
 					break;
 				GameWindow *control = (GameWindow *)mData1;
 				Int controlID = control->winGetWindowId();
+
+				// Enter in the email field signs in; the letters typed already filled the rest
+				if (controlID == comboBoxEmailID && mData2 == 1)
+				{
+					pressLogin();
+					break;
+				}
 
 				if (controlID == comboBoxEmailID)
 				{
@@ -1622,7 +2040,7 @@ WindowMsgHandledType WOLLoginMenuSystem( GameWindow *window, UnsignedInt msg,
 					}
 					else
 					{
-						GadgetCheckBoxSetChecked(checkBoxRememberPassword, false);						
+						onlineRememberUnsaved( email );
 						GadgetTextEntrySetText(textEntryMonth, UnicodeString::TheEmptyString);
 						GadgetTextEntrySetText(textEntryDay, UnicodeString::TheEmptyString);
 						GadgetTextEntrySetText(textEntryYear, UnicodeString::TheEmptyString);
@@ -1837,12 +2255,16 @@ WindowMsgHandledType WOLLoginMenuSystem( GameWindow *window, UnsignedInt msg,
 							}
 							else
 							{
+								// unticked forgets this login, and the next start no longer opens on it
 								loginPref->forgetLogin(email);
+								if ((*loginPref)["lastEmail"] == email)
+									loginPref->erase("lastEmail");
 							}
 							if (OnlineIsEnabled())
 							{
 								onlineLoginSent( email, token.isNotEmpty() ? "resume" : "login" );
-								onlineStatus( TheGameText->fetch( "GUI:OnlineSigningIn" ) );
+								onlineLoginLabel( "GUI:OnlineSigningIn" );
+								onlineStatus( UnicodeString::TheEmptyString );
 							}
 							EnableLoginControls( FALSE );
 
@@ -1993,6 +2415,9 @@ WindowMsgHandledType WOLLoginMenuSystem( GameWindow *window, UnsignedInt msg,
 	
 		case GEM_EDIT_DONE:
 			{
+				// Enter in the password field signs in
+				if ((GameWindow *)mData1 == textEntryPassword)
+					pressLogin();
 				break;
 			}
 			/*

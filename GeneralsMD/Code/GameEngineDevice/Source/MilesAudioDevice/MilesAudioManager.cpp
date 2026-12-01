@@ -574,9 +574,8 @@ static void updateSoundCapture( void )
 		return;
 
 	const UnsignedInt frame = TheGameLogic->getFrame();
-	// AIL_ex_mix_to_frame counts in sixtieths of a second (MSS.h), so the frame goes in as that many
-	static_assert( 60 % LOGICFRAMES_PER_SECOND == 0, "AIL_ex_mix_to_frame takes sixtieths of a second" );
-	AIL_ex_mix_to_frame((S32)(frame * (60 / LOGICFRAMES_PER_SECOND)));
+	// The mix counts logic frames at the rate AIL_ex_set_mix_frame_rate gave it (openDevice).
+	AIL_ex_mix_to_frame((S32)frame);
 
 	if (finished || !TheGameLogic->isInGame() || TheGameLogic->isInShellGame())
 		return;
@@ -1846,7 +1845,10 @@ void MilesAudioManager::openDevice( void )
 	// -wav records from a mix the logic clock moves (updateSoundCapture), so the run plays no sound
 	// and needs no audio device.
 	if (TheGlobalData->m_wavEndFrame > 0)
+	{
 		AIL_ex_offline_mix();
+		AIL_ex_set_mix_frame_rate(LOGICFRAMES_PER_SECOND);
+	}
 	AIL_startup();
 	Int retval = 0;
 
@@ -3384,7 +3386,8 @@ void MilesAudioManager::trackVelocity( PlayingAudio *playing, const Coord3D *pos
 
 	if (playing->m_tracked)
 	{
-		const Real perSecond = MSEC_PER_SECOND / m_clockElapsedMs;
+		// per game second, not per wall second: the doppler and the Aurora's boom hear the same unit alike at every game speed
+		const Real perSecond = AudioMixPolicy::perGameSecond(m_clockElapsedMs, GAME_SPEED_PERCENT);
 		playing->m_velocity.x += 0.5f * ((pos->x - playing->m_lastPosition.x) * perSecond - playing->m_velocity.x);
 		playing->m_velocity.y += 0.5f * ((pos->y - playing->m_lastPosition.y) * perSecond - playing->m_velocity.y);
 		playing->m_velocity.z += 0.5f * ((pos->z - playing->m_lastPosition.z) * perSecond - playing->m_velocity.z);

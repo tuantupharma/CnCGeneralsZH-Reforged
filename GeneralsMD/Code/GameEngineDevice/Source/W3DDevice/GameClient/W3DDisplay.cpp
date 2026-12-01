@@ -36,6 +36,9 @@
 static void drawFramerateBar(void);
 
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
+#include "Platform/RenderEffects.h"
+#include "Platform/RenderParticles.h"
+#include "Platform/RenderPost.h"
 #include <stdlib.h>
 #include <algorithm>
 #include "Lib/Clock.h"
@@ -62,6 +65,8 @@ static void drawFramerateBar(void);
 #include "ffprobe.h"
 #include "ffshadercache.h"
 #include "dx11runtime.h"
+#include "W3DDevice/GameClient/W3DCinematicCamera.h"
+#include "Common/Recorder.h"
 #include "Common/PerfTimer.h"
 #include "Common/JobSystem.h"
 #include "Common/FileSystem.h"
@@ -76,6 +81,7 @@ static void drawFramerateBar(void);
 
 #include "GameClient/Drawable.h"
 #include "W3DDevice/GameClient/W3DSmoothMotion.h"
+#include "W3DDevice/GameClient/Module/W3DFractureDraw.h"
 #include "W3DDevice/GameClient/Module/W3DModelDraw.h"
 #include "GameLogic/Object.h"
 #include "GameClient/Keyboard.h"		// TheKeyboard; on Windows WinMain.h brought it too
@@ -88,6 +94,7 @@ static void drawFramerateBar(void);
 #include "GameClient/GraphDraw.h"
 #include "GameClient/Line2D.h"
 #include "GameClient/Mouse.h"
+#include "GameClient/Shell.h"
 #include "GameClient/ObserverCamera.h"
 #include "GameClient/CinemaDirector.h"
 #include "GameClient/GlobalLanguage.h"
@@ -141,9 +148,8 @@ static void drawFramerateBar(void);
 
 #include "GameLogic/ScriptEngine.h"		// For TheScriptEngine - jkmcd
 #include "GameLogic/GameLogic.h"
-#ifdef DUMP_PERF_STATS
-#include "GameLogic/PartitionManager.h"
-#endif
+#include "GameLogic/PartitionManager.h"	// isCellAlwaysShrouded, the Apocalypse fog ring's thin shroud
+#include "GameLogic/ApocalypseDirector.h"	// isWarnedCell, the gates the next wave gathers at
 
 #if defined(_WIN32)
 #include "WinMain.h"
@@ -490,6 +496,7 @@ static unsigned long long s_pacingPictures = 0;
 
 W3DDisplay::~W3DDisplay()
 {
+	freeModelPreviews();
 	W3DParticleSystemManager::releaseCloudResources();
 	W3DParticleSystemManager::releaseGpuResources();
 	// R1: how each captured model was treated per tick, for the snap rules' tuning.
@@ -532,6 +539,13 @@ W3DDisplay::~W3DDisplay()
 		DEBUG_LOG(("-ffshader: %u programs compiled, %u descriptions refused; %I64u draws shaded, "
 			"%I64u left on the fixed-function path\n",
 			compiled, refusedDescriptions, shadedDraws, refusedDraws));
+	}
+
+	// a 2D batch that went past one draw's room and was split, on either device (WW3D2 cannot log it)
+	{
+		int splitVertices, splitIndices;
+		if( Render2DClass::Get_First_Split( splitVertices, splitIndices ) )
+			DEBUG_LOG(("Render2D: batch split at %d vertices %d indices\n", splitVertices, splitIndices));
 	}
 
 	// Same reason as above: WW3D2 has no logging in a shipping build, and a -dx11 run that made no
@@ -858,9 +872,9 @@ static void sizeWindowToClient( Int mode, Int width, Int height )
 static void pushDirect3D11PostChain( void )
 {
 	// Classic graphics is the game's own picture, which is what -d3d9 draws: hard edged sprites.
-	Direct3D11_Allow_Soft_Particles( !TheGlobalData->m_classicGraphics );
+	RenderParticles::AllowEnhancements( !TheGlobalData->m_classicGraphics );
 	// and its own looks for the power outage, the EMP and the two stealth states
-	Direct3D11_Allow_Draw_Effects( !TheGlobalData->m_classicGraphics );
+	RenderEffects::AllowDrawEffects( !TheGlobalData->m_classicGraphics );
 	const AsciiString & requested = TheGlobalData->m_direct3D11PostChain;
 	if( !Direct3D11_Post_Chain( requested.str() ) && !requested.isEmpty() )
 	{
@@ -1115,7 +1129,10 @@ void W3DDisplay::init( void )
 		SortingRendererClass::SetMinVertexBufferSize(1);
 	}
 	if (WW3D::Init( ApplicationHWnd ) != WW3D_ERROR_OK)
+	{
+		DEBUG_LOG(("W3DDisplay::init - Direct3D did not start: %s\n", DX8Wrapper::Get_Device_Failures()));
 		throw ERROR_INVALID_D3D;	//failed to initialize.  User probably doesn't have DX 8.1
+	}
 
 	// The sorting pool's depth pass and batch copy split across the job pool.  WW3D2 cannot see it,
 	// so it is handed over here; parallel_for runs inline when the pool has no workers.
@@ -1207,32 +1224,95 @@ void W3DDisplay::init( void )
 		return;
 	}
 
-	if( WW3D::Set_Render_Device( 0,
-															 getWidth(),
-															 getHeight(),
-															 getBitDepth(),
-															 getWindowed(),
-															 true ) != WW3D_ERROR_OK )
+	/* The first try is the only one a working machine ever makes, and it is what it always was.  The
+		 rest run only after a refusal, in this order, each logged with what refused it and on which
+		 adapter the wrapper ended up (a refused CreateDevice on another adapter falls back to adapter 0
+		 inside the wrapper, so "the adapter of try 1" is whatever it left current):
+		   1. the preferred adapter, Direct3D 11 beside Direct3D 9 (or Direct3D 9 alone under -d3d9);
+		   2. Direct3D 11 released and turned off, everything as -d3d9 starts, and the adapter try 1 left
+		      current asked again, but only when Direct3D 11 had a device to release: the Direct3D 9 device
+		      then gets a window no flip chain holds (an RX 7900 GRE refused every start for twelve
+		      minutes with DEVICELOST while the chain was there, v4.2.0);
+		   3. every adapter Direct3D 9 lists (one per monitor) not yet left current by a try, adapter 0
+		      included, Direct3D 9 alone.
+		 Try 1 waits out a held display for up to 3 s as before; every later try for 0.5 s, and no new
+		 try starts past 15 s, so a machine that can make no device sees the message in about that.
+		 EA's second try at 16 bits is kept off Windows only: a windowed device takes the desktop's
+		 format, so on Windows it was the first try again, and every device here is windowed. */
+	const UnsignedInt deviceStart = Clock_Milliseconds();
+	enum { DEVICE_TRIES_MS = 15000, MAX_TRIED_ADAPTERS = 32 };
+	Bool adapterTried[MAX_TRIED_ADAPTERS] = { FALSE };
+	Int deviceTry = 1;
+	Bool haveDevice = WW3D::Set_Render_Device( 0, getWidth(), getHeight(), getBitDepth(), getWindowed(), true ) == WW3D_ERROR_OK;
+#if !defined(_WIN32)
+	if( !haveDevice )
 	{
 		// Getting the device at the default bit depth (32) didn't work, so try
 		// getting a 16 bit display.  (Voodoo 1-3 only supported 16 bit.) jba.
 		setBitDepth( 16 );
-		if( WW3D::Set_Render_Device( 0, 
-																 getWidth(), 
-																 getHeight(), 
-																 getBitDepth(), 
-																 getWindowed(), 
-																 true ) != WW3D_ERROR_OK ) 
+		haveDevice = WW3D::Set_Render_Device( 0, getWidth(), getHeight(), getBitDepth(), getWindowed(), true ) == WW3D_ERROR_OK;
+	}
+#endif
+	if( !haveDevice )
+	{
+		DX8Wrapper::Set_Device_Retries( 2 );
+		if( WW3D::Get_Render_Device() >= 0 && WW3D::Get_Render_Device() < MAX_TRIED_ADAPTERS )
+			adapterTried[ WW3D::Get_Render_Device() ] = TRUE;
+	}
+	if( !haveDevice && Direct3D11_Is_Enabled() )
+	{
+		const Bool hadDirect3D11 = Direct3D11_Is_Active();
+		DEBUG_LOG(("W3DDisplay::init - render device try %d refused (%s, adapter %d now current): %s\n",
+							 deviceTry, hadDirect3D11 ? "Direct3D 11" : "Direct3D 11 refused, Direct3D 9",
+							 WW3D::Get_Render_Device(), DX8Wrapper::Get_Device_Failures()));
+		DX8Wrapper::Clear_Device_Failures();
+		// Everything -d3d9 would have said, so nothing later asks for a frame that is not there and no
+		// later try makes a Direct3D 11 device again.
+		Direct3D11_Release();
+		Direct3D11_Enable( false );
+		Direct3D11_Present_Enable( false );
+		TheWritableGlobalData->m_direct3D11 = FALSE;
+		DX8Wrapper::Set_Requested_MultiSample_Level( msaaSamplesForLevel( TheGlobalData->m_msaaLevel ) );
+		if( hadDirect3D11 )
 		{
-
-			WW3D::Shutdown();
-			WWMath::Shutdown();
-			throw ERROR_INVALID_D3D;	//failed to initialize.  User probably doesn't have DX 8.1
-			DEBUG_ASSERTCRASH( 0, ("Unable to set render device\n") );
-			return;
+			++deviceTry;
+			haveDevice = WW3D::Set_Render_Device( -1, getWidth(), getHeight(), getBitDepth(), getWindowed(), true ) == WW3D_ERROR_OK;
 		}
+	}
+	for( Int adapter = 0; !haveDevice && adapter < WW3D::Get_Render_Device_Count() && adapter < MAX_TRIED_ADAPTERS; ++adapter )
+	{
+		if( WW3D::Get_Render_Device() >= 0 && WW3D::Get_Render_Device() < MAX_TRIED_ADAPTERS )
+			adapterTried[ WW3D::Get_Render_Device() ] = TRUE;
+		if( adapterTried[ adapter ] )
+			continue;
+		if( Clock_Milliseconds() - deviceStart > DEVICE_TRIES_MS )
+			break;
+		DEBUG_LOG(("W3DDisplay::init - render device try %d refused (Direct3D 9, adapter %d now current): %s\n",
+							 deviceTry, WW3D::Get_Render_Device(), DX8Wrapper::Get_Device_Failures()));
+		DX8Wrapper::Clear_Device_Failures();
+		++deviceTry;
+		DX8Wrapper::Select_Render_Device( adapter );
+		haveDevice = WW3D::Set_Render_Device( -1, getWidth(), getHeight(), getBitDepth(), getWindowed(), true ) == WW3D_ERROR_OK;
+	}
+	DX8Wrapper::Set_Device_Retries( 12 );
+	if( !haveDevice )
+	{
+		// WW3D2 logs nothing in a shipping build, so this line is all a crash report has to go on.
+		DEBUG_LOG(("W3DDisplay::init - no render device at %dx%d: %u adapters, %d usable, %d tries in %u ms; %s\n",
+							 getWidth(), getHeight(),
+							 DX8Wrapper::_Get_D3D() ? DX8Wrapper::_Get_D3D()->GetAdapterCount() : 0u,
+							 WW3D::Get_Render_Device_Count(), deviceTry, Clock_Milliseconds() - deviceStart,
+							 DX8Wrapper::Get_Device_Failures()));
 
-	}  // end if
+		WW3D::Shutdown();
+		WWMath::Shutdown();
+		throw ERROR_INVALID_D3D;	// GameEngine::init shows ERROR:D3DFailureMessage, what the player can try
+	}
+	if( deviceTry > 1 )
+	{
+		DEBUG_LOG(("W3DDisplay::init - render device on try %d (adapter %d) after %u ms\n",
+							 deviceTry, WW3D::Get_Render_Device(), Clock_Milliseconds() - deviceStart));
+	}
 
 	// Which backend draws what is on screen.  d3d9.dll is loaded either way, because the Direct3D 9
 	// device is always made and the Direct3D 11 one mirrors it, so the loaded dll says nothing.
@@ -1382,6 +1462,9 @@ void W3DDisplay::reset( void )
 	m_3DScene->Destroy_Iterator(sceneIter);
 
 	m_isClippedEnabled = FALSE;
+
+	// a preview's models hold their prototypes; the next draw makes them again
+	freeModelPreviews();
 
 	// release any unused assets from W3D
 	/// @todo really need that "scene abstraction", having this stuff in the display is icky
@@ -2229,8 +2312,8 @@ extern UnsignedInt TheSceneDrawCalls;
 // one keeps its tick serial.  A picture with a tick beside it shows the state before that tick, which was due
 // when it was handed over, so it is a whole tick behind and blends nothing anyway.  A picture drawn again
 // beside it (phase 4) could only show that same state, since the next one is still being made, so while the
-// blend is on and the present waits for the refresh the window closes instead (drawAgainBesideTick): the
-// next pass's picture then blends toward the new tick on the refresh the held copy would have taken.
+// present waits for the refresh the window closes instead (drawAgainBesideTick): the next pass's picture
+// then shows, or blends toward, the new tick on the refresh the held copy would have taken.
 //=============================================================================
 bool TheSmoothMotionActive = false;
 float TheSmoothMotionAlpha = 1.0f;
@@ -2244,7 +2327,7 @@ static UnsignedInt s_pacingFrame = 0;
 /* Smooth motion's default: a blend only on a display that refreshes faster than the logic ticks.  A display
 	 at the logic's rate or slower shows a new tick every refresh already, and the blend would only draw each
 	 one a tick late.  The adapter's mode is asked once. */
-static Bool displayOutpacesLogic()
+static Int displayRefreshHz()
 {
 	static Int refresh = -1;
 	if (refresh < 0)
@@ -2256,7 +2339,12 @@ static Bool displayOutpacesLogic()
 		DEBUG_LOG(("smooth motion: the display refreshes at %d Hz, the logic ticks at %d: %s\n", refresh,
 			LOGICFRAMES_PER_SECOND, refresh > LOGICFRAMES_PER_SECOND ? "models drawn between ticks" : "no blend"));
 	}
-	return refresh > LOGICFRAMES_PER_SECOND;
+	return refresh;
+}
+
+static Bool displayOutpacesLogic()
+{
+	return displayRefreshHz() > LOGICFRAMES_PER_SECOND;
 }
 
 /* With ZH_SMOOTH_MOTION_STATS, how evenly the picture's game time follows the wall clock: per window of 120
@@ -2414,10 +2502,14 @@ static void smoothMotionDrawAgain()
 }
 
 /* Phase 4 asks whether to draw again while the tick runs on.  A picture drawn again holds the last tick's
-	 state, and with a present that waits for the refresh it holds it for a whole refresh.  While the blend is
-	 on, the pass that follows the tick shows a state between the last two ticks instead, so the window
-	 closes and waits for the tick.  On a display no faster than the logic the blend is off and nothing
-	 changes; nor does it without vsync, where the held copy costs no refresh of its own. */
+	 state, and with a present that waits for the refresh it holds it for a whole refresh, whatever its own
+	 length: the tick ends inside that refresh and its state waits for the next one, so with Smooth Motion
+	 off a vsynced screen showed one state a refresh too long and the next a refresh late.  With the blend
+	 on, the pass after the tick would show a state between the last two ticks instead.  Either way the
+	 window closes and waits for the tick.  With the blend off only while the last tick fitted in a
+	 refresh: a longer tick (a slow one, or 144 Hz and up) misses that refresh anyway, and the held copy
+	 gives it a fresh camera where waiting repeated the old picture and the scroll juddered at the tick's
+	 cadence.  Without vsync the held copy costs no refresh of its own and is still drawn. */
 static Bool drawAgainBesideTick( LogicThread::OverlapWindow &window, Real pictureMS )
 {
 #if defined(_WIN32)
@@ -2425,7 +2517,15 @@ static Bool drawAgainBesideTick( LogicThread::OverlapWindow &window, Real pictur
 #else
 	const Bool presentWaitsForRefresh = TRUE;	// the SDL GPU swapchain's VSYNC, whatever was asked for
 #endif
-	if (TheSmoothMotionActive && presentWaitsForRefresh && !GameEngine_videoBlends())
+	Bool tickFitsRefresh = TheSmoothMotionActive;
+	if (!tickFitsRefresh && presentWaitsForRefresh)
+	{
+		Real tickMS = 0.0f, waitMS = 0.0f;
+		LogicThread::takeOverlapTimes(tickMS, waitMS);	// a read: the last overlapped tick's length
+		const Int refresh = displayRefreshHz();
+		tickFitsRefresh = tickMS <= 1000.0f / (Real)(refresh > 0 ? refresh : 60);
+	}
+	if (presentWaitsForRefresh && tickFitsRefresh && !GameEngine_videoBlends())
 	{
 		window.close();
 		return FALSE;
@@ -2488,6 +2588,7 @@ static void takeReadsForRender( Bool renders )
 	// bar's painters ask
 	TheGameClient->takeFrameForDraw();
 	Drawable_flashOrderTargets();		// before the looks are taken, so a flash shows in this picture
+	Drawable::takeStealthClock();		// the stealth fades' clock, once for every look below
 	for( Drawable *draw = TheGameClient->firstDrawable(); draw; draw = draw->getNextDrawable() )
 	{
 		// flushes the conditions the client set; inside the window the scene's dirty walk is a no-op
@@ -2495,6 +2596,7 @@ static void takeReadsForRender( Bool renders )
 		draw->takeLookForDraw();
 	}
 	W3DControlBar_takeReadsForRender();
+	W3DFractureDraw::takeReadsForRender();		// a repaired structure's health, before the fragments step
 	if( !renders || TheGlobalData->m_breakTheMovie || TheGlobalData->m_disableRender )
 		return;
 	// the mobs' members for their health bars and selection rings, at the positions they are shown
@@ -2512,6 +2614,25 @@ static void takeReadsForRender( Bool renders )
 	if (TheWaterRenderObj) TheWaterRenderObj->takeReadsForRender();
 #endif
 	static_cast<W3DParticleSystemManager *>( TheParticleSystemManager )->takeReadsForRender();
+}
+
+CinematicAnimationClockMode CinematicCameraModeForClientUpdate()
+{
+	CinematicAnimationClockMode mode;
+	if (!TheGameLogic || !TheGlobalData) return mode;
+	mode.singlePlayer = TheGameLogic->isInGame() && TheGameLogic->isInSinglePlayerGame();
+	mode.network = TheNetwork != NULL || TheGameLogic->isInMultiplayerGame();
+	mode.replay = TheGameLogic->isInReplayGame()
+		|| (TheRecorder && TheRecorder->getMode() == RECORDERMODETYPE_PLAYBACK);
+	mode.headless = TheGlobalData->m_headless;
+	mode.shell = TheGameLogic->isInShellGame();
+	mode.loading = TheGlobalData->m_loadScreenRender || TheGameLogic->isLoadingMap()
+		|| TheGameLogic->isLoadingSave() || TheGameLogic->isClearingGameData();
+	mode.fast = TheGlobalData->m_turbo || (TheScriptEngine && TheScriptEngine->isTimeFast());
+	mode.video = TheGlobalData->m_videoEndFrame > 0 || GameEngine_isVideoFrame();
+	mode.capture = TheGlobalData->m_screenShotFrame > 0 || s_screenShotPending;
+	mode.pictureClock = GameEngine_videoPictures() > 1;
+	return mode;
 }
 
 void W3DDisplay::draw( void )
@@ -2640,7 +2761,11 @@ AGAIN:
 	// stands still on a pane's second draw of one
 	static UnsignedInt lastFrame = ~0;
 	const UnsignedInt picture = TheGameClient->getFrame() * GameEngine_videoPictures() + GameEngine_videoPicture();
-	freezeTime = freezeTime || (lastFrame == picture);
+	// Snapshot before opening the logic/render overlap. A normal repeated picture can
+	// advance its animation clock with the moving camera; real freezes and diagnostic
+	// recording/replay sessions retain their existing duplicate rule.
+	const CinematicAnimationClockMode animationClockMode = CinematicCameraModeForClientUpdate();
+	freezeTime = CinematicAnimationClockFrozen(freezeTime, lastFrame == picture, animationClockMode);
 	lastFrame = picture;
 
 	/// @todo: I'm assuming the first view is our main 3D view.
@@ -2837,14 +2962,38 @@ AGAIN:
 			}
 			else
 			{
+				const Int64 tViewStart = Clock_Ticks();
 				smoothMotionBegin();
 //				if(TheGlobalData->m_loadScreenRender != TRUE)
 					updateViews();
-#ifdef DEBUG_LOGGING
-				Int64 tParticleStart, tParticleEnd;
-				tParticleStart = Clock_Ticks();
+				GameEngine_notePark( PARK_VIEW, tViewStart );
+
+				// a draw from inside a tick (the load screen the map start paints) is the tick's own.  The
+				// tick runs beside a render that reads logic only through the sync point's copies, which
+				// rules out the scripted camera's loop of renders, the debug overlays and displays that walk
+				// the objects live, -cinema's own interface, a blend on the models (the tick reads live
+				// bones; smoothMotionApply below makes one exactly when this holds) and the load screen.
+				const Bool blends = TheSmoothMotionActive && !s_smoothBehind;
+				Bool mayOverlap = !loopForCameraMovement && rendersThisPass() && !blends
+					&& m_debugDisplayCallback == NULL && !TheGlobalData->m_loadScreenRender
+					&& !TheGlobalData->m_breakTheMovie && !TheGlobalData->m_disableRender	// takeReadsForRender took nothing
+					&& !TheGlobalData->m_showLanes && !CinemaDirector_hidesHud()
+					&& !TheObserverCamera.isWindowDrawn();
+#if defined(_DEBUG) || defined(_INTERNAL)
+				mayOverlap = mayOverlap && !TheGlobalData->m_debugAI && !TheGlobalData->m_debugCamera
+					&& !TheGlobalData->m_showAudioLocations;
+#else
+				mayOverlap = mayOverlap && !TheGlobalData->m_debugAI;
 #endif
-	     		TheParticleSystemManager->update();//LORENZEN AND WILCZYNSKI MOVED THIS FROM ITS NATIVE POSITION, ABOVE
+				// LOGIC-THREAD.md 7.4: a window that may carry a tick runs the particle update inside it,
+				// beside the tick, on what takeReadsForRender took for it.  Everywhere else it runs here.
+				const Bool opensWindow = !TheGameLogic->isInGameLogicUpdate();
+				const Bool particlesInWindow = opensWindow && mayOverlap;
+				Int64 tParticleStart = 0, tParticleEnd = 0;
+				if( !particlesInWindow )
+				{
+					tParticleStart = Clock_Ticks();
+					TheParticleSystemManager->update();//LORENZEN AND WILCZYNSKI MOVED THIS FROM ITS NATIVE POSITION, ABOVE
 	                                           //FOR THE PURPOSE OF LETTING THE PARTICLE SYSTEM LOOK UP THE RENDER OBJECT"S
 	                                           //TRANSFORM MATRIX, WHILE IT IS STILL VALID (HAVING DONE ITS CLIENT TRANSFORMS
 	                                           //BUT NOT YET RESETTING TOT HE LOGICAL TRANSFORM)
@@ -2852,44 +3001,47 @@ AGAIN:
 	                                           //MOVE WITH THE CLIENT TRANSFORMS, NOW.
 	                                           //REVOLUTIONARY!
 	                                           //-LORENZEN
-
+					tParticleEnd = Clock_Ticks();
+					GameEngine_notePark( PARK_PARTICLES, tParticleStart );
 #ifdef DEBUG_LOGGING
-				tParticleEnd = Clock_Ticks();
-				TheParticleUpdateMS = w3dElapsedMS( tParticleStart, tParticleEnd );
+					TheParticleUpdateMS = w3dElapsedMS( tParticleStart, tParticleEnd );
 #endif
+				}
+				const Int64 tReadsStart = Clock_Ticks();
 				takeReadsForRender( rendersThisPass() );
 				// R1: after the particles read the logic bones (Lorenzen's note above) and the sync point
 				// flushed the models' conditions, before anything renders and before a tick may start
 				smoothMotionApply();
-				pictureStart = Clock_Ticks();
+				GameEngine_notePark( PARK_READS, tReadsStart );
 #ifdef DEBUG_LOGGING
 				tOverlapStart = Clock_Ticks();
 #endif
-				// a draw from inside a tick (the load screen the map start paints) is the tick's own.  The
-				// tick runs beside a render that reads logic only through the sync point's copies, which
-				// rules out the scripted camera's loop of renders, the debug overlays and displays that walk
-				// the objects live, -cinema's own interface, a blend on the models (the tick reads live
-				// bones) and the load screen.
-				if( !TheGameLogic->isInGameLogicUpdate() )
-				{
-					Bool mayOverlap = !loopForCameraMovement && rendersThisPass() && !s_smoothApplied
-						&& m_debugDisplayCallback == NULL && !TheGlobalData->m_loadScreenRender
-						&& !TheGlobalData->m_breakTheMovie && !TheGlobalData->m_disableRender	// takeReadsForRender took nothing
-						&& !TheGlobalData->m_showLanes && !CinemaDirector_hidesHud()
-						&& TheObserverCamera.getDrawnPaneCount() <= 1;
-#if defined(_DEBUG) || defined(_INTERNAL)
-					mayOverlap = mayOverlap && !TheGlobalData->m_debugAI && !TheGlobalData->m_debugCamera
-						&& !TheGlobalData->m_showAudioLocations;
-#else
-					mayOverlap = mayOverlap && !TheGlobalData->m_debugAI;
-#endif
+				// held from before the opening, so the tick it wakes finds no system until the update is done
+				std::unique_lock<std::recursive_mutex> particleHold;
+				if( particlesInWindow )
+					particleHold = TheParticleSystemManager->holdForWindowUpdate();
+				if( opensWindow )
 					overlapWindow.open( mayOverlap );
+				if( particlesInWindow )
+				{
+					// no model is blended (mayOverlap), so the bones it reads are the logic ones, as above
+					tParticleStart = Clock_Ticks();
+					TheParticleSystemManager->update();
+					particleHold.unlock();
+					tParticleEnd = Clock_Ticks();
+#ifdef DEBUG_LOGGING
+					TheParticleUpdateMS = w3dElapsedMS( tParticleStart, tParticleEnd );
+#endif
 				}
+				pictureStart = Clock_Ticks();
 			}
 
 			// After the smooth motion, so a lamp's light sits where its model is drawn this frame.
 			if (primaryW3DView && primaryW3DView->get3DCamera())
 				W3DModelDraw::lightHeadlights(primaryW3DView->get3DCamera()->Get_Position());
+
+			// A fractured structure's fall and dust, seen or not, before any view draws it.
+			W3DFractureDraw::updateAll();
 
 			// Once a frame and before any view draws, so a script's blur or black and white filter
 			// does not cost the haze its levels and shroud the way pushing it from the default filter did.
@@ -2953,6 +3105,7 @@ AGAIN:
 					continue;
 				}
 				couldRender = true;
+				W3DShaderManager::beginMainPostScene();
 				// add the number of verts/polygons drawn before the main scene
 				if (numRenderTargetPolygons || numRenderTargetVertices)
 					Debug_Statistics::Record_DX8_Polys_And_Vertices(numRenderTargetPolygons,numRenderTargetVertices,ShaderClass::_PresetOpaqueShader);
@@ -2971,10 +3124,11 @@ AGAIN:
 				// was finished and before the health bars went over it.  This is the frame that
 				// drew no view at all: without it the scene would sit in the offscreen texture with
 				// the command bar drawn over a black screen.
-				Direct3D11_Finish_Scene();
+				RenderPost::FinishFrame();
 
 				// draw the user interface
 				TheInGameUI->DRAW();
+
 #ifdef DEBUG_LOGGING
 				tUIEnd = Clock_Ticks();
 				TheSceneDrawMS = w3dElapsedMS( tSceneStart, tSceneEnd );
@@ -3075,7 +3229,7 @@ AGAIN:
 					saveScreenShot();
 				}
 				captureVideoFrame();
-				// render is all done!  -directorrecord's second fight is for the recording only and is
+				// render is all done!  -directorrecord's corner window is for the recording only and is
 				// never presented: the frame drawn next over it is
 				WW3D::End_Render(!TheObserverCamera.isDrawingSecond());
 
@@ -3118,9 +3272,12 @@ AGAIN:
 					const long removedReason = Direct3D11_Device_Removed_Reason();
 					if( removedReason != 0 )
 					{
-						char reason[ 256 ];
-						snprintf( reason, ARRAY_SIZE(reason), "Graphics device removed at frame %d (DXGI reason 0x%08X): the graphics driver reset or the graphics card stopped responding",
-							TheGameLogic->getFrame(), (UnsignedInt)removedReason );
+						/* Mostly an integrated GPU hanging under High or above (reports 5051-5053, 5071-5073), so
+							 the box tells the player what to change, in his language (UTF-8; ReleaseCrash shows it). */
+						char reason[ 1024 ];
+						snprintf( reason, ARRAY_SIZE(reason), "Graphics device removed at frame %d (DXGI reason 0x%08X): the graphics driver reset or the graphics card stopped responding\n\n%s",
+							TheGameLogic->getFrame(), (UnsignedInt)removedReason,
+							TheGameText ? WideCharAsUtf8( TheGameText->fetch( "GUI:GraphicsDeviceRemovedHint" ).str() ).str() : "" );
 						ReleaseCrash( reason );
 					}
 				}
@@ -3187,7 +3344,9 @@ AGAIN:
 
 	// LOGIC-THREAD.md phase 3, step 3b: the tick that ran beside the render hands the client its work here,
 	// after the restore, so the transforms it gives the models are the ones they keep
+	const Int64 tFlushStart = Clock_Ticks();
 	LogicThread::flushOverlap();
+	GameEngine_notePark( PARK_FLUSH, tFlushStart );
 
 #ifdef EXTENDED_STATS
 	if (DX8Wrapper::stats.m_disableOverhead) {
@@ -4110,6 +4269,82 @@ void W3DDisplay::drawImage( const Image *image, Int startX, Int startY,
 
 }  // end drawImage
 
+// W3DDisplay::drawImageWedge =================================================
+/** The part of an image fit in the box that a wedge from the box's centre covers: a fan of
+	* triangles from the centre to the box's edge, a point where the wedge starts, one at every box
+	* corner it passes and one where it ends, so each triangle's far side lies on one edge and the
+	* fan covers the wedge inside the box exactly.  The UVs are the image's at each point.  Plain
+	* alpha only, no clip region, and a rotated image is drawn whole. */
+//=============================================================================
+void W3DDisplay::drawImageWedge( const Image *image, Int startX, Int startY, Int endX, Int endY,
+																 Real fromDegrees, Real sweepDegrees, Color color )
+{
+	if( image == NULL || sweepDegrees == 0.0f || endX <= startX || endY <= startY )
+		return;
+	if( fabs( sweepDegrees ) >= 360.0f || BitTest( image->getStatus(), IMAGE_STATUS_ROTATED_90_CLOCKWISE ) )
+	{
+		drawImage( image, startX, startY, endX, endY, color );
+		return;
+	}
+	if( isRecording() ) { record( [=]() { drawImageWedge( image, startX, startY, endX, endY, fromDegrees, sweepDegrees, color ); } ); return; }
+
+	if( sweepDegrees < 0.0f )
+	{
+		fromDegrees += sweepDegrees;
+		sweepDegrees = -sweepDegrees;
+	}
+	const Real cx = 0.5f * ( startX + endX ), cy = 0.5f * ( startY + endY );
+	const Real hw = 0.5f * ( endX - startX ), hh = 0.5f * ( endY - startY );
+
+	// the angles to stop at: the wedge's ends and every corner between them, in order
+	const Real corner = atan2f( hw, hh ) * 180.0f / PI;
+	const Real CORNERS[ 4 ] = { corner, 180.0f - corner, 180.0f + corner, 360.0f - corner };
+	Real stops[ 2 + 12 ];
+	Int count = 0;
+	stops[ count++ ] = fromDegrees;
+	const Real base = 360.0f * floorf( fromDegrees / 360.0f );
+	for( Int turn = 0; turn < 3; ++turn )
+		for( Int k = 0; k < 4; ++k )
+		{
+			const Real at = base + 360.0f * turn + CORNERS[ k ];
+			if( at > fromDegrees && at < fromDegrees + sweepDegrees )
+				stops[ count++ ] = at;
+		}
+	stops[ count++ ] = fromDegrees + sweepDegrees;
+
+	if( setup2D( image, TRUE ) )
+	{
+		m_2DRender->Enable_Texturing( TRUE );
+		if( BitTest( image->getStatus(), IMAGE_STATUS_RAW_TEXTURE ) )
+			m_2DRender->Set_Texture( (TextureClass *)(image->getRawTextureData()) );
+		else
+			m_2DRender->Set_Texture( image->getFilename().str() );
+	}
+
+	const Region2D *uv = image->getUV();
+	const Vector2 centre( cx, cy );
+	const Vector2 centreUV( 0.5f * ( uv->lo.x + uv->hi.x ), 0.5f * ( uv->lo.y + uv->hi.y ) );
+	Vector2 last, lastUV;
+	for( Int i = 0; i < count; ++i )
+	{
+		// the box's edge along the angle, clockwise from 12 o'clock with y down the screen
+		const Real a = stops[ i ] * PI / 180.0f;
+		const Real dx = sinf( a ), dy = -cosf( a );
+		const Real reach = min( fabs( dx ) > 1.0e-6f ? hw / fabs( dx ) : 1.0e9f, fabs( dy ) > 1.0e-6f ? hh / fabs( dy ) : 1.0e9f );
+		const Vector2 point( cx + dx * reach, cy + dy * reach );
+		const Vector2 pointUV( uv->lo.x + ( uv->hi.x - uv->lo.x ) * ( point.X - startX ) / ( endX - startX ),
+			uv->lo.y + ( uv->hi.y - uv->lo.y ) * ( point.Y - startY ) / ( endY - startY ) );
+		// wound as drawImage's and drawRectClock's triangles are
+		if( i > 0 )
+			m_2DRender->Add_Tri( centre, point, last, centreUV, pointUV, lastUV, color );
+		last = point;
+		lastUV = pointUV;
+	}
+
+	finish2D();
+
+}  // end drawImageWedge
+
 //============================================================================
 // W3DDisplay::createVideoBuffer
 //============================================================================
@@ -4166,6 +4401,28 @@ VideoBuffer*	W3DDisplay::createVideoBuffer( void )
 	return buffer;
 }
 
+
+// W3DDisplay::drawBackdropBlur ===============================================
+/** The menu backdrop, on Direct3D 11 alone.  The batch goes down first, so what the 2D calls drew
+	* before this is in the blur and nothing they drew lands on top of it afterwards. */
+//=============================================================================
+Bool W3DDisplay::drawBackdropBlur( Int startX, Int startY, Int endX, Int endY )
+{
+	// UI-STYLE.md's backdrop: radius 14 at 1080, the backend scaling it with the screen's height
+	static const Real MENU_BACKDROP_BLUR_RADIUS = 14.0f;
+
+	if( isRecording() ) { record( [=]() { drawBackdropBlur( startX, startY, endX, endY ); } ); return FALSE; }
+	if( endX > startX && endY > startY )
+		flush2D();
+	return Direct3D11_Draw_Backdrop( startX, startY, endX, endY, MENU_BACKDROP_BLUR_RADIUS ) ? TRUE : FALSE;
+
+}  // end drawBackdropBlur
+
+void W3DDisplay::staleBackdrop( void )
+{
+	if( isRecording() ) { record( [=]() { staleBackdrop(); } ); return; }
+	Direct3D11_Stale_Backdrop();
+}
 
 //============================================================================
 // W3DDisplay::drawVideoBuffer
@@ -4229,7 +4486,18 @@ void W3DDisplay::setShroudLevel( Int x, Int y, CellShroudStatus setting )
 		#ifdef INTENSE_DEBUG
 		TheTerrainRenderObject->getShroud()->setShroudFilter(false);
 		#endif
-		if( setting == CELLSHROUD_SHROUDED )
+		// the Apocalypse fog ring hides what is in it like shroud but draws as a thin fog, the ground
+		// showing through it: it is shroud nobody can lift, not ground nobody has seen
+		// and where the next wave gathers it heats up, brighter red: the gates' warning
+		// and over a gathering horde it glows: the thicker the dead stand, the brighter its red
+		if( setting == CELLSHROUD_SHROUDED && ThePartitionManager && ThePartitionManager->isCellAlwaysShrouded(x, y) )
+		{
+			const Int thin = TheApocalypseDirector->isWarnedCell(x, y)
+				? (Int)APOCALYPSE_WARN_GLOW : (Int)TheGlobalData->m_fogAlpha + (255 - (Int)TheGlobalData->m_fogAlpha) / 4;
+			const Int heat = Apocalypse_heatAt( x, y );
+			TheTerrainRenderObject->getShroud()->setShroudLevel(x, y, (W3DShroudLevel)( thin + ( APOCALYPSE_HEAT_GLOW - thin ) * heat / 255 ));
+		}
+		else if( setting == CELLSHROUD_SHROUDED )
 			TheTerrainRenderObject->getShroud()->setShroudLevel(x, y, (W3DShroudLevel)TheGlobalData->m_shroudAlpha );
 		else if( setting == CELLSHROUD_FOGGED )
 			TheTerrainRenderObject->getShroud()->setShroudLevel(x, y, (W3DShroudLevel)TheGlobalData->m_fogAlpha );///< @todo placeholder to get feedback on logic work while graphic side being decided
@@ -4525,6 +4793,11 @@ static void saveScreenShot(void)
 	if (!writeFrameBMP(pathname))
 		return;
 
+	// a -cinema list takes its shots back to back, and the note stays up for seconds, so with the
+	// HUD on every shot after the first carried the one before it in its picture
+	if (!TheGlobalData->m_cinemaScript.isEmpty())
+		return;
+
 	UnicodeString ufileName;
 	ufileName.translate(leafname);
 	TheInGameUI->message(TheGameText->fetch("GUI:ScreenCapture"), ufileName.str());
@@ -4554,41 +4827,27 @@ static Int s_videoFramesMissed = 0;
 static char s_videoDirectory[_MAX_PATH];
 /* Every picture of the recording is copied off the GPU into a slot of the record its frame is drawn
 	 into, and read back a frame later while the next frame is drawn into the other record: reading the
-	 copy as soon as it is asked for waits for the GPU to finish the frame.  -directorrecord's panes past
-	 the first are drawn before pane 0 on the same logic frame and have slots of their own; the record
-	 keeps where the panes lay when pane 0 was drawn, which is what its picture shows. */
+	 copy as soon as it is asked for waits for the GPU to finish the frame.  -directorrecord's corner
+	 window is drawn before the main picture on the same logic frame and has a slot of its own; the
+	 record keeps where the window lay when the main picture was drawn, which is what its picture
+	 shows. */
 enum { VIDEO_RECORDS = 2 };
 enum { VIDEO_PIXEL_BYTES = 4 };		// blue, green, red and a byte nothing reads
-static_assert(VIDEO_RECORDS * OBSERVER_MOST_PANES <= DX11_FRAME_COPY_SLOTS,
-	"every pane of both records has a Direct3D 11 slot");
+static_assert(VIDEO_RECORDS * OBSERVER_DRAWN_PANES <= DX11_FRAME_COPY_SLOTS,
+	"the main picture and the window of both records have a Direct3D 11 slot");
 struct VideoRecord
 {
-	Bool pending;			///< pane 0's copy is made and the frame is still to be written
+	Bool pending;			///< the main picture's copy is made and the frame is still to be written
 	UnsignedInt picture;
-	Bool paneCopied[OBSERVER_MOST_PANES];
-	UnsignedInt panePicture[OBSERVER_MOST_PANES];
-	Int paneCount;
-	Real paneRays[OBSERVER_MOST_PANES];
-	Coord2D paneOrigin;
-	IRegion2D radarFrame;
+	Bool paneCopied[OBSERVER_DRAWN_PANES];
+	UnsignedInt panePicture[OBSERVER_DRAWN_PANES];
+	IRegion2D window;		///< where the corner window's picture lay when the main picture was drawn, empty for none
 	std::vector<IRegion2D> broadcast;
 };
 static VideoRecord s_videoRecords[VIDEO_RECORDS];
 static Int s_videoDrawingRecord = 0;
-static IDirect3DSurface9 *s_videoSystemCopies[VIDEO_RECORDS * OBSERVER_MOST_PANES] = { NULL };
+static IDirect3DSurface9 *s_videoSystemCopies[VIDEO_RECORDS * OBSERVER_DRAWN_PANES] = { NULL };
 static std::vector<UnsignedByte> s_videoJoined;
-/* the panes' runs are worked out again only when the picture or where its panes lie changes, which is
-	 only while they slide in or out */
-struct VideoPaneShape
-{
-	Int width;
-	Int height;
-	Int count;
-	Coord2D origin;
-	Real rays[OBSERVER_MOST_PANES];
-};
-static VideoPaneShape s_videoPaneRunsShape;
-static std::vector<ObserverPaneRun> s_videoPaneRuns;
 static std::vector<IRegion2D> s_videoRowKept;
 #if defined(_WIN32)
 /* A recording writes no frames to disk: they go down a pipe into ffmpeg as they are drawn.  A whole
@@ -4666,7 +4925,7 @@ static void writeVideoRecord(Int recordIndex);
 static void releaseFrameCopies(void)
 {
 	Direct3D11_Release_Frame_Copies();
-	for (Int slot = 0; slot < VIDEO_RECORDS * OBSERVER_MOST_PANES; ++slot)
+	for (Int slot = 0; slot < VIDEO_RECORDS * OBSERVER_DRAWN_PANES; ++slot)
 	{
 		if (s_videoSystemCopies[slot] != NULL)
 			s_videoSystemCopies[slot]->Release();
@@ -4690,7 +4949,6 @@ static void finishVideo(void)
 		s_videoFramesWritten, s_videoDirectory, videoFramesPerSecond(), s_videoFramesMissed));
 	releaseFrameCopies();
 	std::vector<UnsignedByte>().swap(s_videoJoined);
-	std::vector<ObserverPaneRun>().swap(s_videoPaneRuns);
 
 #if defined(_WIN32)
 	// the end of the pipe is the end of the stream: ffmpeg finishes the movie and exits
@@ -4740,6 +4998,8 @@ static Bool videoRecordingFrame(void)
 	if (TheGlobalData->m_videoEndFrame <= 0 || s_videoFinished || TheGameLogic == NULL
 			|| !TheGameLogic->isInGame() || TheGameLogic->isInShellGame())
 		return FALSE;
+	if (TheObserverCamera.isReplaying())
+		return GameEngine_isVideoFrame();
 	const UnsignedInt frame = TheGameLogic->getFrame();
 	return frame >= (UnsignedInt)TheGlobalData->m_videoStartFrame && frame <= (UnsignedInt)TheGlobalData->m_videoEndFrame;
 }
@@ -4870,7 +5130,7 @@ static Bool openVideoPipe(Int width, Int height)
 
 static Int videoCopySlot(Int recordIndex, Int pane)
 {
-	return recordIndex * OBSERVER_MOST_PANES + pane;
+	return recordIndex * OBSERVER_DRAWN_PANES + pane;
 }
 
 /** Start copying the frame being drawn off the GPU into slot, without waiting for it.  FALSE when there
@@ -4921,93 +5181,73 @@ static bool keptLeftOf(const IRegion2D &first, const IRegion2D &second)
 	return first.lo.x < second.lo.x;
 }
 
-/** The rectangles that stay pane 0's on row y, the radar's frame and the broadcast's, left to right. */
+/** The broadcast's rectangles on row y, which stay the main picture's, left to right. */
 static void collectRowKept(const VideoRecord &record, Int y)
 {
 	s_videoRowKept.clear();
-	for (size_t index = 0; index <= record.broadcast.size(); ++index)
+	for (size_t index = 0; index < record.broadcast.size(); ++index)
 	{
-		const IRegion2D &region = index < record.broadcast.size() ? record.broadcast[index] : record.radarFrame;
+		const IRegion2D &region = record.broadcast[index];
 		if (y >= region.lo.y && y < region.hi.y && region.lo.x < region.hi.x)
 			s_videoRowKept.push_back(region);
 	}
 	std::sort(s_videoRowKept.begin(), s_videoRowKept.end(), keptLeftOf);
 }
 
-static void copyVideoSpan(UnsignedByte *joined, Int width, const UnsignedByte *pane, Int panePitch, Int y, Int x0, Int x1)
+/** -directorrecord's corner window: its camera's whole picture made OBSERVER_WINDOW_SCALE times smaller,
+	* each pixel the mean of the block it covers, into the window's rectangle.  The plate round it is the
+	* main picture's broadcast and already in the picture, and any broadcast rectangle over the window, a
+	* banner, stays the main picture's.  A window picture not of this frame and size leaves the plate's dark inside. */
+static void joinVideoWindow(const VideoRecord &record, Int recordIndex, UnsignedByte *joined, Int width, Int height)
 {
-	if (x1 > x0)
-		memcpy(joined + ((size_t)y * width + x0) * VIDEO_PIXEL_BYTES, pane + (size_t)y * panePitch + (size_t)x0 * VIDEO_PIXEL_BYTES,
-			(size_t)(x1 - x0) * VIDEO_PIXEL_BYTES);
-}
-
-/** -directorrecord's panes joined into pane 0's picture: each pixel is taken from the pane whose wedge
-	* it lies in, a row's stretch of one pane at a time.  A pane's camera already slid its picture with the
-	* rays' meeting point, so the copy is pixel for pixel; moving the pixels instead read past a picture's
-	* edge and smeared it.  Every pane draws the lines and the radar's frame, so a seam needs nothing of its
-	* own.  Pane 0 keeps the framed radar and the broadcast's score bar and labels, which only its draw has.
-	* A pane with no picture of this frame and size stays pane 0's. */
-static void joinVideoPanes(const VideoRecord &record, Int recordIndex, UnsignedByte *joined, Int width, Int height)
-{
-	VideoPaneShape shape = {};
-	shape.width = width;
-	shape.height = height;
-	shape.count = record.paneCount;
-	shape.origin = record.paneOrigin;
-	memcpy(shape.rays, record.paneRays, sizeof(Real) * record.paneCount);
-	if (memcmp(&shape, &s_videoPaneRunsShape, sizeof(shape)) != 0)
+	if (!record.paneCopied[OBSERVER_WINDOW_PANE] || record.panePicture[OBSERVER_WINDOW_PANE] != record.picture)
+		return;
+	const Int slot = videoCopySlot(recordIndex, OBSERVER_WINDOW_PANE);
+	Int windowWidth = 0;
+	Int windowHeight = 0;
+	Int windowPitch = 0;
+	const UnsignedByte *source = mapFrameCopy(slot, &windowWidth, &windowHeight, &windowPitch);
+	if (source == NULL)
+		return;
+	if (windowWidth != width || windowHeight != height)
 	{
-		s_videoPaneRunsShape = shape;
-		ObserverCamera_paneRuns(width, height, shape.origin.x, shape.origin.y, shape.rays, shape.count, s_videoPaneRuns);
+		unmapFrameCopy(slot);
+		return;
 	}
 
-	const UnsignedByte *panes[OBSERVER_MOST_PANES] = { NULL };
-	Int panePitches[OBSERVER_MOST_PANES] = { 0 };
-	for (Int pane = 1; pane < record.paneCount; ++pane)
+	const IRegion2D &window = record.window;
+	const Int scale = OBSERVER_WINDOW_SCALE;
+	const Int y0 = max(window.lo.y, 0);
+	const Int y1 = min(window.hi.y, height);
+	const Int x0 = max(window.lo.x, 0);
+	const Int x1 = min(window.hi.x, width);
+	for (Int y = y0; y < y1; ++y)
 	{
-		if (!record.paneCopied[pane] || record.panePicture[pane] != record.picture)
-			continue;
-		Int paneWidth = 0;
-		Int paneHeight = 0;
-		panes[pane] = mapFrameCopy(videoCopySlot(recordIndex, pane), &paneWidth, &paneHeight, &panePitches[pane]);
-		if (panes[pane] != NULL && (paneWidth != width || paneHeight != height))
+		collectRowKept(record, y);
+		UnsignedByte *row = joined + (size_t)y * width * VIDEO_PIXEL_BYTES;
+		const Int sy = (y - window.lo.y) * scale;
+		for (Int x = x0; x < x1; ++x)
 		{
-			unmapFrameCopy(videoCopySlot(recordIndex, pane));
-			panes[pane] = NULL;
-		}
-	}
-
-	Int keptRow = -1;
-	for (size_t index = 0; index < s_videoPaneRuns.size(); ++index)
-	{
-		const ObserverPaneRun &run = s_videoPaneRuns[index];
-		const UnsignedByte *pane = panes[run.pane];
-		if (pane == NULL)
-			continue;
-		if (run.y != keptRow)
-		{
-			keptRow = run.y;
-			collectRowKept(record, run.y);
-		}
-		Int start = run.x0;
-		for (size_t kept = 0; kept < s_videoRowKept.size() && start < run.x1; ++kept)
-		{
-			const IRegion2D &region = s_videoRowKept[kept];
-			if (region.hi.x <= start)
+			Bool kept = FALSE;
+			for (size_t index = 0; index < s_videoRowKept.size() && !kept; ++index)
+				kept = x >= s_videoRowKept[index].lo.x && x < s_videoRowKept[index].hi.x;
+			if (kept)
 				continue;
-			if (region.lo.x >= run.x1)
-				break;
-			copyVideoSpan(joined, width, pane, panePitches[run.pane], run.y, start, region.lo.x);
-			start = region.hi.x;
+			const Int sx = (x - window.lo.x) * scale;
+			UnsignedInt sum[3] = { 0, 0, 0 };
+			for (Int by = 0; by < scale; ++by)
+			{
+				const UnsignedByte *block = source + (size_t)(sy + by) * windowPitch + (size_t)sx * VIDEO_PIXEL_BYTES;
+				for (Int bx = 0; bx < scale; ++bx)
+					for (Int channel = 0; channel < 3; ++channel)
+						sum[channel] += block[bx * VIDEO_PIXEL_BYTES + channel];
+			}
+			UnsignedByte *pixel = row + (size_t)x * VIDEO_PIXEL_BYTES;
+			for (Int channel = 0; channel < 3; ++channel)
+				pixel[channel] = (UnsignedByte)(sum[channel] / (scale * scale));
 		}
-		copyVideoSpan(joined, width, pane, panePitches[run.pane], run.y, start, run.x1);
 	}
-
-	for (Int pane = 1; pane < record.paneCount; ++pane)
-	{
-		if (panes[pane] != NULL)
-			unmapFrameCopy(videoCopySlot(recordIndex, pane));
-	}
+	unmapFrameCopy(slot);
 }
 
 /** One picture of the recording, VIDEO_PIXEL_BYTES a pixel with no gap between rows, queued for ffmpeg's
@@ -5063,7 +5303,7 @@ static Bool writeVideoFrame(const UnsignedByte *pixels, Int width, Int height)
 	return TRUE;
 }
 
-/** The frame held in a record, pane 0's picture with the other panes' wedges taken into it, written out
+/** The frame held in a record, the main picture with the corner window's taken into it, written out
 	* once. */
 static void writeVideoRecord(Int recordIndex)
 {
@@ -5085,13 +5325,14 @@ static void writeVideoRecord(Int recordIndex)
 
 	const Int rowBytes = width * VIDEO_PIXEL_BYTES;
 	const UnsignedByte *pixels = picture;
-	if (record.paneCount >= 2 || pitch != rowBytes)
+	const Bool window = record.window.hi.x > record.window.lo.x;
+	if (window || pitch != rowBytes)
 	{
 		s_videoJoined.resize((size_t)rowBytes * height);
 		for (Int y = 0; y < height; ++y)
 			memcpy(&s_videoJoined[(size_t)y * rowBytes], picture + (size_t)y * pitch, rowBytes);
-		if (record.paneCount >= 2)
-			joinVideoPanes(record, recordIndex, &s_videoJoined[0], width, height);
+		if (window)
+			joinVideoWindow(record, recordIndex, &s_videoJoined[0], width, height);
 		pixels = &s_videoJoined[0];
 	}
 
@@ -5117,11 +5358,15 @@ static void captureVideoFrame(void)
 		finishVideo();
 		return;
 	}
+	// -directorreplays records its replays' frames alone, and the frames between them are no picture missed
+	const Bool replaying = TheObserverCamera.isReplaying();
+	if (replaying && !GameEngine_isVideoFrame())
+		return;
 
 	// a picture is a logic frame and which of its -recordfps pictures it is
 	const UnsignedInt picture = frame * GameEngine_videoPictures() + GameEngine_videoPicture();
 
-	// -directorrecord's panes past the first: kept for pane 0's draw, the last of this picture
+	// -directorrecord's corner window: kept for the main picture's draw, the last of this picture
 	if (TheObserverCamera.isDrawingSecond())
 	{
 		const Int pane = TheObserverCamera.getDrawingPane();
@@ -5155,13 +5400,14 @@ static void captureVideoFrame(void)
 			TheGlobalData->m_videoStartFrame, TheGlobalData->m_videoEndFrame, s_videoDirectory, frame));
 		// the files are numbered from the first picture taken, so a late first one moves every file after it
 		// that many frames early; say so in the summary rather than leave the count short and silent
-		s_videoFramesMissed += picture - (UnsignedInt)TheGlobalData->m_videoStartFrame * GameEngine_videoPictures();
+		if (!replaying)
+			s_videoFramesMissed += picture - (UnsignedInt)TheGlobalData->m_videoStartFrame * GameEngine_videoPictures();
 	}
 	else if (picture <= s_videoLastPicture)
 	{
 		return;
 	}
-	else if (picture > s_videoLastPicture + 1)
+	else if (picture > s_videoLastPicture + 1 && !replaying)
 	{
 		s_videoFramesMissed += picture - s_videoLastPicture - 1;
 	}
@@ -5176,10 +5422,7 @@ static void captureVideoFrame(void)
 	}
 	drawing.pending = TRUE;
 	drawing.picture = picture;
-	drawing.paneCount = TheObserverCamera.getDrawnPaneCount();
-	memcpy(drawing.paneRays, TheObserverCamera.getPaneRays(), sizeof(drawing.paneRays));
-	drawing.paneOrigin = TheObserverCamera.getPaneOrigin();
-	drawing.radarFrame = TheObserverCamera.getRadarFrame();
+	drawing.window = TheObserverCamera.getWindowRect();
 	drawing.broadcast = TheObserverCamera.getBroadcast();
 
 	// the frame before this one is long drawn, so reading its copies waits on nothing
@@ -5439,4 +5682,14 @@ static void drawFramerateBar(void)
 
 	TheDisplay->drawFillRect(1, 1, width, 15, colorToUse);
 	prevTime = now;
+}
+
+Bool W3DDisplay::supportsPerPixelLighting(void) const
+{
+	return DX8Wrapper::Supports_Per_Pixel_Lighting();
+}
+
+Bool W3DDisplay::supportsHemisphericAmbient(void) const
+{
+	return DX8Wrapper::Supports_Hemispheric_Ambient();
 }

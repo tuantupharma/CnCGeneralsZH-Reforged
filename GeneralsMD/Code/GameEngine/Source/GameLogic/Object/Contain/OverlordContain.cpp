@@ -35,6 +35,7 @@
 
 // USER INCLUDES //////////////////////////////////////////////////////////////////////////////////
 #include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+#include "Common/GameState.h"
 #include "Common/Player.h"
 #include "Common/Xfer.h"
 #include "Common/ThingTemplate.h"
@@ -112,6 +113,10 @@ OverlordContain::~OverlordContain( void )
 
 void OverlordContain::onObjectCreated( void )
 {
+	// a save holds the payload as an object of its own, put back in here when the contain list loads; made
+	// again here it was a second Avenger turret left loose in the loaded game
+	if( TheGameState->isInLoadGame() )
+		return;
   OverlordContain::createPayload();
 }
 
@@ -501,6 +506,19 @@ const ContainedItemsList* OverlordContain::getContainedItemsList() const
 		return TransportContain::getContainedItemsList( );
 	
 	return getRedirectedContain()->getContainedItemsList();
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool OverlordContain::isContained( const Object *obj ) const
+{
+	// The bunker's men ride in the bunker, so their getContainedBy() is the bunker, not me, while
+	// every exit order names me.  Asked only of my own list, AIUpdateInterface::privateExit refused
+	// them all and Evacuate and the exit buttons did nothing.
+	if( TransportContain::isContained( obj ) )
+		return TRUE;
+
+	ContainModuleInterface *redirect = getRedirectedContain();
+	return redirect != NULL && redirect->isContained( obj );
 }
 
 //-------------------------------------------------------------------------------------------------

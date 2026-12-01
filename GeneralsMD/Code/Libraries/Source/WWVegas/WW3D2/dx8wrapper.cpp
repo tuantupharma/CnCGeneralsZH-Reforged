@@ -82,10 +82,12 @@
 #include "missingtexture.h"
 #include "thread.h"
 #include <stdio.h>
+#include <stdarg.h>
 #include "d3dx9runtime.h"
 #include "ffprobe.h"
 #include "ffshadercache.h"
 #include "dx11runtime.h"
+#include "Platform/RenderLighting.h"
 #include "pot.h"
 #include "wwprofile.h"
 #include "ffactory.h"
@@ -223,8 +225,8 @@ void DX8Wrapper::_Draw_DX8_Primitive_UP(D3DPRIMITIVETYPE type, unsigned primitiv
 // D3D9 has no CopyRects.  Which call replaces it depends on where the two surfaces live,
 // so this asks them: a default-pool pair stretches, a system-memory source updates, and
 // anything else goes through D3DX, which is the only one of the three that can cross a
-// managed pool.  The branch order is d3d8to9's (d3d8to9_device.cpp:447), because that is
-// the routing the game's own copies have been taking.
+// managed pool or read a scratch one.  The branch order is d3d8to9's (d3d8to9_device.cpp:447),
+// because that is the routing the game's own copies have been taking.
 void DX8Wrapper::_Copy_DX8_Rects(
 	IDirect3DSurface9* pSourceSurface,
 	const RenderRect* pSourceRectsArray,
@@ -270,7 +272,8 @@ void DX8Wrapper::_Copy_DX8_Rects(
 		}
 
 		RenderResult hr;
-		if (source_desc.Pool==D3DPOOL_MANAGED || destination_desc.Pool!=D3DPOOL_DEFAULT) {
+		if (source_desc.Pool==D3DPOOL_MANAGED || source_desc.Pool==D3DPOOL_SCRATCH
+			|| destination_desc.Pool!=D3DPOOL_DEFAULT) {
 			hr=D3DXLoadSurfaceFromSurface(pDestinationSurface,NULL,&destination_rect,
 				pSourceSurface,NULL,&source_rect,D3DX_FILTER_NONE,0);
 			if (Render_Succeeded(hr)) {
@@ -485,6 +488,73 @@ void Non_Fatal_Log_DX8_ErrorCode(unsigned res,const char * file,int line)
 	WWDEBUG_SAY(("DX8 Error: %s, File: %s, Line: %d\n",Get_D3D_Error_String(res),file,line));
 }
 
+// Why no device came up.  WW3D2 is built without RELEASE_DEBUG_LOGGING, so WWDEBUG_SAY says nothing
+// in a shipping build; each refusal on the way to a device is kept here, and W3DDisplay::init writes
+// them into the log before it gives up with ERROR_INVALID_D3D.
+static char DeviceFailures[1024] = "";
+
+static void Note_Device_Failure(const char * format, ...)
+{
+	char line[256];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+
+	const size_t used = strlen(DeviceFailures);
+	if (used + 8 < sizeof(DeviceFailures)) {
+		snprintf(DeviceFailures + used, sizeof(DeviceFailures) - used, "%s%s", used ? "; " : "", line);
+	}
+}
+
+const char * DX8Wrapper::Get_Device_Failures(void)
+{
+	return DeviceFailures;
+}
+
+void DX8Wrapper::Clear_Device_Failures(void)
+{
+	DeviceFailures[0] = '\0';
+}
+
+/* ZHR_FAIL_D3D9_DEVICES=<n> in the environment makes the first n Create_Device calls answer every
+	 CreateDevice inside them with DEVICELOST, D3D never asked, so the call runs the same adapter 0 fall
+	 back, the same DEVICELOST retries and the same notes as a real refusal, and W3DDisplay's fallback order
+	 can be watched on a machine whose device works.  A developer's switch: the launcher never sets it,
+	 and with it unset or 0 nothing here changes. */
+static bool Take_Forced_Device_Refusal(void)
+{
+	static int left = -1;
+	if (left < 0) {
+		const char * value = getenv("ZHR_FAIL_D3D9_DEVICES");
+		left = value ? atoi(value) : 0;
+		if (left < 0) left = 0;
+	}
+	if (left == 0)
+		return false;
+	--left;
+	return true;
+}
+
+// How often a refused device is asked again, 250 ms apart; W3DDisplay shortens it after its first try.
+static int DeviceRetries = 12;
+
+void DX8Wrapper::Set_Device_Retries(int retries)
+{
+	DeviceRetries = retries < 0 ? 0 : retries;
+}
+
+void DX8Wrapper::Select_Render_Device(int dev)
+{
+	if (dev >= 0 && dev < _RenderDeviceNameTable.Count())
+		CurRenderDevice = dev;
+}
+
+static const char * Render_Device_Name(int device)
+{
+	return (device >= 0 && device < _RenderDeviceNameTable.Count()) ? (const char *)_RenderDeviceNameTable[device] : "?";
+}
+
 
 
 bool DX8Wrapper::Init(void * hwnd, bool lite)
@@ -548,10 +618,16 @@ bool DX8Wrapper::Init(void * hwnd, bool lite)
 #if defined(_WIN32)
 		D3D9Lib = LoadLibrary("D3D9.DLL");
 
-		if (D3D9Lib == NULL) return false;	// Return false at this point if init failed
+		if (D3D9Lib == NULL) {
+			Note_Device_Failure("d3d9.dll did not load (error %lu)", (unsigned long)GetLastError());
+			return false;	// Return false at this point if init failed
+		}
 
 		Direct3DCreate9Ptr = (Direct3DCreate9Type) GetProcAddress(D3D9Lib, "Direct3DCreate9");
-		if (Direct3DCreate9Ptr == NULL) return false;
+		if (Direct3DCreate9Ptr == NULL) {
+			Note_Device_Failure("d3d9.dll has no Direct3DCreate9");
+			return false;
+		}
 #endif
 
 		/*
@@ -564,6 +640,7 @@ bool DX8Wrapper::Init(void * hwnd, bool lite)
 		D3DInterface = Direct3DCreate9(D3D_SDK_VERSION);	// the device is linked in (posixd3d9): nothing to load
 #endif
 		if (D3DInterface == NULL) {
+			Note_Device_Failure("Direct3DCreate9 returned no interface");
 			return(false);
 		}
 		IsInitted = true;
@@ -816,38 +893,38 @@ bool DX8Wrapper::Create_Device(void)
 {
 	WWASSERT(D3DDevice==NULL);	// for now, once you've created a device, you're stuck with it!
 
+	// the developer's switch above: every CreateDevice of this call answers DEVICELOST
+	const bool forced_refusal = Take_Forced_Device_Refusal();
+	if (forced_refusal)
+		Note_Device_Failure("adapter %d '%s': ZHR_FAIL_D3D9_DEVICES refuses this device", CurRenderDevice,
+			Render_Device_Name(CurRenderDevice));
+
 	D3DCAPS9 caps;
-	if 
-	(
-		Render_Failed
-		(
-			D3DInterface->GetDeviceCaps
-			(
-				CurRenderDevice,
-				WW3D_DEVTYPE,
-				&caps
-			)
-		)
-	)
+	RenderResult caps_hr = D3DInterface->GetDeviceCaps(CurRenderDevice, WW3D_DEVTYPE, &caps);
+	// NOTAVAILABLE here came with a keyboard DirectInput could not take in every report that had it
+	// (v4.2.0 and v4.3.0): the game's window was not on the desktop the player sees yet, a club's shell
+	// or a locked screen still in front of it.  Ask again for a few seconds, as for DEVICELOST below.
+	int caps_retries = 0;
+	for (; caps_hr == D3DERR_NOTAVAILABLE && caps_retries < DeviceRetries; ++caps_retries)
 	{
+		ThreadClass::Sleep_Ms(250);
+		caps_hr = D3DInterface->GetDeviceCaps(CurRenderDevice, WW3D_DEVTYPE, &caps);
+	}
+	if (Render_Failed(caps_hr))
+	{
+		Note_Device_Failure("adapter %d '%s': GetDeviceCaps %s (0x%08X), %d retries", CurRenderDevice,
+			Render_Device_Name(CurRenderDevice), Get_D3D_Error_String(caps_hr), (unsigned)caps_hr, caps_retries);
 		return false;
 	}
 
 	memset(&CurrentAdapterIdentifier,0, sizeof(D3DADAPTER_IDENTIFIER9));
-	
-	if
-	(
-		Render_Failed
-		( 
-			D3DInterface->GetAdapterIdentifier
-			(
-				CurRenderDevice,
-				NO_ADAPTER_IDENTIFIER_FLAGS,
-				&CurrentAdapterIdentifier
-			)
-			)	
-	) 
+
+	RenderResult id_hr = D3DInterface->GetAdapterIdentifier(CurRenderDevice, NO_ADAPTER_IDENTIFIER_FLAGS,
+		&CurrentAdapterIdentifier);
+	if (Render_Failed(id_hr))
 	{
+		Note_Device_Failure("adapter %d '%s': GetAdapterIdentifier %s (0x%08X)", CurRenderDevice,
+			Render_Device_Name(CurRenderDevice), Get_D3D_Error_String(id_hr), (unsigned)id_hr);
 		return false;
 	}
 
@@ -880,7 +957,7 @@ bool DX8Wrapper::Create_Device(void)
 	Vertex_Processing_Behavior|=D3DCREATE_FPU_PRESERVE;
 #endif
 
-	RenderResult hr=D3DInterface->CreateDevice
+	RenderResult hr=forced_refusal ? D3DERR_DEVICELOST : D3DInterface->CreateDevice
 	(
 		CurRenderDevice,
 		WW3D_DEVTYPE,
@@ -893,7 +970,7 @@ bool DX8Wrapper::Create_Device(void)
 	if (Render_Failed(hr) && CurRenderDevice != 0)
 	{
 		CurRenderDevice = 0;
-		hr=D3DInterface->CreateDevice
+		hr=forced_refusal ? D3DERR_DEVICELOST : D3DInterface->CreateDevice
 		(
 			CurRenderDevice,
 			WW3D_DEVTYPE,
@@ -904,8 +981,35 @@ bool DX8Wrapper::Create_Device(void)
 		);
 	}
 
-	if (Render_Failed(hr)) 
+	// DEVICELOST from CreateDevice is the display being held, not the device being refused: another
+	// program's exclusive fullscreen, a mode or HDR switch, the driver settling after a restart.  It
+	// passes, so ask again for a few seconds before giving up on the start (an RX 9070 XT at
+	// 3840x2160 failed five starts in a row on the first answer).
+	int lost_retries = 0;
+	for (; hr == D3DERR_DEVICELOST && lost_retries < DeviceRetries; ++lost_retries)
 	{
+		ThreadClass::Sleep_Ms(250);
+		hr=forced_refusal ? D3DERR_DEVICELOST : D3DInterface->CreateDevice
+		(
+			CurRenderDevice,
+			WW3D_DEVTYPE,
+			_Hwnd,
+			Vertex_Processing_Behavior,
+			&_PresentParameters,
+			&D3DDevice
+		);
+	}
+
+	if (Render_Failed(hr))
+	{
+		// the retries and whether the Direct3D 11 swap chain already holds the window tell a display
+		// held by another program from one this start keeps for itself
+		Note_Device_Failure("adapter %d '%s': CreateDevice %s (0x%08X), %ux%u back buffer format %d depth %d behaviour 0x%X, %d retries, dx11 %s",
+			CurRenderDevice, CurrentAdapterIdentifier.Description, Get_D3D_Error_String(hr), (unsigned)hr,
+			_PresentParameters.BackBufferWidth, _PresentParameters.BackBufferHeight,
+			(int)_PresentParameters.BackBufferFormat, (int)_PresentParameters.AutoDepthStencilFormat,
+			(unsigned)Vertex_Processing_Behavior, lost_retries, Direct3D11_Is_Active() ? "active" : "off");
+
 		// The device selection may fail because the device lied that it supports 32 bit zbuffer with 16 bit
 		// display. This happens at least on Voodoo2.
 
@@ -917,18 +1021,20 @@ bool DX8Wrapper::Create_Device(void)
 			_PresentParameters.AutoDepthStencilFormat==D3DFMT_D24X8)) 
 		{
 			_PresentParameters.AutoDepthStencilFormat=D3DFMT_D16;
-			hr = D3DInterface->CreateDevice
+			hr = forced_refusal ? D3DERR_DEVICELOST : D3DInterface->CreateDevice
 			(
 				CurRenderDevice,
 				WW3D_DEVTYPE,
 				_Hwnd,
 				Vertex_Processing_Behavior,
 				&_PresentParameters,
-				&D3DDevice 
+				&D3DDevice
 			);
 
-			if (Render_Failed(hr)) 
+			if (Render_Failed(hr))
 			{
+				Note_Device_Failure("adapter %d: CreateDevice with a 16-bit depth %s (0x%08X)", CurRenderDevice,
+					Get_D3D_Error_String(hr), (unsigned)hr);
 				return false;
 			}
         }
@@ -952,6 +1058,8 @@ bool DX8Wrapper::Create_Device(void)
 		 folder.  Refusing the device here gives the player the Direct3D failure message instead. */
 	IDirect3DTexture9 * missing = MissingTexture::_Get_Missing_Texture();
 	if (missing == NULL) {
+		Note_Device_Failure("adapter %d '%s': the device made no texture", CurRenderDevice,
+			CurrentAdapterIdentifier.Description);
 		Release_Device();
 		return false;
 	}
@@ -1251,6 +1359,10 @@ void DX8Wrapper::Enumerate_Devices()
 		D3DADAPTER_IDENTIFIER9 id;
 		memset(&id,0, sizeof(D3DADAPTER_IDENTIFIER9));
 		RenderResult res = D3DInterface->GetAdapterIdentifier(adapter_index,NO_ADAPTER_IDENTIFIER_FLAGS,&id);
+		if (res != D3D_OK) {
+			Note_Device_Failure("adapter %d: GetAdapterIdentifier %s (0x%08X), left out", adapter_index,
+				Get_D3D_Error_String(res), (unsigned)res);
+		}
 
 		if (res == D3D_OK) {
 
@@ -1324,6 +1436,9 @@ void DX8Wrapper::Enumerate_Devices()
 
 			// IML: If the device has one or more valid resolutions add it to the device list.
 			// NOTE: Testing has shown that there are drivers with zero resolutions.
+			if (desc.Enumerate_Resolutions().Count() == 0) {
+				Note_Device_Failure("adapter %d '%s' lists no display mode, left out", adapter_index, id.Description);
+			}
 			if (desc.Enumerate_Resolutions().Count() > 0) {
 
 				/*
@@ -1592,6 +1707,8 @@ bool DX8Wrapper::Set_Render_Device(int dev, int width, int height, int bits, int
 		case D3DFMT_P8: BitDepth=8; break;
 		default:
 			// Unknown backbuffer format probably means the device can't do windowed
+			Note_Device_Failure("adapter %d '%s': desktop format %d is none the game draws in", CurRenderDevice,
+				Render_Device_Name(CurRenderDevice), (int)desktop_mode.Format);
 			return false;
 		}
 
@@ -3802,7 +3919,24 @@ IDirect3DSurface9 * DX8Wrapper::_Create_DX8_Surface(unsigned int width, unsigned
 
 	// D3D9 replaced CreateImageSurface with CreateOffscreenPlainSurface, which names the
 	// pool the D3D8 call always used implicitly.
-	DX8CALL(CreateOffscreenPlainSurface(width, height, WW3DFormat_To_D3DFormat(format), D3DPOOL_SYSTEMMEM, &surface, NULL));
+	const D3DFORMAT d3d_format = WW3DFormat_To_D3DFormat(format);
+	RenderResult hr = _Get_D3D_Device()->CreateOffscreenPlainSurface(width, height, d3d_format,
+		D3DPOOL_SYSTEMMEM, &surface, NULL);
+	number_of_DX8_calls++;
+
+	// A system-memory surface has to be in a format the device supports, and D3D8's image surface
+	// never had to be: D3D9 on 12 (Windows on ARM's Adreno) refuses A4R4G4B4 there, which every line
+	// of text is built in.  The scratch pool takes any format, and nothing reads these surfaces but
+	// the CPU and _Copy_DX8_Rects, which sends a scratch source through D3DX.
+	if (Render_Failed(hr)) {
+		surface = NULL;
+		hr = _Get_D3D_Device()->CreateOffscreenPlainSurface(width, height, d3d_format,
+			D3DPOOL_SCRATCH, &surface, NULL);
+		number_of_DX8_calls++;
+		if (Render_Failed(hr)) {
+			surface = NULL;
+		}
+	}
 
 	return surface;
 }
@@ -3981,14 +4115,112 @@ void DX8Wrapper::Set_Light(unsigned index,const LightClass &light)
 //! directional lights to produce the lighting.
 /*! 5/27/02 KJM Added shader light environment support
 */
+static D3DLIGHT9 convert_environment_light(const LightEnvironmentClass &environment, int l)
+{
+	D3DLIGHT9 light;
+			memset(&light,0, sizeof(D3DLIGHT9));
+
+			light.Type=D3DLIGHT_DIRECTIONAL;
+			(Vector3&)light.Diffuse=environment.Get_Light_Diffuse(l);
+			Vector3 dir=-environment.Get_Light_Direction(l);
+			light.Direction=(const D3DVECTOR&)(dir);
+
+			// (gth) TODO: put specular into LightEnvironment?  Much work to be done on lights :-)'
+			if (l==0) {
+				light.Specular.r = light.Specular.g = light.Specular.b = 1.0f;
+			}
+
+			if (environment.isPointLight(l)) {
+				light.Type = D3DLIGHT_POINT;
+				(Vector3&)light.Diffuse=environment.getPointDiffuse(l);
+				(Vector3&)light.Ambient=environment.getPointAmbient(l);
+				light.Position = (const D3DVECTOR&)environment.getPointCenter(l);
+				light.Range = environment.getPointOrad(l);
+
+				// Inverse linear light 1/(1+D)
+				double a,b;
+				b = environment.getPointOrad(l);
+				a = environment.getPointIrad(l);
+
+//(gth) CNC3 Generals code for the attenuation factors is causing the lights to over-brighten
+//I'm changing the Attenuation0 parameter to 1.0 to avoid this problem.
+#if 0
+				light.Attenuation0=0.01f;
+#else
+				light.Attenuation0=1.0f;
+#endif
+				if (fabs(a-b)<1e-5)
+					// if the attenuation range is too small assume uniform with cutoff
+					light.Attenuation1=0.0f;
+				else
+					// this will cause the light to drop to half intensity at the first far attenuation
+					light.Attenuation1=(float) 0.1/a;
+
+				light.Attenuation2=8.0f/(b*b);
+			}
+
+	return light;
+}
+
+#if !defined(_WIN32)
+static RenderLighting::VertexEnvironment environment_packet(const LightEnvironmentClass &environment)
+{
+	RenderLighting::VertexEnvironment result = {};
+	result.Count = environment.Get_Light_Count();
+	result.Ambient = DX8Wrapper::Convert_Color(environment.Get_Equivalent_Ambient(),0.0f);
+	for (unsigned i=0;i<result.Count;++i) {
+		const D3DLIGHT9 light=convert_environment_light(environment,i);
+		auto &to=result.Lights[i];
+		to.Type=light.Type==D3DLIGHT_POINT ? RenderLighting::LightType::Point
+			: light.Type==D3DLIGHT_SPOT ? RenderLighting::LightType::Spot : RenderLighting::LightType::Directional;
+		memcpy(to.Diffuse,&light.Diffuse,sizeof(to.Diffuse));
+		memcpy(to.Specular,&light.Specular,sizeof(to.Specular));
+		memcpy(to.Ambient,&light.Ambient,sizeof(to.Ambient));
+		memcpy(to.Position,&light.Position,sizeof(to.Position));
+		memcpy(to.Direction,&light.Direction,sizeof(to.Direction));
+		to.Range=light.Range;to.Falloff=light.Falloff;
+		to.Attenuation[0]=light.Attenuation0;to.Attenuation[1]=light.Attenuation1;to.Attenuation[2]=light.Attenuation2;
+		to.Theta=light.Theta;to.Phi=light.Phi;
+	}
+	return result;
+}
+#endif
+
+#if !defined(_WIN32)
+void DX8Wrapper::Apply_Queued_Light_Environment(const RenderStateStruct &state)
+{
+	render_state.HasLightingEnvironment=state.HasLightingEnvironment;
+	render_state.HasStaticLighting=state.HasStaticLighting;
+	render_state.FullLighting=state.FullLighting;
+	if (state.HasStaticLighting) render_state.StaticLighting=state.StaticLighting;
+	RenderLighting::SetEnvironments(_Get_D3D_Device(),state.FullLighting,
+		state.HasStaticLighting ? &state.StaticLighting : NULL);
+	render_state.HasNativeAmbient=state.HasNativeAmbient;
+	render_state.NativeAmbient=state.NativeAmbient;
+	if (state.HasNativeAmbient) Set_DX8_Render_State(D3DRS_AMBIENT,state.NativeAmbient);
+}
+#endif
+
 void DX8Wrapper::Set_Light_Environment(LightEnvironmentClass* light_env)
 {
 	// Shader light environment support															*
 //	if (Light_Environment && light_env && (*Light_Environment)==(*light_env)) return;
 
 	Light_Environment=light_env;
+#if !defined(_WIN32)
+	RenderLighting::VertexEnvironment full = {}, staticPacket = {};
+	LightEnvironmentClass alternate;
+	const bool hasAlternate = light_env && light_env->Get_Static_Lighting(alternate);
+	if (light_env) full = environment_packet(*light_env);
+	if (hasAlternate) staticPacket = environment_packet(alternate);
+	render_state.HasLightingEnvironment = light_env != NULL;
+	render_state.HasStaticLighting = hasAlternate;
+	render_state.FullLighting = full;
+	render_state.StaticLighting = staticPacket;
+	RenderLighting::SetEnvironments(_Get_D3D_Device(),full,hasAlternate ? &staticPacket : NULL);
+#endif
 
-	if (light_env) 
+	if (light_env)
 	{
 		int light_count = light_env->Get_Light_Count();
 		unsigned int color=Convert_Color(light_env->Get_Equivalent_Ambient(),0.0f);
@@ -4001,50 +4233,11 @@ void DX8Wrapper::Set_Light_Environment(LightEnvironmentClass* light_env)
 #endif
 		}
 
-		D3DLIGHT9 light;		
+		D3DLIGHT9 light;
 		int l;
 		for (l =0;l<light_count;++l) {
-			
-			memset(&light,0, sizeof(D3DLIGHT9));
-			
-			light.Type=D3DLIGHT_DIRECTIONAL;
-			(Vector3&)light.Diffuse=light_env->Get_Light_Diffuse(l);
-			Vector3 dir=-light_env->Get_Light_Direction(l);
-			light.Direction=(const D3DVECTOR&)(dir);
 
-			// (gth) TODO: put specular into LightEnvironment?  Much work to be done on lights :-)'
-			if (l==0) {
-				light.Specular.r = light.Specular.g = light.Specular.b = 1.0f;
-			}
-
-			if (light_env->isPointLight(l)) {
-				light.Type = D3DLIGHT_POINT;
-				(Vector3&)light.Diffuse=light_env->getPointDiffuse(l);
-				(Vector3&)light.Ambient=light_env->getPointAmbient(l);
-				light.Position = (const D3DVECTOR&)light_env->getPointCenter(l);
-				light.Range = light_env->getPointOrad(l);
-				
-				// Inverse linear light 1/(1+D)
-				double a,b;
-				b = light_env->getPointOrad(l);
-				a = light_env->getPointIrad(l);
-
-//(gth) CNC3 Generals code for the attenuation factors is causing the lights to over-brighten
-//I'm changing the Attenuation0 parameter to 1.0 to avoid this problem.				
-#if 0
-				light.Attenuation0=0.01f;
-#else
-				light.Attenuation0=1.0f;
-#endif
-				if (fabs(a-b)<1e-5)
-					// if the attenuation range is too small assume uniform with cutoff
-					light.Attenuation1=0.0f;
-				else
-					// this will cause the light to drop to half intensity at the first far attenuation
-					light.Attenuation1=(float) 0.1/a;
-	
-				light.Attenuation2=8.0f/(b*b);
-			}
+			light=convert_environment_light(*light_env,l);
 
 			Set_Light(l,&light);
 		}
@@ -4059,6 +4252,7 @@ void DX8Wrapper::Set_Light_Environment(LightEnvironmentClass* light_env)
 		}
 	}
 */
+
 }
 
 IDirect3DSurface9 * DX8Wrapper::_Get_DX8_Front_Buffer()
@@ -5856,4 +6050,340 @@ bool DX8Wrapper::Device_Is_Ready()
 	// the four callers ask this before building geometry, which can be a long way from a present.
 	// Deliberately not a DX8CALL - a lost device is the answer here, not an error to log.
 	return device->TestCooperativeLevel()==D3D_OK;
+}
+
+#include "Platform/RenderPost.h"
+#include "Platform/RenderEffects.h"
+#include "Platform/RenderTeamGlow.h"
+#include "Platform/RenderWaterFoam.h"
+namespace RenderPost {
+bool EnvironmentAvailable() {
+#if defined(_WIN32)
+	return Direct3D11_Present_Is_Enabled();
+#else
+	return EnvironmentAvailable(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+void SetEnvironment(const Environment &environment) {
+#if !defined(_WIN32)
+	SetEnvironment(DX8Wrapper::_Get_D3D_Device(), environment);
+#else
+	(void)environment;
+#endif
+}
+bool DistortionAvailable() {
+#if defined(_WIN32)
+	return Direct3D11_Present_Is_Enabled();
+#else
+	return DistortionAvailable(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+void SetWarps(const Warp *warps,unsigned count) {
+#if !defined(_WIN32)
+	SetWarps(DX8Wrapper::_Get_D3D_Device(),warps,count);
+#else
+	(void)warps;(void)count; // Windows hands its warps to DX11Post_Set_Warps itself.
+#endif
+}
+void SetHeatSplats(const float *records,unsigned count) {
+#if defined(_WIN32)
+	Direct3D11_Set_Heat_Splats(records,count);
+#else
+	SetHeatSplats(DX8Wrapper::_Get_D3D_Device(),records,count);
+#endif
+}
+void BeginMain(const Settings &settings) {
+#if !defined(_WIN32)
+	BeginMain(DX8Wrapper::_Get_D3D_Device(), settings);
+#else
+	(void)settings;
+#endif
+}
+unsigned BeginView(bool eligible, float nearPlane, float farPlane, bool reflection) {
+#if !defined(_WIN32)
+	IDirect3DDevice9 *device = DX8Wrapper::_Get_D3D_Device();
+	if (!device) return 0;
+	// Camera::Apply defers VIEW through the wrapper while PROJECTION is immediate.
+	// Commit the canonical camera before native owners snapshot either matrix.
+	DX8Wrapper::Apply_Render_State_Changes();
+	return BeginView(device, eligible, nearPlane, farPlane, reflection);
+#else
+	(void)eligible; (void)nearPlane; (void)farPlane; (void)reflection; return 0;
+#endif
+}
+void EndView(unsigned previous) {
+#if !defined(_WIN32)
+	EndView(DX8Wrapper::_Get_D3D_Device(), previous);
+#else
+	(void)previous;
+#endif
+}
+void FinishScene() {
+#if defined(_WIN32)
+	Direct3D11_Finish_Scene();
+#else
+	FinishScene(DX8Wrapper::_Get_D3D_Device(), false);
+#endif
+}
+void FinishFrame() {
+#if defined(_WIN32)
+	Direct3D11_Finish_Scene(false);
+#else
+	FinishScene(DX8Wrapper::_Get_D3D_Device(), true);
+#endif
+}
+bool ReplacesLegacyBloom() {
+#if defined(_WIN32)
+	return Direct3D11_Is_Active();
+#else
+	return ReplacesLegacyBloom(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+void SetSceneStandIn(IDirect3DBaseTexture9 *texture, IDirect3DSurface9 *surface) {
+#if defined(_WIN32)
+	Direct3D11_Set_Scene_Stand_In(texture, surface);
+#else
+	SetSceneStandIn(DX8Wrapper::_Get_D3D_Device(), texture, surface);
+#endif
+}
+void SetGlowDraw(bool enabled) {
+#if defined(_WIN32)
+	Direct3D11_Set_Glow_Draw(enabled);
+#else
+	SetGlowDraw(DX8Wrapper::_Get_D3D_Device(), enabled);
+#endif
+}
+void Sky() {
+#if defined(_WIN32)
+	Direct3D11_Atmosphere_Sky();
+#else
+	Sky(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+void OpaqueScene(bool allowWorldAO) {
+#if defined(_WIN32)
+	Direct3D11_Ray_Traced_Shadows();	// nothing unless -rtShadows streamed this frame's casters
+	if (allowWorldAO) Direct3D11_Ambient_Occlusion();
+#else
+	OpaqueScene(DX8Wrapper::_Get_D3D_Device(),allowWorldAO);
+#endif
+}
+void BeforeTransparent() {
+#if defined(_WIN32)
+	Direct3D11_Occlude_Scene();
+#else
+	BeforeTransparent(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+}
+#if !defined(_WIN32)
+struct SdlMainViewSnapshot;
+enum class SdlSceneCapturePhase;
+bool PosixRenderer_Main_View(IDirect3DDevice9 *,SdlMainViewSnapshot &);
+bool PosixRenderer_Capture_Main_View(IDirect3DDevice9 *,SdlSceneCapturePhase,SdlMainViewSnapshot &);
+bool PosixRenderer_Main_View(SdlMainViewSnapshot &s) { return PosixRenderer_Main_View(DX8Wrapper::_Get_D3D_Device(),s); }
+bool PosixRenderer_Capture_Main_View(SdlSceneCapturePhase p,SdlMainViewSnapshot &s) {
+	return PosixRenderer_Capture_Main_View(DX8Wrapper::_Get_D3D_Device(),p,s);
+}
+#endif
+
+#include "Platform/RenderParticles.h"
+namespace RenderParticles {
+void AllowEnhancements(bool e) {
+#if defined(_WIN32)
+	Direct3D11_Allow_Soft_Particles(e);
+#else
+	AllowEnhancements(DX8Wrapper::_Get_D3D_Device(),e);
+#endif
+}
+void SetSoftParticles(bool e) {
+#if defined(_WIN32)
+	Direct3D11_Set_Soft_Particles(e);
+#else
+	SetSoftParticles(DX8Wrapper::_Get_D3D_Device(),e);
+#endif
+}
+void SetFireLook(bool e) {
+#if defined(_WIN32)
+	Direct3D11_Set_Fire_Look(e);
+#else
+	SetFireLook(DX8Wrapper::_Get_D3D_Device(),e);
+#endif
+}
+void TakeSceneDepth() {
+#if defined(_WIN32)
+	Direct3D11_Take_Scene_Depth();
+#else
+	TakeSceneDepth(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+}
+
+#if !defined(_WIN32)
+struct SdlGpuParticlesContext;
+bool PosixGpuParticles_Context(IDirect3DDevice9 *,SdlGpuParticlesContext &);
+bool PosixGpuParticles_Context(SdlGpuParticlesContext &context) {
+	return PosixGpuParticles_Context(DX8Wrapper::_Get_D3D_Device(),context);
+}
+#endif
+
+namespace RenderEffects {
+void AllowDrawEffects(bool allowed) {
+#if defined(_WIN32)
+	Direct3D11_Allow_Draw_Effects(allowed);
+#else
+	AllowDrawEffects(DX8Wrapper::_Get_D3D_Device(), allowed);
+#endif
+}
+bool DrawEffectsAvailable() {
+#if defined(_WIN32)
+	return Direct3D11_Draw_Effects();
+#else
+	return DrawEffectsAvailable(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+bool TakesDrawEffect(unsigned effect) {
+#if defined(_WIN32)
+	return Direct3D11_Takes_Draw_Effect(effect);
+#else
+	return TakesDrawEffect(DX8Wrapper::_Get_D3D_Device(), effect);
+#endif
+}
+void SetDrawEffect(unsigned effect,const float parameters[4]) {
+#if defined(_WIN32)
+	Direct3D11_Set_Draw_Effect(effect,parameters);
+#else
+	SetDrawEffect(DX8Wrapper::_Get_D3D_Device(),effect,parameters);
+#endif
+}
+unsigned RequestedDrawEffect(float parameters[4]) {
+#if defined(_WIN32)
+	return Direct3D11_Requested_Draw_Effect(parameters);
+#else
+	return RequestedDrawEffect(DX8Wrapper::_Get_D3D_Device(),parameters);
+#endif
+}
+bool WorldEffectsAvailable() {
+#if defined(_WIN32)
+	return Direct3D11_Present_Is_Enabled();
+#else
+	return WorldEffectsAvailable(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+bool DissolveAvailable() {
+#if defined(_WIN32)
+	return Direct3D11_Draw_Effects();
+#else
+	return false;
+#endif
+}
+}
+
+namespace RenderTeamGlow {
+void SetDraw(bool marked) {
+#if defined(_WIN32)
+	Direct3D11_Set_Team_Glow(marked);
+#else
+	SetDraw(DX8Wrapper::_Get_D3D_Device(),marked);
+#endif
+}
+bool Available() {
+#if defined(_WIN32)
+	return Direct3D11_Present_Is_Enabled();
+#else
+	return Available(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+}
+
+namespace RenderWaterFoam {
+bool Ready() {
+#if defined(_WIN32)
+	return Direct3D11_Present_Is_Enabled();
+#else
+	return Ready(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+bool Available() {
+#if defined(_WIN32)
+	return Direct3D11_Present_Is_Enabled();
+#else
+	return Available(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+}
+
+namespace RenderLighting {
+void SetHeadlights(const float *lights, unsigned count, const float gain[3])
+{
+#if defined(_WIN32)
+	Direct3D11_Set_Headlights(lights,count,gain);
+#else
+	SetHeadlights(DX8Wrapper::_Get_D3D_Device(),lights,count,gain);
+#endif
+}
+void SetBlastLights(const float *lights, unsigned count)
+{
+#if defined(_WIN32)
+	Direct3D11_Set_Blast_Lights(lights,count);
+#else
+	SetBlastLights(DX8Wrapper::_Get_D3D_Device(),lights,count);
+#endif
+}
+bool LightsPerPixel()
+{
+#if defined(_WIN32)
+	return Direct3D11_Lights_Per_Pixel();
+#else
+	return LightsPerPixel(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+bool PrepareTerrainLighting()
+{
+#if defined(_WIN32)
+	return Direct3D11_Lights_Per_Pixel();
+#else
+	return PrepareTerrainLighting(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+void UseTerrainCpuLighting()
+{
+#if !defined(_WIN32)
+	UseTerrainCpuLighting(DX8Wrapper::_Get_D3D_Device());
+#endif
+}
+}
+
+#if !defined(_WIN32)
+extern bool PosixPerPixelLightingAvailable(IDirect3DDevice9 *device);
+#endif
+bool DX8Wrapper::Supports_Per_Pixel_Lighting(void)
+{
+#if defined(_WIN32)
+	return Direct3D11_Is_Active();
+#else
+	return PosixPerPixelLightingAvailable(_Get_D3D_Device());
+#endif
+}
+
+namespace RenderLighting {
+void SetHemiAmbient(bool enabled)
+{
+#if defined(_WIN32)
+	Direct3D11_Set_Hemi_Ambient(enabled);
+#else
+	SetHemiAmbient(DX8Wrapper::_Get_D3D_Device(), enabled);
+#endif
+}
+}
+#if !defined(_WIN32)
+extern bool PosixHemisphericAmbientAvailable(IDirect3DDevice9 *device);
+#endif
+bool DX8Wrapper::Supports_Hemispheric_Ambient(void)
+{
+#if defined(_WIN32)
+	return Direct3D11_Is_Active();
+#else
+	return PosixHemisphericAmbientAvailable(_Get_D3D_Device());
+#endif
 }

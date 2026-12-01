@@ -25,6 +25,7 @@
 #include "GameLogic/OrderQueue.h"
 
 #include "Common/Player.h"
+#include "Common/SpecialPower.h"
 #include "Common/Xfer.h"
 #include "GameLogic/AI.h"
 #include "GameLogic/AIStateMachine.h"
@@ -34,6 +35,7 @@
 #include "GameLogic/Module/ContainModule.h"
 #include "GameLogic/Module/DozerAIUpdate.h"
 #include "GameLogic/Module/JetAIUpdate.h"
+#include "GameLogic/Module/SpecialPowerModule.h"
 #include "GameLogic/Module/SpecialPowerUpdateModule.h"
 
 #include <algorithm>
@@ -42,7 +44,9 @@
 // How long everyone in a chain has to have been off its order before the next one goes out.  A unit
 // that has just been given an order can read as idle for a frame while it is still being set up, and
 // an aircraft taxiing out holds its order rather than being on it; four retail frames is an eighth of
-// a second, which is invisible at a corner and longer than either of those.
+// a second, which is invisible at a corner and longer than either of those.  Ticks at every
+// GAME_SPEED_PERCENT: the false idle it waits out lasts a tick, not a share of game time, and four ticks
+// at 150 are 0.2 game seconds, still invisible.
 static const UnsignedInt STEP_SETTLE_FRAMES = 4 * LOGICFRAMES_PER_RETAIL_FRAME;
 
 //-------------------------------------------------------------------------------------------------
@@ -176,7 +180,7 @@ void QueuedOrder::xfer( Xfer *xfer )
 }
 
 //-------------------------------------------------------------------------------------------------
-OrderChain::OrderChain( void ) : m_settledFrames( 0 ), m_waitingForRearm( FALSE )
+OrderChain::OrderChain( void ) : m_settledFrames( 0 ), m_waitingForRearm( FALSE ), m_armedThisStep( FALSE )
 {
 }
 
@@ -325,6 +329,8 @@ static Bool OrderQueue_namesItsOwnSource( const GameMessage *msg )
 	Int sourceArg;
 	switch( msg->getType() )
 	{
+		// the sidebar's repair cursor: the logic picks the builder, the selection is no part of it
+		case GameMessage::MSG_DO_REPAIR:										return msg->getArgumentCount() == 2;
 		case GameMessage::MSG_DO_SPECIAL_POWER:							sourceArg = 2; break;
 		case GameMessage::MSG_DO_SPECIAL_POWER_AT_OBJECT:		sourceArg = 3; break;
 		case GameMessage::MSG_DO_SPECIAL_POWER_AT_LOCATION:	sourceArg = 5; break;
@@ -838,13 +844,46 @@ void OrderQueue::update( Player *owner )
 }
 
 //-------------------------------------------------------------------------------------------------
+/** An order an aircraft needs its racks for, which it waits on through a trip home for ammo. */
+//-------------------------------------------------------------------------------------------------
+static Bool OrderQueue_needsAmmo( GameMessage::Type type )
+{
+	switch( type )
+	{
+		case GameMessage::MSG_DO_ATTACK_OBJECT:
+		case GameMessage::MSG_DO_FORCE_ATTACK_OBJECT:
+		case GameMessage::MSG_DO_FORCE_ATTACK_GROUND:
+		case GameMessage::MSG_DO_ATTACKMOVETO:
+		case GameMessage::MSG_DO_FORMATION_ATTACKMOVETO:
+		case GameMessage::MSG_DO_FORMATION_FORCEATTACK:
+		case GameMessage::MSG_DO_GUARD_POSITION:
+		case GameMessage::MSG_DO_GUARD_OBJECT:
+		case GameMessage::MSG_DO_FORMATION_GUARD:
+		case GameMessage::MSG_DO_WEAPON_AT_OBJECT:
+		case GameMessage::MSG_DO_WEAPON_AT_LOCATION:
+			return TRUE;
+
+		default:
+			return FALSE;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
 /** The order in front is over when its target is gone, or once nobody in the chain has been working
-	* on it for a few frames.  An aircraft gone home for ammo is not done with it: the chain waits, and
+	* on it for a few frames.  An aircraft gone home for ammo is not done with an order that needs it
+	* (OrderQueue_needsAmmo): the chain waits, and
 	* sends the order again when the flight is back in the air with a full load, since an ordered
-	* attack on one target does not survive a reload. */
+	* attack on one target does not survive a reload.  A strike with more orders behind it is the
+	* exception: a jet fires its whole racks in one run, so once it has flown the strike armed and come
+	* out of it empty, the strike is over for it and the next order on the list goes out, a move away
+	* included, rather than the strike again after the reload. */
 //-------------------------------------------------------------------------------------------------
 Bool OrderQueue::isStepOver( OrderChain& chain, Player *owner )
 {
+	const GameMessage::Type activeType = chain.m_active.getType();
+	const Bool strikeWithMoreToDo = !chain.m_pending.empty()
+		&& ( activeType == GameMessage::MSG_DO_ATTACK_OBJECT || activeType == GameMessage::MSG_DO_FORCE_ATTACK_OBJECT );
+
 	const ObjectID targetID = chain.m_active.getTargetID();
 	if( targetID != INVALID_ID )
 	{
@@ -871,11 +910,17 @@ Bool OrderQueue::isStepOver( OrderChain& chain, Player *owner )
 		const JetAIUpdate *jet = ai->getJetAIUpdate();
 		if( jet != NULL )
 		{
-			if( jet->friend_isRearming() || obj->isOutOfAmmo() )
+			const Bool dry = jet->friend_isRearming() || obj->isOutOfAmmo();
+			if( dry && OrderQueue_needsAmmo( activeType ) )
 			{
-				anyRearming = TRUE;
+				// emptied on this strike: done with it (see above). Sent out already empty: it waits.
+				if( !( strikeWithMoreToDo && chain.m_armedThisStep && obj->isOutOfAmmo() ) )
+					anyRearming = TRUE;
 				continue;
 			}
+			// a move flown with empty racks is over when it is flown, not flown again after the reload
+			if( !dry )
+				chain.m_armedThisStep = TRUE;
 
 			// a parked aircraft carries its order in its pocket until the wheels are up
 			ObjectID heldTarget = INVALID_ID;
@@ -922,23 +967,91 @@ Bool OrderQueue::isStepOver( OrderChain& chain, Player *owner )
 }
 
 //-------------------------------------------------------------------------------------------------
+/** Is a queued special power still recharging for anyone in the chain?  A second building to capture
+	* comes up the moment the first is taken, and a capture recharges only once it is over
+	* (SpecialAbilityUpdate restarts the clock all through it), so the power turned the order down
+	* without a word (ActionManager::canDoSpecialPower*), the unit stood idle and every capture after it
+	* went the same way. */
+//-------------------------------------------------------------------------------------------------
+static Bool OrderQueue_isPowerCharging( const QueuedOrder& order, const std::vector<ObjectID>& members )
+{
+	switch( order.getType() )
+	{
+		case GameMessage::MSG_DO_SPECIAL_POWER:
+		case GameMessage::MSG_DO_SPECIAL_POWER_AT_LOCATION:
+		case GameMessage::MSG_DO_SPECIAL_POWER_AT_OBJECT:
+			break;
+		default:
+			return FALSE;
+	}
+
+	// the power's ID is the first argument of all three
+	const SpecialPowerTemplate *power = TheSpecialPowerStore->findSpecialPowerTemplateByID( (UnsignedInt)order.getArgument( 0 ).integer );
+	if( power == NULL )
+		return FALSE;
+
+	for( std::vector<ObjectID>::const_iterator id = members.begin(); id != members.end(); ++id )
+	{
+		const Object *obj = TheGameLogic->findObjectByID( *id );
+		const SpecialPowerModuleInterface *module = obj ? obj->getSpecialPowerModule( power ) : NULL;
+		if( module != NULL && module->getPercentReady() < 1.0f )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
 /** Send the next order that still makes sense.  A queued attack on something that has died since
-	* is skipped, and a run of moves goes out as one path so the units do not stop at every point. */
+	* is skipped, and a run of moves goes out as one path so the units do not stop at every point.  A
+	* special power still recharging waits at the front of the list, the units walking up to the
+	* building it is for meanwhile, and goes out once it is ready. */
 //-------------------------------------------------------------------------------------------------
 Bool OrderQueue::advance( OrderChain& chain, Player *owner )
 {
 	while( !chain.m_pending.empty() )
 	{
 		const QueuedOrder next = chain.m_pending.front();
-		chain.m_pending.erase( chain.m_pending.begin() );
 
 		const ObjectID targetID = next.getTargetID();
-		if( targetID != INVALID_ID )
+		const Object *target = targetID != INVALID_ID ? TheGameLogic->findObjectByID( targetID ) : NULL;
+		if( targetID != INVALID_ID && ( target == NULL || target->isEffectivelyDead() ) )
 		{
-			const Object *target = TheGameLogic->findObjectByID( targetID );
-			if( target == NULL || target->isEffectivelyDead() )
-				continue;
+			chain.m_pending.erase( chain.m_pending.begin() );
+			continue;
+		}
 
+		if( OrderQueue_isPowerCharging( next, chain.m_members ) )
+		{
+			// The walk is the step in front while they wait, so it is sent once: arrived and idle, the
+			// chain comes back here every frame (isStepOver stays over) until the power is ready.  A
+			// capture or a charge walks up to its building anyway; anything else waits where it is.
+			Coord3D walked;
+			if( next.getType() == GameMessage::MSG_DO_SPECIAL_POWER_AT_OBJECT && target != NULL && target->isKindOf( KINDOF_STRUCTURE )
+					&& !( chain.m_active.getType() == GameMessage::MSG_DO_MOVETO && chain.m_active.getDestination( &walked )
+								&& walked.x == target->getPosition()->x && walked.y == target->getPosition()->y ) )
+			{
+				GameMessage *msg = newInstance( GameMessage )( GameMessage::MSG_DO_MOVETO );
+				msg->friend_setPlayerIndex( owner->getPlayerIndex() );
+				msg->appendLocationArgument( *target->getPosition() );
+				OrderQueue_dispatch( msg, chain.m_members );
+				chain.m_active.copyFrom( msg );
+				msg->deleteInstance();
+				chain.m_settledFrames = 0;
+				chain.m_waitingForRearm = FALSE;
+				chain.m_armedThisStep = FALSE;
+				OrderQueue_log( "power recharging, walking up to its target", chain, owner );
+			}
+			else if( chain.m_settledFrames++ == STEP_SETTLE_FRAMES )
+			{
+				OrderQueue_log( "power recharging, waiting", chain, owner );
+			}
+			return TRUE;
+		}
+
+		chain.m_pending.erase( chain.m_pending.begin() );
+
+		if( target != NULL )
+		{
 			// the list was copied when the chain split, and the upgrade belongs to whichever half has the unit
 			if( next.getType() == GameMessage::MSG_QUEUE_UPGRADE
 					&& !std::binary_search( chain.m_members.begin(), chain.m_members.end(), targetID ) )
@@ -956,6 +1069,7 @@ Bool OrderQueue::advance( OrderChain& chain, Player *owner )
 		chain.m_active = next;
 		chain.m_settledFrames = 0;
 		chain.m_waitingForRearm = FALSE;
+		chain.m_armedThisStep = FALSE;
 		OrderQueue_log( isTerminal( next.getType() ) ? "last order out, a post" : "next order out", chain, owner );
 
 		Coord3D dest;
@@ -976,11 +1090,12 @@ Bool OrderQueue::advance( OrderChain& chain, Player *owner )
 
 //-------------------------------------------------------------------------------------------------
 /** Version Info:
-	* 1: Initial version */
+	* 1: Initial version
+	* 2: m_armedThisStep */
 //-------------------------------------------------------------------------------------------------
 void OrderQueue::xfer( Xfer *xfer )
 {
-	XferVersion currentVersion = 1;
+	XferVersion currentVersion = 2;
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -1003,5 +1118,7 @@ void OrderQueue::xfer( Xfer *xfer )
 
 		xfer->xferUnsignedInt( &it->m_settledFrames );
 		xfer->xferBool( &it->m_waitingForRearm );
+		if( version >= 2 )
+			xfer->xferBool( &it->m_armedThisStep );
 	}
 }

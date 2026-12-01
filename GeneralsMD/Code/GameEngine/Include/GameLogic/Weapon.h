@@ -209,6 +209,7 @@ enum WeaponBonusConditionType : Int
 	WEAPONBONUSCONDITION_FRENZY_THREE,
 	WEAPONBONUSCONDITION_MARK_AND_RAIN,		///< Turkiye's guns, a few seconds after a kill an eye saw (MarkAndRainBehavior)
 	WEAPONBONUSCONDITION_FORWARD_POST,		///< Turkiye's guns, standing by a Siper (PropagandaTowerBehavior BonusCondition)
+	WEAPONBONUSCONDITION_DUG_IN,					///< Turkiye's infantry, standing still long enough to dig in (EntrenchUpdate)
 
 	WEAPONBONUSCONDITION_COUNT	// at most 32: WeaponBonusConditionFlags is an UnsignedInt
 };
@@ -249,6 +250,7 @@ static const char *TheWeaponBonusNames[] =
 	"FRENZY_THREE",
 	"MARK_AND_RAIN",
 	"FORWARD_POST",
+	"DUG_IN",
 
 	NULL
 };
@@ -427,6 +429,7 @@ public:
 	inline UnsignedInt getBallisticFlightFrames() const { return m_ballisticFlightFrames; }
 	inline Real getBallisticPeakHeight() const { return m_ballisticPeakHeight; }
 	Real getBallisticLaunchPitch(const Coord3D& from, const Coord3D& to) const;
+	Real getBallisticGroundPeakHeight(const Coord3D& from, const Coord3D& to) const;	///< the least peak that clears the ground between, zero when the line does
 	inline Real getWeaponRecoilAmount() const { return m_weaponRecoil; }
 	inline Real getMinTargetPitch() const { return m_minTargetPitch; }
 	inline Real getMaxTargetPitch() const { return m_maxTargetPitch; }
@@ -726,6 +729,12 @@ public:
 	inline UnsignedInt getRemainingAmmo() const { return (getStatus() == RELOADING_CLIP) ? 0 : m_ammoInClip; }
 	inline WeaponReloadType getReloadType() const { return m_template->getReloadType(); }
 	inline Bool getAutoReloadsClip() const { return m_template->getAutoReloadsClip(); }
+	/// a jet's racks (a clip that only refills at base) with the first round gone and some left: one run fires them all.
+	/// Reads the clip, not getStatus(), which writes m_status and so moves the retail fire cycle (holdToRetailFireCycle).
+	inline Bool isRackClipStarted() const
+	{
+		return getReloadType() == RETURN_TO_BASE_TO_RELOAD && m_ammoInClip > 0 && (Int)m_ammoInClip < getClipSize();
+	}
 	inline Real getAimDelta() const { return m_template->getAimDelta(); }
 	inline Real getScatterRadius() const { return m_template->getScatterRadius(); }
 	inline Real getScatterTargetScalar() const { return m_template->getScatterTargetScalar(); }

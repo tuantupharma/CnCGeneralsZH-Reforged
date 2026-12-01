@@ -7,15 +7,21 @@
 // left corner (pressed and lit while the squad is the one the tray is up for), "xN" in its bottom
 // right, a soft "+N" in its top right for the units still being built for it or walking to it, and
 // the squad's health in the power bar's colours along the cell's foot.  A squad whose units shot or
-// were hit in the last few seconds has its picture blink red inside the rim, a translucent fill.
+// were hit in the last few seconds has its picture blink red inside the rim, a translucent fill.  The
+// Red Alert style layout and Classic have neither the list nor the tray; the squads' keys work there.
 //
-// On the right, while a squad picked by its number is still the selection, a tray between the
-// superweapons and the general's powers: the powers tray's own stepped body at 1.2 (four buttons a
-// row, flush right, a short last row stepping in at the foot) holding one build button for every
-// unit any of the player's factories offers, whose units come out into that squad.  Over it a long
-// ledge (<S>ProBuildLedge) ending in a point on the left, the point being the fold button
-// (<S>ProBuildFold, folded <S>ProBuildUnfold); the ledge's right end carries the squad's keycap and
-// "xN".  Folded, the ledge alone stays.  A piece the sheet does not have yet is drawn as a flat fill.
+// On the right, while a squad picked by its number is still the selection and has no building in
+// it, a tray between the superweapons and the general's powers: the powers tray's own stepped body
+// at its own size, as the general's powers beside it (four buttons a row, flush right, a short last
+// row stepping in at the foot) holding one build button for every unit any of the player's factories
+// offers, whose units come out into that squad and into the selection while the squad is still it.
+// Over it a ledge (<S>ProBuildLedge) as wide as the body, its point hanging off the body's left side
+// with the fold button on it (<S>ProBuildFold, in <S>ProBuildUnfold); the ledge's right end carries
+// the squad's keycap and "xN", and the run before it "+N in production" for the units still in the
+// factories for that squad.  Ledge and body are a drawer that starts in, with the point and a stretch
+// of the run left at the screen's edge as a notch, "+N" on it; a click anywhere on the notch slides
+// the drawer out on the wall clock, a second one back in.  A piece the sheet does not have yet is
+// drawn as a flat fill.
 //
 // Thread: LOGIC-THREAD.md.  Everything here that reads the logic runs at the render's sync point:
 // GroupPanel_draw from InGameUI::postDraw, which W3DInGameUI::recordDraw runs before the overlap
@@ -36,8 +42,12 @@
 
 #include "GameClient/GroupPanel.h"
 
+#include "Common/AudioEventRTS.h"
+#include "Common/GameAudio.h"
 #include "Common/GameCommon.h"
+#include "Common/GlobalData.h"
 #include "Common/MessageStream.h"
+#include "Common/OptionsCatalog.h"
 #include "Common/NameKeyGenerator.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
@@ -45,6 +55,7 @@
 #include "Common/ThingTemplate.h"
 #include "GameClient/Color.h"
 #include "GameClient/ControlBar.h"
+#include "GameClient/ControlBarKeyGrid.h"
 #include "GameClient/ControlBarScheme.h"
 #include "GameClient/Display.h"
 #include "GameClient/DisplayString.h"
@@ -53,12 +64,14 @@
 #include "GameClient/Gadget.h"
 #include "GameClient/GadgetPushButton.h"
 #include "GameClient/GameFont.h"
+#include "GameClient/GameText.h"
 #include "GameClient/GameWindow.h"
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/Image.h"
 #include "GameClient/InGameUI.h"
 #include "GameClient/Keyboard.h"
 #include "GameClient/Mouse.h"
+#include "GameClient/WindowLayout.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/Squad.h"
@@ -66,6 +79,7 @@
 #include "GameLogic/Module/ProductionUpdate.h"
 #include "Lib/Clock.h"
 
+#include <algorithm>
 #include <string.h>
 #include <vector>
 
@@ -89,12 +103,14 @@ namespace
 	const Real HEALTH_Y				= 52.0f;	///< the health bar, cell-local, as wide as the picture
 	const Real HEALTH_H				= 4.0f;
 	const Real KEY_POINTS			= 9.0f;		///< the key's digit, about 12 px
-	const Real CHIP_POINTS		= 9.0f;		///< "xN" and "+N" on the pictures
-	const Real LEDGE_POINTS		= 8.0f;		///< "xN" on the ledge, about 11 px
+	const Real CHIP_POINTS		= 9.0f;		///< "xN" and "+N" on the pictures, and the ledge's "xN"
+	const Real TRAINING_POINTS	= 10.0f;	///< the ledge's "+N in production", about 14 px
+	const Real TRAINING_MARGIN	= 14.0f;	///< kept clear between it and R's well or the screen's edge
 
-	const Real TRAY_SCALE			= 1.2f;		///< the powers tray's pieces at 1.2: 96x84 cells
-	const Real CELL_W					= 96.0f;	///< when the scheme has no tray
-	const Real CELL_H					= 84.0f;
+	const Real TRAY_SCALE			= 1.0f;		///< the powers tray's pieces at their own size: 80x70 cells (1.2 before 2026-11-18)
+	const Real TRAY_MIN_SCALE	= 0.72f;	///< as far as a tray too tall for its room shrinks, the old 1.2 times 0.6
+	const Real CELL_W					= 80.0f;	///< when the scheme has no tray
+	const Real CELL_H					= 70.0f;
 	const Real BUTTON_INSET_X	= 3.0f;		///< a 90x72 build button inside its cell
 	const Real BUTTON_INSET_Y	= 6.0f;
 	const Real LEDGE_LENGTH		= 292.0f;	///< L, the run, R: 1628..1920 in the mockup
@@ -102,13 +118,17 @@ namespace
 	const Real LEDGE_L_W			= 92.0f;
 	const Real LEDGE_R_W			= 64.0f;
 	const Real LEDGE_BODY_Y		= 36.0f;	///< the body's top edge starts here, under the ledge's foot
-	const Real FOLD_X					= 13.0f;	///< the fold button's face, L-local
-	const Real FOLD_Y					= 6.0f;
-	const Real FOLD_W					= 28.0f;
+	const Real FOLD_X					= 6.0f;		///< the fold button's face, L-local, on the plate's 40 rows
+	const Real FOLD_Y					= 2.0f;
+	const Real FOLD_W					= 28.0f;	///< the face's art, drawn FOLD_SCALE times: 36 square
+	const Real FOLD_SCALE			= 1.3f;
+	const Real NOTCH_RUN			= 52.0f;	///< the run past the point that stays out with the drawer in and takes the fold click with it; room for "+NN" off the edge
 	const Real LEDGE_KEY_X		= 7.0f;		///< the key in R's well, R-local
 	const Real LEDGE_KEY_Y		= 11.0f;
 	const Real LEDGE_COUNT_X	= 31.0f;	///< "xN" left-aligned from here, R-local, centred on LEDGE_COUNT_Y
 	const Real LEDGE_COUNT_Y	= 20.0f;
+	/// the tray's slide out from the edge or back, on the wall clock
+	const UnsignedInt SLIDE_MS	= 220;
 
 	const Real PRODUCTION_ROOM	= 39.0f;	///< the production list's row over the radar, at 800x600 (InGameUI.cpp)
 	const Real PRODUCTION_LIFT	= 2.0f;
@@ -121,9 +141,6 @@ namespace
 		TRAY_MAX_COLUMNS	= 6,
 		MAX_BUTTONS				= 40,		///< build buttons the tray holds
 	};
-
-	/// the list's room starts this far down the screen, under the six message lines in the top left
-	const Real LIST_TOP_SHARE = 0.22f;
 
 	/// how long a squad picked by its key keeps the tray open before its selection is checked against
 	/// it: a squad a key made a moment ago reaches the logic a frame, or a network delay, later
@@ -163,6 +180,7 @@ namespace
 		const Image *edgeRight, *cornerTopRight, *cornerBottomRight;	///< the production tray's, <S>ProTray*
 		const Image *key, *keyPressed;
 		const Image *ledgeL, *ledgeT, *ledgeR;
+		const Image *ledgeLFolded;	///< L with its chevrons pointing out, for the tray in; only a sheet whose L has them
 		const Image *fold[ STATE_COUNT ], *unfold[ STATE_COUNT ];
 		const Image *stepDown;	///< <S>ProTrayStepDown, the tray's short row
 	};
@@ -181,7 +199,9 @@ namespace
 		Int members;
 		Real health, maxHealth;
 		Int coming;									///< Player::countGroupReinforcements
+		Int training;								///< of those, the ones still in a factory's queue (countTraining)
 		Bool fighting;							///< a member fired or was hit inside COMBAT_WINDOW
+		Bool structure;							///< a building is in it: no build tray for it
 		IRegion2D box;							///< the row, set by the draw, taken by a click
 	};
 
@@ -200,10 +220,16 @@ namespace
 	Int s_chosenSquad = -1;				///< the squad a number key picked, -1 once the selection left it
 	UnsignedInt s_chosenFrame = 0;
 	Int s_shownSquad = -1;				///< the squad the tray is up for
-	Bool s_trayOpen = TRUE;				///< folded by the point; the match remembers it
+	Bool s_trayOpen = FALSE;			///< out or in, the notch's toggle; the match remembers it
+	Real s_slide = 0.0f;					///< 0 in against the edge, 1 out, on its way between
+	UnsignedInt s_slideMs = 0;		///< the wall clock at the last step of the slide
 	Bool s_ledgeShown = FALSE;
 	IRegion2D s_ledgeBox;					///< the whole ledge, point included
-	IRegion2D s_foldBox;					///< the point
+	IRegion2D s_foldBox;					///< the point, the notch left showing at the edge when the tray is in
+	Int s_trayEdge = 0;						///< trayRightEdge at the last draw: the drawer is cut there
+
+	Int s_seenSquad = -1;					///< the squad s_seenMembers belongs to
+	std::vector< ObjectID > s_seenMembers;	///< its members at the last draw, so a newcomer stands out
 
 	GameWindow *s_panel = NULL;
 	GameWindow *s_buttons[ MAX_BUTTONS ];
@@ -213,6 +239,8 @@ namespace
 	DisplayString *s_comingText[ NUM_HOTKEY_SQUADS ];
 	DisplayString *s_ledgeKeyText = NULL;
 	DisplayString *s_ledgeSizeText = NULL;
+	DisplayString *s_ledgeTrainingText = NULL;		///< "+N in production", GUI:GroupTrayTraining
+	DisplayString *s_ledgeTrainingShort = NULL;		///< "+N", where the long one does not fit
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -296,6 +324,7 @@ static const Pieces &pieces( void )
 	s_pieces.ledgeL = findPiece( prefix, "ProBuildLedgeL" );
 	s_pieces.ledgeT = findPiece( prefix, "ProBuildLedgeT" );
 	s_pieces.ledgeR = findPiece( prefix, "ProBuildLedgeR" );
+	s_pieces.ledgeLFolded = findPiece( prefix, "ProBuildLedgeLFolded" );
 	for( Int i = 0; i < STATE_COUNT; i++ )
 	{
 		name.format( "ProBuildFold%s", STATES[ i ] );
@@ -410,7 +439,8 @@ static Int controlBarTop( Int panel )
 	return TheControlBar->getPanelRect( panel )->lo.y + barPos.y - TheControlBar->getPanelOrigin()->y;
 }
 
-/// the top of the radar's frame, InGameUI.cpp's radarFrameTop
+/// the top of the radar's frame, InGameUI.cpp's radarFrameTop (the Classic bar's; the sidebar layout's
+/// list stands on the world's right instead, drawList)
 static Int radarFrameTop( void )
 {
 	static NameKeyType radarKey = TheNameKeyGenerator->nameToKey( "ControlBar.wnd:LeftHUD" );
@@ -432,6 +462,43 @@ static Int radarFrameTop( void )
 }
 
 //-------------------------------------------------------------------------------------------------
+/** `each` for every general's power slot window showing, its tray's frame included. */
+//-------------------------------------------------------------------------------------------------
+static void forEachPowerSlot( const std::function<void( GameWindow * )> &each )
+{
+	// the shortcut layout is the player template's; its slot windows are found by name once a layout
+	static AsciiString keyedLayout;
+	static NameKeyType barKey = NAMEKEY_INVALID;
+	static NameKeyType slotKeys[ MAX_SPECIAL_POWER_SHORTCUTS ];
+	static Int slotCount = 0;
+	const PlayerTemplate *pt = ThePlayerList->getLocalPlayer()->getPlayerTemplate();
+	if( pt == NULL || pt->getSpecialPowerShortcutWinName().isEmpty() )
+		return;
+	if( keyedLayout != pt->getSpecialPowerShortcutWinName() )
+	{
+		keyedLayout = pt->getSpecialPowerShortcutWinName();
+		AsciiString name;
+		name.format( "%s:GenPowersShortcutBarParent", keyedLayout.str() );
+		barKey = TheNameKeyGenerator->nameToKey( name );
+		slotCount = min( pt->getSpecialPowerShortcutButtonCount(), (Int)MAX_SPECIAL_POWER_SHORTCUTS );
+		for( Int i = 0; i < slotCount; i++ )
+		{
+			name.format( "%s:ButtonParent%d", keyedLayout.str(), i + 1 );
+			slotKeys[ i ] = TheNameKeyGenerator->nameToKey( name );
+		}
+	}
+	GameWindow *bar = TheWindowManager->winGetWindowFromId( NULL, barKey );
+	if( bar == NULL || bar->winIsHidden() )
+		return;
+	for( Int i = 0; i < slotCount; i++ )
+	{
+		GameWindow *slot = TheWindowManager->winGetWindowFromId( bar, slotKeys[ i ] );
+		if( slot != NULL && !slot->winIsHidden() )
+			each( slot );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
 /** How far down the right edge the tray may reach: the highest of the general's powers showing
 	* (their stepped tray's frame stands a little above the buttons), the general's tab, and the
 	* bar's right hand piece. */
@@ -450,34 +517,25 @@ static Int rightTrayFloor( void )
 
 	static NameKeyType generalKey = TheNameKeyGenerator->nameToKey( "ControlBar.wnd:ButtonGeneral" );
 	standOn( TheWindowManager->winGetWindowFromId( NULL, generalKey ) );
-
-	// the shortcut layout is the player template's; its slot windows are found by name once a layout
-	static AsciiString keyedLayout;
-	static NameKeyType barKey = NAMEKEY_INVALID;
-	static NameKeyType slotKeys[ MAX_SPECIAL_POWER_SHORTCUTS ];
-	static Int slotCount = 0;
-	const PlayerTemplate *pt = ThePlayerList->getLocalPlayer()->getPlayerTemplate();
-	if( pt == NULL || pt->getSpecialPowerShortcutWinName().isEmpty() )
-		return floor;
-	if( keyedLayout != pt->getSpecialPowerShortcutWinName() )
-	{
-		keyedLayout = pt->getSpecialPowerShortcutWinName();
-		AsciiString name;
-		name.format( "%s:GenPowersShortcutBarParent", keyedLayout.str() );
-		barKey = TheNameKeyGenerator->nameToKey( name );
-		slotCount = min( pt->getSpecialPowerShortcutButtonCount(), (Int)MAX_SPECIAL_POWER_SHORTCUTS );
-		for( Int i = 0; i < slotCount; i++ )
-		{
-			name.format( "%s:ButtonParent%d", keyedLayout.str(), i + 1 );
-			slotKeys[ i ] = TheNameKeyGenerator->nameToKey( name );
-		}
-	}
-	GameWindow *bar = TheWindowManager->winGetWindowFromId( NULL, barKey );
-	if( bar == NULL || bar->winIsHidden() )
-		return floor;
-	for( Int i = 0; i < slotCount; i++ )
-		standOn( TheWindowManager->winGetWindowFromId( bar, slotKeys[ i ] ) );
+	forEachPowerSlot( standOn );
 	return floor;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The edge the build tray stands on: the HUD area's right (HudWidth).  Nothing of the drawer shows
+	* past it.  The Red Alert style sidebar has no panel (GroupPanel_draw). */
+//-------------------------------------------------------------------------------------------------
+static void hudRects( HudLayoutRects *r )
+{
+	HudLayoutForScreen( (Int)TheDisplay->getWidth(), (Int)TheDisplay->getHeight(),
+		HUD_LAYOUT_CLASSIC, TheGlobalData->m_hudWidth, r );
+}
+
+static Int trayRightEdge( void )
+{
+	HudLayoutRects r;
+	hudRects( &r );
+	return r.play.hi.x;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -529,12 +587,31 @@ static void drawKeycap( const IRegion2D &r, DisplayString *digit, Bool pressed )
 }
 
 //-------------------------------------------------------------------------------------------------
+/** The units in `obj`'s queue that MSG_QUEUE_UNIT_FOR_GROUP sent to a squad, added to that squad's
+	* count: the queued half of Player::countGroupReinforcements, without the ones walking.
+	* ponytail: a copy of Player.cpp's countQueuedForSquad, kept here so no logic file changes for a
+	* readout; fold the two together when Player.cpp is touched anyway. */
+//-------------------------------------------------------------------------------------------------
+static void countTraining( Object *obj, void *userData )
+{
+	Int *training = (Int *)userData;
+	const ProductionUpdateInterface *pu = obj->getProductionUpdateInterface();
+	if( pu == NULL )
+		return;
+	for( const ProductionEntry *p = pu->firstProduction(); p; p = pu->nextProduction( p ) )
+		if( p->getProductionType() == PRODUCTION_UNIT && isValidHotkeySquadIndex( p->getReinforcementSquad() ) )
+			training[ p->getReinforcementSquad() ] += p->getProductionQuantityRemaining();
+}
+
+//-------------------------------------------------------------------------------------------------
 /** Each squad's live members, its main type and health, read from the logic's own list. */
 //-------------------------------------------------------------------------------------------------
 static void gatherSquads( Player *player )
 {
 	s_rowCount = 0;
 	std::vector< std::pair< const ThingTemplate *, Int > > types;
+	Int training[ NUM_HOTKEY_SQUADS ] = { 0 };
+	player->iterateObjects( countTraining, training );
 
 	// a frame inside the combat window; a weapon that never fired says 0, a body never hit the future
 	const UnsignedInt now = TheGameLogic->getFrame();
@@ -553,7 +630,9 @@ static void gatherSquads( Player *player )
 		row.health = 0.0f;
 		row.maxHealth = 0.0f;
 		row.coming = 0;
+		row.training = training[ squad ];
 		row.fighting = FALSE;
+		row.structure = FALSE;
 		row.box.lo.x = row.box.lo.y = row.box.hi.x = row.box.hi.y = 0;
 
 		types.clear();
@@ -561,8 +640,12 @@ static void gatherSquads( Player *player )
 		for( VecObjectID::const_iterator it = ids.begin(); it != ids.end(); ++it )
 		{
 			const Object *obj = TheGameLogic->findObjectByID( *it );
+			if( obj == NULL || obj->isEffectivelyDead() )
+				continue;
+			if( obj->isKindOf( KINDOF_STRUCTURE ) )
+				row.structure = TRUE;
 			// one on its way from the factory is the row's "+N", not one of its members yet
-			if( obj == NULL || obj->isEffectivelyDead() || obj->getReinforcementSquad() >= 0 )
+			if( obj->getReinforcementSquad() >= 0 )
 				continue;
 
 			row.members++;
@@ -643,6 +726,40 @@ static Bool isWorkingFactory( Object *obj )
 		&& !obj->testStatus( OBJECT_STATUS_SOLD ) && obj->getProductionUpdateInterface() != NULL;
 }
 
+/// `obj`'s slot `button` into the list: the best availability where the type is already listed
+static void addBuildable( std::vector< Buildable > *list, Object *obj, const CommandButton *button )
+{
+	const ThingTemplate *thing = button->getThingTemplate();
+	if( thing == NULL )
+		return;
+	const CommandAvailability now = TheControlBar->getButtonAvailability( button, obj );
+	if( now == COMMAND_HIDDEN )
+		return;
+
+	size_t at = 0;
+	while( at < list->size() && (*list)[ at ].thing != thing )
+		at++;
+	if( at < list->size() )
+	{
+		if( ControlBar::commandAvailabilityRank( now ) > ControlBar::commandAvailabilityRank( (*list)[ at ].best ) )
+			(*list)[ at ].best = now;
+		return;
+	}
+
+	// another side's copy of a unit already listed (a captured factory, a general's twin): one
+	// entry, the player's own side's when either is.  A click queues the entry's template, so the
+	// logic only ever picks a factory that builds that one.
+	at = 0;
+	while( at < list->size() && !GroupPanel_isSameBuild( (*list)[ at ].button, button ) )
+		at++;
+	const Buildable added = { thing, button, now };
+	if( at == list->size() )
+		list->push_back( added );
+	else if( GroupPanel_isOwnSide( thing, obj->getControllingPlayer() )
+			&& !GroupPanel_isOwnSide( (*list)[ at ].thing, obj->getControllingPlayer() ) )
+		(*list)[ at ] = added;
+}
+
 static void gatherBuildable( Object *obj, void *userData )
 {
 	std::vector< Buildable > *list = (std::vector< Buildable > *)userData;
@@ -655,37 +772,8 @@ static void gatherBuildable( Object *obj, void *userData )
 	for( Int i = 0; i < MAX_COMMANDS_PER_SET; i++ )
 	{
 		const CommandButton *button = set->getCommandButton( i );
-		if( !GroupPanel_isPlayerBuildSlot( button, i ) )
-			continue;
-		const ThingTemplate *thing = button->getThingTemplate();
-		if( thing == NULL )
-			continue;
-		const CommandAvailability now = TheControlBar->getButtonAvailability( button, obj );
-		if( now == COMMAND_HIDDEN )
-			continue;
-
-		size_t at = 0;
-		while( at < list->size() && (*list)[ at ].thing != thing )
-			at++;
-		if( at < list->size() )
-		{
-			if( ControlBar::commandAvailabilityRank( now ) > ControlBar::commandAvailabilityRank( (*list)[ at ].best ) )
-				(*list)[ at ].best = now;
-			continue;
-		}
-
-		// another side's copy of a unit already listed (a captured factory, a general's twin): one
-		// entry, the player's own side's when either is.  A click queues the entry's template, so the
-		// logic only ever picks a factory that builds that one.
-		at = 0;
-		while( at < list->size() && !GroupPanel_isSameBuild( (*list)[ at ].button, button ) )
-			at++;
-		const Buildable added = { thing, button, now };
-		if( at == list->size() )
-			list->push_back( added );
-		else if( GroupPanel_isOwnSide( thing, obj->getControllingPlayer() )
-				&& !GroupPanel_isOwnSide( (*list)[ at ].thing, obj->getControllingPlayer() ) )
-			(*list)[ at ] = added;
+		if( GroupPanel_isPlayerBuildSlot( button, i ) )
+			addBuildable( list, obj, button );
 	}
 }
 
@@ -694,6 +782,33 @@ void GroupPanel_gatherBuildable( Player *player, std::vector< GroupPanelBuildabl
 	out.clear();
 	if( player != NULL )
 		player->iterateObjects( gatherBuildable, &out );
+}
+
+/// a live builder's structure buttons, as populateCommand shows them on its bar
+static void gatherConstructible( Object *obj, void *userData )
+{
+	std::vector< Buildable > *list = (std::vector< Buildable > *)userData;
+	if( obj->isEffectivelyDead() || !obj->isKindOf( KINDOF_DOZER )
+			|| obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || obj->testStatus( OBJECT_STATUS_SOLD ) )
+		return;
+	const CommandSet *set = TheControlBar->findCommandSet( obj->getCommandSetString() );
+	if( set == NULL )
+		return;
+
+	for( Int i = 0; i < MAX_COMMANDS_PER_SET; i++ )
+	{
+		const CommandButton *button = set->getCommandButton( i );
+		if( button != NULL && button->getCommandType() == GUI_COMMAND_DOZER_CONSTRUCT
+				&& !BitTest( button->getOptions(), SCRIPT_ONLY ) && TheControlBar->hasCommandWindow( i ) )
+			addBuildable( list, obj, button );
+	}
+}
+
+void GroupPanel_gatherConstructible( Player *player, std::vector< GroupPanelBuildable > &out )
+{
+	out.clear();
+	if( player != NULL )
+		player->iterateObjects( gatherConstructible, &out );
 }
 
 /// the command bar's own reading of an availability (ControlBar::updateContextCommand)
@@ -725,12 +840,15 @@ struct FreeSlots
 {
 	const ThingTemplate *thing;
 	UnsignedInt free;
+	ObjectID factory;		///< only this one's queue, or every factory's when INVALID_ID
 };
 
 /// the room left in the queues of the factories that can take `thing` now
 static void countFreeSlots( Object *obj, void *userData )
 {
 	FreeSlots *slots = (FreeSlots *)userData;
+	if( slots->factory != INVALID_ID && obj->getID() != slots->factory )
+		return;
 	if( !isWorkingFactory( obj ) )
 		return;
 	const CommandSet *set = TheControlBar->findCommandSet( obj->getCommandSetString() );
@@ -758,12 +876,13 @@ static void countFreeSlots( Object *obj, void *userData )
 //-------------------------------------------------------------------------------------------------
 /** A click on a build button: as many MSG_QUEUE_UNIT_FOR_GROUP as the factory buttons' shift and
 	* ctrl ask for, cut to what the bank pays for and the queues hold, so a ctrl+shift click does not
-	* send a hundred orders the logic would refuse.  The logic picks the factory for each. */
+	* send a hundred orders the logic would refuse.  The logic picks the factory for each, unless the
+	* sidebar's picker named one. */
 //-------------------------------------------------------------------------------------------------
-void GroupPanel_queueUnit( const ThingTemplate *thing, Int squad )
+void GroupPanel_queueUnit( const ThingTemplate *thing, Int squad, ObjectID factory )
 {
 	Player *player = ThePlayerList->getLocalPlayer();
-	FreeSlots slots = { thing, 0 };
+	FreeSlots slots = { thing, 0, factory };
 	player->iterateObjects( countFreeSlots, &slots );
 
 	Int wanted = min( getBuildBatchCount(), (Int)slots.free );
@@ -776,6 +895,8 @@ void GroupPanel_queueUnit( const ThingTemplate *thing, Int squad )
 		GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_QUEUE_UNIT_FOR_GROUP );
 		msg->appendIntegerArgument( thing->getTemplateID() );
 		msg->appendIntegerArgument( squad );
+		if( factory != INVALID_ID )
+			msg->appendObjectIDArgument( factory );
 	}
 }
 
@@ -800,9 +921,23 @@ static void drawNothing( GameWindow *window, WinInstanceData *instData )
 {
 }
 
+/// the bar's build card; ControlBar::populateBuildTooltipLayout puts it beside the tray
+/// (GroupPanel_buildTooltipPosition) every time it fills it, so a refill does not take it back over the radar
 static void buildTooltip( GameWindow *window, WinInstanceData *instData, UnsignedInt mouse )
 {
 	TheControlBar->showBuildTooltipLayout( window );
+}
+
+Bool GroupPanel_buildTooltipPosition( GameWindow *anchor, const ICoord2D *cardSize, ICoord2D *at )
+{
+	if( anchor == NULL || !panelAlive() || anchor->winGetParent() != s_panel )
+		return FALSE;
+	ICoord2D tray, button;
+	s_panel->winGetScreenPosition( &tray.x, &tray.y );
+	anchor->winGetScreenPosition( &button.x, &button.y );
+	at->x = max( tray.x - px( 6.0f ) - cardSize->x, 0 );
+	at->y = max( min( button.y, (Int)TheDisplay->getHeight() - cardSize->y ), 0 );
+	return TRUE;
 }
 
 static WindowMsgHandledType panelSystem( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
@@ -821,7 +956,10 @@ static GameWindow *panelWindow( void )
 	if( panelAlive() )
 		return s_panel;
 
-	s_panel = TheWindowManager->winCreate( NULL, WIN_STATUS_ENABLED | WIN_STATUS_HIDDEN, 0, 0, 1, 1, panelSystem );
+	// ABOVE, as the bar's command tab row: the sidebar layout's ControlBarParent covers the whole
+	// screen, and a bar made again after the tray (Options' Accept, a resize) would otherwise stand in
+	// front of it and take its clicks
+	s_panel = TheWindowManager->winCreate( NULL, WIN_STATUS_ENABLED | WIN_STATUS_HIDDEN | WIN_STATUS_ABOVE, 0, 0, 1, 1, panelSystem );
 	if( s_panel == NULL )
 		return NULL;
 	s_panel->winSetWindowId( panelId() );
@@ -853,11 +991,132 @@ static void hideTrayWindows( void )
 		s_panel->winHide( TRUE );
 }
 
+/// the tray gone from the screen: the next one slides out from the edge, if it is to be out
+static void trayGone( void )
+{
+	s_ledgeShown = FALSE;
+	s_slide = 0.0f;
+	s_slideMs = Clock_Milliseconds();
+	hideTrayWindows();
+}
+
+//-------------------------------------------------------------------------------------------------
+// Key Grid's deck (ControlBar::keyGridTrayView): the tray's buttons on the deck's eighteen cells in
+// reading order, each wearing its place's letter under Key Grid's keys, the panel painting the cells
+// dark under them so the commands beneath do not show through an empty one
+//-------------------------------------------------------------------------------------------------
+static IRegion2D s_deckCells[ COMMAND_PLACE_COUNT ];
+static Int s_deckFilled = 0;					///< the tray's entries on the deck, from Q in reading order
+static Bool s_deckLettered = FALSE;		///< the buttons wear the places' letters, the panel the deck's wells
+
+static void drawDeckWells( GameWindow *window, WinInstanceData *instData )
+{
+	// an entry's cell under its button, with a gold line round it that says the key builds into the
+	// squad now (no art for it: the owner's "draw it in code", 2026-11-27); a place past the tray's end
+	// is the deck's own empty key, its letter dim, as in the commands' view
+	const Color gold = GameMakeColor( 255, 196, 64, 255 );
+	for( Int place = 0; place < COMMAND_PLACE_COUNT; place++ )
+	{
+		const IRegion2D &c = s_deckCells[ place ];
+		if( place >= s_deckFilled )
+		{
+			TheControlBar->drawKeyGridEmptyKey( place, c, FALSE );
+			continue;
+		}
+		const Int w = c.hi.x - c.lo.x, h = c.hi.y - c.lo.y;
+		TheDisplay->drawFillRect( c.lo.x, c.lo.y, w, h, GameMakeColor( 8, 22, 30, 255 ) );
+		TheDisplay->drawFillRect( c.lo.x - 2, c.lo.y - 2, w + 4, 2, gold );
+		TheDisplay->drawFillRect( c.lo.x - 2, c.hi.y, w + 4, 2, gold );
+		TheDisplay->drawFillRect( c.lo.x - 2, c.lo.y, 2, h, gold );
+		TheDisplay->drawFillRect( c.hi.x, c.lo.y, 2, h, gold );
+	}
+}
+
+/// back to the drawer's look: no letters, the panel drawing nothing
+static void leaveDeck( GameWindow *panel )
+{
+	if( !s_deckLettered )
+		return;
+	s_deckLettered = FALSE;
+	panel->winSetDrawFunc( drawNothing );
+	for( Int i = 0; i < MAX_BUTTONS; i++ )
+	{
+		if( s_buttons[ i ] == NULL )
+			continue;
+		GadgetButtonSetText( s_buttons[ i ], UnicodeString( u"" ) );
+		s_buttons[ i ]->winClearStatus( WIN_STATUS_SHORTCUT_BUTTON );
+	}
+}
+
+static void layDeckTray( GameWindow *panel )
+{
+	if( !TheControlBar->keyGridTrayView() || !TheControlBar->getKeyGridCells( s_deckCells ) )
+	{
+		hideTrayWindows();
+		return;
+	}
+	IRegion2D box = s_deckCells[ 0 ];
+	for( Int place = 1; place < COMMAND_PLACE_COUNT; place++ )
+	{
+		box.lo.x = min( box.lo.x, s_deckCells[ place ].lo.x );
+		box.lo.y = min( box.lo.y, s_deckCells[ place ].lo.y );
+		box.hi.x = max( box.hi.x, s_deckCells[ place ].hi.x );
+		box.hi.y = max( box.hi.y, s_deckCells[ place ].hi.y );
+	}
+	panel->winSetPosition( box.lo.x, box.lo.y );
+	panel->winSetSize( box.hi.x - box.lo.x, box.hi.y - box.lo.y );
+	panel->winSetDrawFunc( drawDeckWells );
+	s_deckLettered = TRUE;
+
+	const Bool lettered = TheGlobalData->m_hotkeyScheme == HOTKEY_SCHEME_GRID;
+	const Int shown = min( (Int)s_buildables.size(), (Int)MAX_BUTTONS );
+	s_deckFilled = min( shown, (Int)COMMAND_PLACE_COUNT );
+	// the letter in the bar's own badge: the command buttons' font and colours (ControlBar.wnd)
+	static NameKeyType barButtonKey = TheNameKeyGenerator->nameToKey( "ControlBar.wnd:ButtonCommand01" );
+	GameWindow *barButton = TheWindowManager->winGetWindowFromId( NULL, barButtonKey );
+	for( Int i = 0; i < MAX_BUTTONS; i++ )
+	{
+		GameWindow *button = s_buttons[ i ];
+		if( button == NULL )
+			continue;
+		const Int place = KeyGrid_trayPlace( i );
+		if( i >= shown || place < 0 )
+		{
+			button->winHide( TRUE );
+			continue;
+		}
+		if( barButton != NULL && button->winGetFont() != barButton->winGetFont() )
+		{
+			button->winSetFont( barButton->winGetFont() );
+			button->winSetEnabledTextColors( barButton->winGetEnabledTextColor(), barButton->winGetEnabledTextBorderColor() );
+			button->winSetDisabledTextColors( barButton->winGetDisabledTextColor(), barButton->winGetEnabledTextBorderColor() );
+		}
+		const IRegion2D &cell = s_deckCells[ place ];
+		button->winSetPosition( cell.lo.x - box.lo.x, cell.lo.y - box.lo.y );
+		button->winSetSize( cell.hi.x - cell.lo.x, cell.hi.y - cell.lo.y );
+		const Buildable &entry = s_buildables[ i ];
+		if( GadgetButtonGetData( button ) != (void *)entry.button )
+		{
+			GadgetButtonSetEnabledImage( button, entry.button->getButtonImage() );
+			GadgetButtonSetData( button, (void *)entry.button );
+		}
+		const WideChar letter[ 2 ] = { lettered ? ControlBar_commandPlaceKey( place ) : (WideChar)0, 0 };
+		if( button->winGetText().compare( UnicodeString( letter ) ) != 0 )
+			GadgetButtonSetText( button, UnicodeString( letter ) );
+		if( letter[ 0 ] != 0 )
+			button->winSetStatus( WIN_STATUS_SHORTCUT_BUTTON );
+		else
+			button->winClearStatus( WIN_STATUS_SHORTCUT_BUTTON );
+		GroupPanel_showAvailability( button, entry.best );
+		button->winHide( FALSE );
+	}
+	panel->winHide( FALSE );
+}
+
 static void hidePanel( void )
 {
 	s_shownSquad = -1;
-	s_ledgeShown = FALSE;
-	hideTrayWindows();
+	trayGone();
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -888,6 +1147,76 @@ static Bool chosenSquadSelected( Player *player )
 }
 
 //-------------------------------------------------------------------------------------------------
+/** A building in the chosen squad, or in the selection: a squad a key made a moment ago is not in
+	* the logic yet, and its units are the selection.  Such a squad gets no tray. */
+//-------------------------------------------------------------------------------------------------
+static Bool chosenHasStructure( void )
+{
+	for( Int r = 0; r < s_rowCount; r++ )
+		if( s_rows[ r ].squad == s_chosenSquad && s_rows[ r ].structure )
+			return TRUE;
+
+	const DrawableList *selected = TheInGameUI->getAllSelectedDrawables();
+	for( DrawableListCIt it = selected->begin(); it != selected->end(); ++it )
+	{
+		const Object *obj = (*it)->getObject();
+		if( obj != NULL && obj->isKindOf( KINDOF_STRUCTURE ) )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** A unit from the tray joins its squad as it leaves the factory.  While that squad is the selection
+	* (the tray is up for it), the newcomer is added to the selection the way a shift-click adds one,
+	* the drawable selected here and the logic told by a group message.  A squad the player has left
+	* is not touched.  Only a member the last draw did not have counts, so one the player took out of
+	* the selection stays out. */
+//-------------------------------------------------------------------------------------------------
+static void selectArrivals( Player *player )
+{
+	const Squad *squad = isValidHotkeySquadIndex( s_shownSquad ) ? player->getHotkeySquad( s_shownSquad ) : NULL;
+	if( squad == NULL )
+	{
+		s_seenSquad = -1;
+		s_seenMembers.clear();
+		return;
+	}
+
+	const Bool fresh = s_seenSquad != s_shownSquad;
+	std::vector< ObjectID > members;
+	GameMessage *add = NULL;
+	const VecObjectID &ids = squad->getObjectIDs();
+	for( VecObjectID::const_iterator it = ids.begin(); it != ids.end(); ++it )
+	{
+		const Bool seen = fresh || std::find( s_seenMembers.begin(), s_seenMembers.end(), *it ) != s_seenMembers.end();
+		Object *obj = seen ? NULL : TheGameLogic->findObjectByID( *it );
+		if( obj != NULL && obj->getReinforcementSquad() == s_shownSquad && !obj->isEffectivelyDead() )
+		{
+			// no drawable yet: looked at again on the next draw
+			Drawable *draw = obj->getDrawable();
+			if( draw == NULL )
+				continue;
+			const Int most = TheInGameUI->getMaxSelectCount();
+			if( !draw->isSelected() && obj->isSelectable() && !obj->isContained()
+					&& ( most <= 0 || TheInGameUI->getSelectCount() < most ) )
+			{
+				TheInGameUI->selectDrawable( draw );
+				if( add == NULL )
+				{
+					add = TheMessageStream->appendMessage( GameMessage::MSG_CREATE_SELECTED_GROUP_NO_SOUND );
+					add->appendBooleanArgument( FALSE );	// added to the group, not a new one
+				}
+				add->appendObjectIDArgument( obj->getID() );
+			}
+		}
+		members.push_back( *it );
+	}
+	s_seenMembers.swap( members );
+	s_seenSquad = s_shownSquad;
+}
+
+//-------------------------------------------------------------------------------------------------
 /** The squad list (mockup A2+): the production tray's body against the left edge, one cell a squad
 	* going down, centred in the room between the message lines and the production list over the
 	* radar; ten cells that do not fit shrink together.
@@ -911,9 +1240,14 @@ static void drawList( void )
 
 	const Pieces &p = pieces();
 	const Int screenH = (Int)TheDisplay->getHeight();
-	const Int top = REAL_TO_INT( screenH * LIST_TOP_SHARE );
-	const Int bottom = radarFrameTop() - stripPixels( PRODUCTION_LIFT ) - stripPixels( PRODUCTION_ROOM )
-										 - px( PRODUCTION_TAB_H ) - px( LIST_CLEARANCE );
+	Int top = TheInGameUI->getMessageLinesBottom() + px( LIST_CLEARANCE );
+	Int bottom = 0;
+
+	// against the screen's left edge, down to over the production list (the Red Alert style sidebar has
+	// no list, GroupPanel_draw)
+	const Int edge = 0;
+	bottom = radarFrameTop() - stripPixels( PRODUCTION_LIFT ) - stripPixels( PRODUCTION_ROOM )
+		- px( PRODUCTION_TAB_H ) - px( LIST_CLEARANCE );
 	const Int room = max( bottom - top, 1 );
 
 	// the production tray's pieces (InGameUI.cpp hudCellStyle) laid going down, as the superweapons'
@@ -961,8 +1295,8 @@ static void drawList( void )
 		s = max( s * 0.95f, 0.4f );
 
 	const Int height = measure( s );
-	s_listBox.lo.x = 0;
-	s_listBox.hi.x = cellW + body.openW;
+	s_listBox.lo.x = edge;
+	s_listBox.hi.x = s_listBox.lo.x + cellW + body.openW;
 	s_listBox.lo.y = top + max( ( room - height ) / 2, 0 );
 	s_listBox.hi.y = s_listBox.lo.y + height;
 
@@ -970,11 +1304,11 @@ static void drawList( void )
 	for( Int r = 0; r < s_rowCount; r++ )
 	{
 		IRegion2D &c = cells[ r ];
-		c.lo.x = 0;
-		c.hi.x = cellW;
+		c.lo.x = edge;
+		c.hi.x = c.lo.x + cellW;
 		c.lo.y = s_listBox.lo.y + body.footH + r * cellH;
 		c.hi.y = c.lo.y + cellH;
-		s_rows[ r ].box.lo.x = 0;
+		s_rows[ r ].box.lo.x = s_listBox.lo.x;
 		s_rows[ r ].box.hi.x = s_listBox.hi.x;
 		s_rows[ r ].box.lo.y = c.lo.y;
 		s_rows[ r ].box.hi.y = c.hi.y;
@@ -1073,31 +1407,33 @@ static void drawList( void )
 }
 
 //-------------------------------------------------------------------------------------------------
-/** The ledge over the tray (mockup A2, tray C's ledge), a 3-slice flush with the screen's edge: L holds
-	* the point, where the fold button's face sits, the run stretches, and R's well carries the squad's
-	* keycap and "xN". */
+/** The ledge over the tray (mockup A2, tray C's ledge), a 3-slice from `left` to `right`: L holds the
+	* point, where the fold button's face sits, the run stretches, and R's well carries the squad's
+	* keycap and "xN".  L and the run's first NOTCH_RUN are the notch: the whole of it toggles the tray,
+	* and it is what stays at the screen's edge when the tray is in. */
 //-------------------------------------------------------------------------------------------------
-static void drawLedge( Int top, const SquadRow *row )
+static void drawLedge( Int top, Int left, Int right, const SquadRow *row )
 {
 	const Pieces &p = pieces();
-	const Int right = (Int)TheDisplay->getWidth();
 	const Int height = pieceH( p.ledgeT, LEDGE_H );
-	const Int length = px( LEDGE_LENGTH );
 	const Int leftW = pieceW( p.ledgeL, LEDGE_L_W );
 	const Int rightW = pieceW( p.ledgeR, LEDGE_R_W );
-	const Int foldSize = pieceW( s_trayOpen ? p.fold[ STATE_UP ] : p.unfold[ STATE_UP ], FOLD_W );
+	const Int foldSize = pieceW( s_trayOpen ? p.fold[ STATE_UP ] : p.unfold[ STATE_UP ], FOLD_W, FOLD_SCALE );
 
-	s_ledgeBox.lo.x = right - length;
-	s_ledgeBox.hi.x = right;
+	s_ledgeBox.lo.x = left;
+	s_ledgeBox.hi.x = min( right, s_trayEdge );
 	s_ledgeBox.lo.y = top;
 	s_ledgeBox.hi.y = top + height;
-	s_foldBox.lo.x = s_ledgeBox.lo.x + px( FOLD_X );
-	s_foldBox.lo.y = top + px( FOLD_Y );
-	s_foldBox.hi.x = s_foldBox.lo.x + foldSize;
-	s_foldBox.hi.y = s_foldBox.lo.y + foldSize;
+	s_foldBox = s_ledgeBox;
+	s_foldBox.hi.x = min( left + leftW + px( NOTCH_RUN ), s_ledgeBox.hi.x );
 	s_ledgeShown = TRUE;
+	IRegion2D face;
+	face.lo.x = left + px( FOLD_X );
+	face.lo.y = top + px( FOLD_Y );
+	face.hi.x = face.lo.x + foldSize;
+	face.hi.y = face.lo.y + foldSize;
 
-	// the point's state: lit under the pointer, pushed while the left button holds it
+	// the point's state: lit under the pointer anywhere on the notch, pushed while the left button holds it
 	const MouseIO *mouse = TheMouse->getMouseStatus();
 	const Bool over = mouse->pos.x >= s_foldBox.lo.x && mouse->pos.x < s_foldBox.hi.x
 		&& mouse->pos.y >= s_foldBox.lo.y && mouse->pos.y < s_foldBox.hi.y;
@@ -1109,7 +1445,8 @@ static void drawLedge( Int top, const SquadRow *row )
 	const Int runLo = s_ledgeBox.lo.x + leftW, runHi = right - rightW;
 	if( p.ledgeL != NULL && p.ledgeT != NULL && p.ledgeR != NULL )
 	{
-		drawPiece( p.ledgeL, s_ledgeBox.lo.x, top, runLo, top + height );
+		const Image *pointPiece = !s_trayOpen && p.ledgeLFolded != NULL ? p.ledgeLFolded : p.ledgeL;
+		drawPiece( pointPiece, s_ledgeBox.lo.x, top, runLo, top + height );
 		drawPiece( p.ledgeT, runLo, top, runHi, top + height );
 		drawPiece( p.ledgeR, runHi, top, right, top + height );
 	}
@@ -1122,13 +1459,13 @@ static void drawLedge( Int top, const SquadRow *row )
 		drawWell( well );
 	}
 	if( button != NULL )
-		drawPiece( button, s_foldBox.lo.x, s_foldBox.lo.y, s_foldBox.hi.x, s_foldBox.hi.y );
+		drawPiece( button, face.lo.x, face.lo.y, face.hi.x, face.hi.y );
 	else
 	{
 		// a chevron on the point: right to fold the tray toward the edge, left to bring it out
-		TheDisplay->drawFillRect( s_foldBox.lo.x, s_foldBox.lo.y, foldSize, foldSize, FOLD_FACE );
-		TheDisplay->drawOpenRect( s_foldBox.lo.x, s_foldBox.lo.y, foldSize, foldSize, 1.0f, KEYLINE );
-		const Int cx = ( s_foldBox.lo.x + s_foldBox.hi.x ) / 2, cy = ( s_foldBox.lo.y + s_foldBox.hi.y ) / 2;
+		TheDisplay->drawFillRect( face.lo.x, face.lo.y, foldSize, foldSize, FOLD_FACE );
+		TheDisplay->drawOpenRect( face.lo.x, face.lo.y, foldSize, foldSize, 1.0f, KEYLINE );
+		const Int cx = ( face.lo.x + face.hi.x ) / 2, cy = ( face.lo.y + face.hi.y ) / 2;
 		const Int half = max( foldSize / 6, 2 );
 		const Int tip = s_trayOpen ? cx + half : cx - half, back = s_trayOpen ? cx - half : cx + half;
 		TheDisplay->drawLine( back, cy - 2 * half, tip, cy, 2.0f, FOLD_GLYPH );
@@ -1136,8 +1473,32 @@ static void drawLedge( Int top, const SquadRow *row )
 	}
 	TheDisplay->endBatch2D();
 
-	// R's well: the squad's key, pressed (the tray is always the chosen squad's), and its size
-	if( row == NULL )
+	// the units still in the factories for the squad, right-aligned at the end of what shows of the run:
+	// "+N in production" against R's well with the tray out, "+N" alone on the notch with it in, white on
+	// a black shadow as the counts are, so it reads on the blue steel in a fight.  Kept inside the edge by
+	// hand, since the clip does not reach the strings
+	if( row != NULL && row->training > 0 )
+	{
+		const Int points = max( REAL_TO_INT( TRAINING_POINTS * TheDisplay->getHeight() / 1080.0f ), 7 );
+		const Int lo = runLo + px( 4.0f ), hi = min( runHi, s_trayEdge ) - px( TRAINING_MARGIN );
+		UnicodeString text;
+		text.format( TheGameText->fetch( "GUI:GroupTrayTraining" ), row->training );
+		DisplayString *training = keptString( s_ledgeTrainingText, text, points );
+		Int trainingW = 0, trainingH = 0;
+		training->getSize( &trainingW, &trainingH );
+		if( trainingW > hi - lo )
+		{
+			text.format( u"+%d", row->training );
+			training = keptString( s_ledgeTrainingShort, text, points );
+			training->getSize( &trainingW, &trainingH );
+		}
+		if( trainingW <= hi - lo )
+			training->draw( hi - trainingW, top + px( LEDGE_COUNT_Y ) - trainingH / 2, CHIP_TEXT, GameMakeColor( 0, 0, 0, 255 ) );
+	}
+
+	// R's well: the squad's key, pressed (the tray is always the chosen squad's), and its size; not
+	// while the well is past the edge, where the clip does not reach the strings
+	if( row == NULL || right > s_trayEdge )
 		return;
 	IRegion2D key;
 	key.lo.x = runHi + px( LEDGE_KEY_X );
@@ -1149,22 +1510,28 @@ static void drawLedge( Int top, const SquadRow *row )
 	drawKeycap( key, keptString( s_ledgeKeyText, text, max( REAL_TO_INT( KEY_POINTS * TheDisplay->getHeight() / 1080.0f ), 7 ) ), TRUE );
 
 	text.format( u"x%d", row->members );
-	DisplayString *size = keptString( s_ledgeSizeText, text, max( REAL_TO_INT( LEDGE_POINTS * TheDisplay->getHeight() / 1080.0f ), 7 ) );
+	// the list's "xN" size, unshrunk: the ledge has its room whatever the list's count
+	DisplayString *size = keptString( s_ledgeSizeText, text, max( REAL_TO_INT( CHIP_POINTS * TheDisplay->getHeight() / 1080.0f ), 7 ) );
 	Int sizeW = 0, sizeH = 0;
 	size->getSize( &sizeW, &sizeH );
 	size->draw( runHi + px( LEDGE_COUNT_X ), top + px( LEDGE_COUNT_Y ) - sizeH / 2, CHIP_TEXT, GameMakeColor( 0, 0, 0, 255 ) );
 }
 
 //-------------------------------------------------------------------------------------------------
-/** The tray (mockup A2): the powers tray's stepped body at 1.2 under the ledge, four buttons a row
-	* flush right, a short last row stepping in at the foot; folded, the ledge alone. */
+/** The tray (mockup A2): the powers tray's stepped body at its own size under the ledge, four buttons
+	* a row flush right, a short last row stepping in at the foot.  The ledge runs the body's width with
+	* its point hanging off the body's left side, and the two slide as one drawer: in, the point and
+	* NOTCH_RUN of the run are left at the screen's edge, the notch; a click on it slides the drawer
+	* out over SLIDE_MS, and a second click slides it back.
+	* ponytail: the slide steps where the sync point runs, so a picture drawn again beside the tick
+	* holds the last step; move the windows inside the window too if a fast screen shows it stepping. */
 //-------------------------------------------------------------------------------------------------
 static void drawTray( Int top )
 {
 	s_ledgeShown = FALSE;
 	if( !isValidHotkeySquadIndex( s_shownSquad ) || s_buildables.empty() )
 	{
-		hideTrayWindows();
+		trayGone();
 		return;
 	}
 
@@ -1173,15 +1540,18 @@ static void drawTray( Int top )
 		if( s_rows[ r ].squad == s_shownSquad )
 			row = &s_rows[ r ];
 
-	if( !s_trayOpen )
-	{
-		hideTrayWindows();
-		drawLedge( top, row );
-		return;
-	}
 	GameWindow *panel = panelWindow();
 	if( panel == NULL )
 		return;
+
+	// Key Grid: no drawer at the top right.  The deck shows the tray on its keys while its switch is on,
+	// and nothing of it while the deck shows the commands
+	if( TheControlBar->isKeyGridLayout() )
+	{
+		layDeckTray( panel );
+		return;
+	}
+	leaveDeck( panel );
 
 	// the body: the scheme's powers tray, laid as the superweapons' (foot on top, open side left) with
 	// the side's StepDown where the short last row steps in
@@ -1204,7 +1574,6 @@ static void drawTray( Int top )
 		body = pieced;
 	}
 
-	const Int right = (Int)TheDisplay->getWidth();
 	const Int shown = min( (Int)s_buildables.size(), (Int)MAX_BUTTONS );
 	const Int floor = rightTrayFloor();
 	const Int bodyTop = top + px( LEDGE_BODY_Y );	// the body's top edge, under the ledge's foot
@@ -1231,25 +1600,52 @@ static void drawTray( Int top )
 	};
 	while( measure() > floor && columns < min( (Int)TRAY_MAX_COLUMNS, shown ) )
 		columns++;
-	while( measure() > floor && scale > TRAY_SCALE * 0.6f )
+	while( measure() > floor && scale > TRAY_MIN_SCALE )
 		scale *= 0.92f;
 	const Int bodyBottom = measure();
 
-	// cells in the tray's order (place counted in from the edge); a row reads left to right, flush right
+	// the slide, eased at both ends; in, the drawer stands off the screen but for its point
+	const UnsignedInt now = Clock_Milliseconds();
+	const Real step = (Real)( now - s_slideMs ) / SLIDE_MS;
+	s_slideMs = now;
+	s_slide = s_trayOpen ? min( s_slide + step, 1.0f ) : max( s_slide - step, 0.0f );
+	const Real eased = s_slide * s_slide * ( 3.0f - 2.0f * s_slide );
+	const Int pointW = pieceW( p.ledgeL, LEDGE_L_W );
+	const Int notchW = pointW + px( NOTCH_RUN );	// what stays out with the drawer in: drawLedge's s_foldBox
+	const Int ledgeLength = max( px( LEDGE_LENGTH ), pointW + columns * cellW + body.openW );
+	s_trayEdge = trayRightEdge();
+	const Int right = s_trayEdge + REAL_TO_INT( ( ledgeLength - notchW ) * ( 1.0f - eased ) + 0.5f );
+
+	// what stands past the edge is cut: off the screen in the full-width Classic bar, but over the
+	// sidebar or the world beside a narrowed HUD area otherwise
+	IRegion2D clip = { { 0, 0 }, { s_trayEdge, (Int)TheDisplay->getHeight() } };
+
+	// cell i is button i, its place counted in from the edge (drawStepTray's order): a row starts at the
+	// edge and runs inward, the mockup's order (experiments/group-panel/mockups/A2.png), the short last
+	// row stepping in at the foot
 	IRegion2D cells[ MAX_BUTTONS ];
-	Int cellOf[ MAX_BUTTONS ];
 	for( Int i = 0; i < shown; i++ )
 	{
-		const Int rowIndex = i / columns, inRow = i % columns;
-		const Int rowLength = min( columns, shown - rowIndex * columns );
-		const Int each = rowIndex * columns + ( rowLength - 1 - inRow );
-		cellOf[ i ] = each;
-		cells[ each ].hi.x = right - ( rowLength - 1 - inRow ) * cellW;
-		cells[ each ].lo.x = cells[ each ].hi.x - cellW;
-		cells[ each ].lo.y = bodyTop + body.footH + rowIndex * cellH;
-		cells[ each ].hi.y = cells[ each ].lo.y + cellH;
+		const Int rowIndex = i / columns, place = i % columns;
+		cells[ i ].hi.x = right - place * cellW;
+		cells[ i ].lo.x = cells[ i ].hi.x - cellW;
+		cells[ i ].lo.y = bodyTop + body.footH + rowIndex * cellH;
+		cells[ i ].hi.y = cells[ i ].lo.y + cellH;
 	}
 
+	// all the way in, the body is past the edge: only the notch is drawn and nothing takes a click
+	if( s_slide <= 0.0f )
+	{
+		hideTrayWindows();
+		TheDisplay->setClipRegion( &clip );
+		TheDisplay->enableClipping( TRUE );
+		drawLedge( top, right - ledgeLength, right, row );
+		TheDisplay->enableClipping( FALSE );
+		return;
+	}
+
+	TheDisplay->setClipRegion( &clip );
+	TheDisplay->enableClipping( TRUE );
 	TheDisplay->beginBatch2D();
 	if( body.cell != NULL )
 		drawStepTray( body, cells, shown, columns, -1, -1 );
@@ -1260,13 +1656,21 @@ static void drawTray( Int top )
 	}
 	TheDisplay->endBatch2D();
 	// the ledge over the body's top edge
-	drawLedge( top, row );
+	drawLedge( top, right - ledgeLength, right, row );
+	TheDisplay->enableClipping( FALSE );
 
-	// the parent covers the body, so a click between the buttons stays off the ground
+	// the parent covers the body, so a click between the buttons stays off the ground; cut at the edge
+	// with the drawing, so a sliding drawer takes no click meant for the sidebar
 	// ponytail: the notch the short row leaves blocks the ground too; a second parent if anyone clicks there
 	const Int bodyLeft = right - columns * cellW - body.openW;
+	const Int bodyRight = min( right, s_trayEdge );
+	if( bodyRight <= bodyLeft )
+	{
+		hideTrayWindows();
+		return;
+	}
 	panel->winSetPosition( bodyLeft, bodyTop );
-	panel->winSetSize( right - bodyLeft, bodyBottom - bodyTop );
+	panel->winSetSize( bodyRight - bodyLeft, bodyBottom - bodyTop );
 
 	// a button inside its cell as the mockup has it, no bigger than the bar's own
 	Int buttonW = cellW - 2 * px( BUTTON_INSET_X, scale / TRAY_SCALE );
@@ -1281,14 +1685,16 @@ static void drawTray( Int top )
 		GameWindow *button = s_buttons[ i ];
 		if( button == NULL )
 			continue;
-		if( i >= shown )
+		// a button is a window the clip does not cut: one crossing an edge inside the screen waits until
+		// the slide brings it clear; off the screen's own edge it slides out as before
+		const IRegion2D &cell = cells[ i < shown ? i : 0 ];
+		if( i >= shown || ( cell.hi.x > s_trayEdge && s_trayEdge < (Int)TheDisplay->getWidth() ) )
 		{
 			button->winHide( TRUE );
 			continue;
 		}
 
 		const Buildable &entry = s_buildables[ i ];
-		const IRegion2D &cell = cells[ cellOf[ i ] ];
 		button->winSetPosition( ( cell.lo.x + cell.hi.x - buttonW ) / 2 - bodyLeft, ( cell.lo.y + cell.hi.y - buttonH ) / 2 - bodyTop );
 		button->winSetSize( buttonW, buttonH );
 		if( GadgetButtonGetData( button ) != (void *)entry.button )
@@ -1312,14 +1718,16 @@ void GroupPanel_draw( Int rightTop )
 	{
 		s_chosenSquad = -1;
 		s_gathered = FALSE;
-		s_trayOpen = TRUE;		// a new match starts with the tray out
+		s_trayOpen = FALSE;		// a new match starts with the tray in, its notch alone at the edge
 		hidePanel();
 		return;
 	}
 
-	// a watcher, a replay and a hidden command bar (cinematics) get neither half
+	// a watcher, a replay, a hidden command bar (cinematics), the Classic layout and the Red Alert style
+	// sidebar get neither half; the squads' keys are the command map's and work without it
 	Player *player = ThePlayerList->getLocalPlayer();
 	if( player == NULL || !player->isPlayerActive() || TheGameLogic->isInReplayGame() || TheInGameUI->isQuitMenuVisible()
+			|| TheGlobalData->m_hudLayout == HUD_LAYOUT_RETAIL || TheControlBar->isSidebarLayout()
 			|| controlBarTop( ControlBar::CB_PANEL_LEFT ) >= (Int)TheDisplay->getHeight() )
 	{
 		hidePanel();
@@ -1339,10 +1747,11 @@ void GroupPanel_draw( Int rightTop )
 	}
 
 	// the tray closes for good once the selection leaves the squad, so a box round the same units
-	// does not open it again
-	s_shownSquad = chosenSquadSelected( player ) ? s_chosenSquad : -1;
-	if( s_shownSquad < 0 )
+	// does not open it again; a squad with a building in it keeps its pick but gets no tray
+	if( !chosenSquadSelected( player ) )
 		s_chosenSquad = -1;
+	s_shownSquad = isValidHotkeySquadIndex( s_chosenSquad ) && !chosenHasStructure() ? s_chosenSquad : -1;
+	selectArrivals( player );
 
 	drawList();
 	drawTray( rightTop );
@@ -1356,7 +1765,7 @@ Bool GroupPanel_click( const ICoord2D *mouse, Bool cancel )
 		return mouse->x >= box.lo.x && mouse->x < box.hi.x && mouse->y >= box.lo.y && mouse->y < box.hi.y;
 	};
 
-	// the ledge's point folds the tray away or brings it out; the rest of the ledge is only steel
+	// the ledge's point, the notch, slides the tray out or back in; the rest of the ledge is only steel
 	if( s_ledgeShown && inside( s_ledgeBox ) )
 	{
 		if( inside( s_foldBox ) && ( !cancel || TheKeyboard->isCtrl() ) )
@@ -1382,6 +1791,35 @@ Bool GroupPanel_click( const ICoord2D *mouse, Bool cancel )
 
 	// between the rows, the box is still the list's
 	return s_rowsBoxed > 0 && inside( s_listBox );
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool GroupPanel_trayAvailable( void )
+{
+	return isValidHotkeySquadIndex( s_shownSquad ) && !s_buildables.empty();
+}
+
+//-------------------------------------------------------------------------------------------------
+void GroupPanel_pressTrayEntry( Int index )
+{
+	if( !panelAlive() || index < 0 || index >= (Int)MAX_BUTTONS || s_buttons[ index ] == NULL
+			|| s_buttons[ index ]->winIsHidden() )
+		return;
+	GameWindow *button = s_buttons[ index ];
+	if( BitTest( button->winGetStatus(), WIN_STATUS_ENABLED ) )
+	{
+		// the press a click sends, which panelSystem turns into the squad's build order
+		TheWindowManager->winSendSystemMsg( s_panel, GBM_SELECTED, (WindowMsgData)button, button->winGetWindowId() );
+		AudioEventRTS click( "GUIClick" );
+		if( TheAudio )
+			TheAudio->addAudioEvent( &click );
+	}
+	else
+	{
+		AudioEventRTS refused( "GUIClickDisabled" );
+		if( TheAudio )
+			TheAudio->addAudioEvent( &refused );
+	}
 }
 
 //-------------------------------------------------------------------------------------------------

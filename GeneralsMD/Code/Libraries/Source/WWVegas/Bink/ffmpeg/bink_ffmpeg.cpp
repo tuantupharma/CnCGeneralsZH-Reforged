@@ -13,6 +13,7 @@
 #include <windows.h>
 #include "Lib/Clock.h"
 #include <xaudio2.h>
+#include "MSS/MSS.h"	// AIL_ex_xaudio_faulted, shared with miles_xaudio2.cpp
 #else
 // Off Windows the movie's sound is a voice in C4's mix (mss_ex_pcm.h), not an audio engine of its own,
 // and its path is the engine's spelling ("Data\\Movies\\x.bik"), resolved as every file open is.
@@ -104,6 +105,37 @@ double frameDueSeconds(Movie *movie, unsigned int frameNumber)
 }
 
 #if defined(_WIN32)
+// The movie's engine and master.  Wine's xaudio2_9.dll faults inside these when the prefix has no
+// endpoint that opens (miles_xaudio2.cpp's openMasterGuarded, crash reports 4016 to 4025); the movie
+// then plays without sound.  What the engine had made is not safe to Release and is left alone.
+// One flag for the process, the game's audio and the movies alike (AIL_ex_xaudio_faulted): a fault
+// may leave xaudio2_9's own lock held, and the next XAudio2Create would hang where __except is no help.
+bool openEngineGuarded(Movie *movie)
+{
+	if (AIL_ex_xaudio_faulted()) {
+		return false;
+	}
+	__try {
+		if (FAILED(XAudio2Create(&movie->xaudio, 0, XAUDIO2_DEFAULT_PROCESSOR))) {
+			movie->xaudio = NULL;
+			return false;
+		}
+		if (FAILED(movie->xaudio->CreateMasteringVoice(&movie->master))) {
+			movie->master = NULL;
+			movie->xaudio->Release();
+			movie->xaudio = NULL;
+			return false;
+		}
+		return true;
+	}
+	__except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+		AIL_ex_set_xaudio_faulted();
+		movie->xaudio = NULL;
+		movie->master = NULL;
+		return false;
+	}
+}
+
 // A voice nothing has played.  BinkGoto takes a new one rather than flushing this one and feeding it
 // on: xaudio2_9.dll's resampler can carry its place in the flushed audio over as frame -1 of the next
 // buffer and read it as an unsigned index, gigabytes past the buffer (miles_xaudio2.cpp's freshVoice).
@@ -125,12 +157,7 @@ void openAudio(Movie *movie)
 		return;
 	}
 #if defined(_WIN32)
-	if (FAILED(XAudio2Create(&movie->xaudio, 0, XAUDIO2_DEFAULT_PROCESSOR))) {
-		return;
-	}
-	if (FAILED(movie->xaudio->CreateMasteringVoice(&movie->master))) {
-		movie->xaudio->Release();
-		movie->xaudio = NULL;
+	if (!openEngineGuarded(movie)) {
 		return;
 	}
 #endif
@@ -220,7 +247,11 @@ void queueAudioFrame(Movie *movie, AVFrame *frame)
 	memset(&buffer, 0, sizeof(buffer));
 	buffer.AudioBytes = (UINT32)stored.size();
 	buffer.pAudioData = &stored[0];
-	movie->voice->SubmitSourceBuffer(&buffer);
+	// Refused (past XAUDIO2_MAX_QUEUED_BUFFERS, or a voice gone with its endpoint), the chunk is not
+	// the voice's: kept, the pop above would free the oldest chunk while the mixer still reads it.
+	if (FAILED(movie->voice->SubmitSourceBuffer(&buffer))) {
+		movie->audioQueued.pop_back();
+	}
 }
 #endif
 
@@ -537,9 +568,32 @@ int __stdcall BinkCopyToBuffer(HBINK handle, void *dest, int destpitch, unsigned
 	}
 
 	const AVPixelFormat destinationFormat = pixelFormatForSurface(flags);
-	const int width = (int)movie->pub.Width;
-	const int height = (int)movie->pub.Height;
-	const int copyHeight = (int)destheight < height ? (int)destheight : height;
+	const int bytesPerPixel = av_get_bits_per_pixel(av_pix_fmt_desc_get(destinationFormat)) / 8;
+	if (bytesPerPixel <= 0 || destpitch <= 0 || desty >= destheight) {
+		return 0;
+	}
+
+	// Never a byte outside the destination it was handed: destheight rows of destpitch bytes, the
+	// copy starting destx pixels into row desty.  The frame is cropped at the right and the bottom
+	// to fit, never scaled.  swscale's packed RGB writers work in whole groups of 8 pixels and
+	// libswscale/x86/yuv2rgb.c lets the last group run on while it stays inside the stride, counted
+	// from the plane pointer: with destx past 0 that is past the row, and past the buffer on the last
+	// row, so then the width leaves the group room too.
+	const int roomPixels = destpitch / bytesPerPixel - (int)destx;
+	if (roomPixels <= 0) {
+		return 0;
+	}
+	const int frameWidth = (int)movie->pub.Width;
+	const int frameHeight = (int)movie->pub.Height;
+	int width = frameWidth < roomPixels ? frameWidth : roomPixels;
+	if (destx > 0 && ((width + 7) & ~7) > roomPixels) {
+		width = roomPixels & ~7;
+	}
+	const int roomRows = (int)(destheight - desty);
+	const int height = frameHeight < roomRows ? frameHeight : roomRows;
+	if (width <= 0 || height <= 0) {
+		return 0;
+	}
 
 	if (movie->scaler == NULL || movie->scaledFormat != destinationFormat ||
 		movie->scaledWidth != width || movie->scaledHeight != height) {
@@ -556,12 +610,11 @@ int __stdcall BinkCopyToBuffer(HBINK handle, void *dest, int destpitch, unsigned
 		return 0;
 	}
 
-	const int bytesPerPixel = av_get_bits_per_pixel(av_pix_fmt_desc_get(destinationFormat)) / 8;
 	unsigned char *destinationBase = (unsigned char *)dest + (size_t)desty * destpitch + (size_t)destx * bytesPerPixel;
 	uint8_t *destinationPlanes[4] = { destinationBase, NULL, NULL, NULL };
 	int destinationStrides[4] = { destpitch, 0, 0, 0 };
 
-	sws_scale(movie->scaler, movie->frame->data, movie->frame->linesize, 0, copyHeight,
+	sws_scale(movie->scaler, movie->frame->data, movie->frame->linesize, 0, height,
 		destinationPlanes, destinationStrides);
 	return 1;
 }

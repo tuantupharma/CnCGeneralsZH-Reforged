@@ -20,8 +20,8 @@
 // FILE: AudioMixPolicy.h
 // The arithmetic behind MilesAudioManager's battle mix, kept free of the engine so a test can hold
 // it: which playing sound gives way to a new one, how much louder a shot gets for the identical
-// shots folded into it, how deep a hill or a building stands in the line between the microphone and
-// a sound, and how fast the muffle that follows from it moves.  Nothing here reads or writes logic.
+// shots folded into it, and how a distance moved becomes a speed for the doppler.  The hill and
+// building occlusion left with source 600698247.  Nothing here reads or writes logic.
 
 #pragma once
 
@@ -47,6 +47,15 @@ inline float coalescedGain(int merged, float step, float ceiling)
 {
 	const float gain = 1.0f + step * (float)merged;
 	return gain < ceiling ? gain : ceiling;
+}
+
+/// What a distance moved over logicMs of the audio clock (wall-rate ticks) is multiplied by to give units
+/// a game second, the unit SpeedOfSound, DopplerFastSpeed and every locomotor speed are written in.  A
+/// tick carries gameSpeedPercent / 100 of a wall tick's game time, so the same unit covers twice the
+/// ground a wall second at 200 as at 100; per wall second its doppler bent twice as far.
+inline float perGameSecond(float logicMs, int gameSpeedPercent)
+{
+	return 1000.0f * 100.0f / (logicMs * (float)gameSpeedPercent);
 }
 
 }	// namespace AudioMixPolicy

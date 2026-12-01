@@ -34,11 +34,15 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
 #include "Platform/IsWindows9x.h"
 
+#include <algorithm>
+
 #include "Common/PlayerTemplate.h"
 #include "Common/BattleHonors.h"
 #include "Common/CustomMatchPreferences.h"
 #include "Common/GameSpyMiscPreferences.h"
 #include "Common/FileSystem.h"
+#include "Common/NameKeyGenerator.h"
+#include "Common/RandomMapGenerator.h"
 #include "GameClient/Mouse.h"
 #include "GameClient/GameText.h"
 #include "GameClient/WindowLayout.h"
@@ -48,11 +52,19 @@
 #include "GameClient/GadgetListBox.h"
 #include "GameClient/GadgetCheckBox.h"
 #include "GameClient/GadgetProgressBar.h"
+#include "GameClient/GadgetPushButton.h"
 #include "GameClient/GadgetStaticText.h"
 #include "GameClient/Display.h"
+#include "GameClient/DisplayString.h"
+#include "GameClient/DisplayStringManager.h"
+#include "GameClient/GameFont.h"
+#include "GameClient/Image.h"
+#include "GameClient/MapUtil.h"
+#include "GameClient/UIStyle.h"
 #include "GameClient/MessageBox.h"
 #include "GameNetwork/GameSpyOverlay.h"
 #include "GameNetwork/GameSpy/PeerDefs.h"
+#include "GameNetwork/GameSpy/StagingRoomGameInfo.h"
 #include "GameNetwork/GameSpy/PeerThread.h"
 #include "GameNetwork/GameSpy/PersistentStorageDefs.h"
 #include "GameNetwork/GameSpy/PersistentStorageThread.h"
@@ -61,6 +73,7 @@
 #include "GameNetwork/GameSpy/GSConfig.h"
 #include "GameNetwork/GameSpy/LobbyUtils.h"
 #include "GameNetwork/Online/OnlineQueues.h"
+#include "Lib/WideCharFns.h"
 
 #include "WWDownload/Registry.h"
 
@@ -98,48 +111,6 @@ static Bool raiseMessageBox = false;
 static Int lookAtPlayerID = 0;
 static std::string lookAtPlayerName;
 static UnsignedInt s_onlineInfoSerial = 0;		///< the looked-at player's card serial when the popup last drew
-
-
-static const char *rankNames[] = {
-	"Private",
-	"Corporal",
-	"Sergeant",
-	"Lieutenant",
-	"Captain",
-	"Major",
-	"Colonel",
-	"General",
-	"Brigadier",
-	"Commander",
-};
-
-
-static const Image* lookupRankImage(AsciiString side, Int rank)
-{
-	if (side.isEmpty())
-		return TheMappedImageCollection->findImageByName("NewPlayer");
-
-	if (rank < 0 || rank >= MAX_RANKS)
-		return NULL;
-
-	// dirty hack rather than try to get artists to follow a naming convention
-	if (side == "USA")
-		side = "_USA";
-	else if (side == "China")
-		side = "_China";
-	else if (side == "GLA")
-		side = "_GLA";
-	else if (side == "Random")
-		side = "Elite";
-
-	AsciiString fullImageName;
-	fullImageName.format("Rank_%s%s", rankNames[rank], side.str());
-	if(strcmp(fullImageName.str(),"Rank_PrivateElite") == 0)
-		fullImageName = "Rank";//_Private_Elite";
-	const Image *img = TheMappedImageCollection->findImageByName(fullImageName);
-	DEBUG_ASSERTCRASH( img, ("Could not load rank image: %s", fullImageName.str()));
-	return img;
-}
 
 
 static Int getTotalDisconnectsFromFile(Int playerID)
@@ -814,9 +785,8 @@ static GameWindow* findWindow(GameWindow *parent, AsciiString baseWindow, AsciiS
 {
 	AsciiString fullPath;
 	fullPath.format("%s:%s", baseWindow.str(), gadgetName.str());
-	GameWindow *res = TheWindowManager->winGetWindowFromId(parent, NAMEKEY(fullPath));
-	DEBUG_ASSERTLOG(res, ("Cannot find window %s\n", fullPath.str()));
-	return res;
+	// a layout without one (the hub has no statistics) is no fault: every caller checks for NULL
+	return TheWindowManager->winGetWindowFromId(parent, NAMEKEY(fullPath));
 }
 
 void PopulatePlayerInfoWindows( AsciiString parentWindowName )
@@ -826,6 +796,9 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 	{
 		lookupID = lookAtPlayerID;
 		if (lookAtPlayerID <= 0 || !parent)
+			return;
+		// -online keeps EA's statistics hidden: the card draws itself (layOutCard)
+		if (OnlineIsEnabled())
 			return;
 	}
 
@@ -880,7 +853,7 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 			localeID.format("WOL:Locale%2.2d", stats.locale);
 		// -online keeps no locale ("from Unknown" for everybody): the nick alone
 		if (OnlineIsEnabled())
-			uStr.format(u"%hs", parentWindowName == "PopupPlayerInfo.wnd" ? lookAtPlayerName.c_str() : TheGameSpyInfo->getLocalName().str());
+			uStr.format(u"%hs", TheGameSpyInfo->getLocalName().str());
 		else
 			uStr.format(TheGameText->fetch("GUI:PlayerStatistics"), lookAtPlayerName.c_str(), TheGameText->fetch(localeID).str());
 		GadgetStaticTextSetText(win, uStr);
@@ -1073,7 +1046,7 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 		if (rankPoints == 0 || pPlayerTemplate == NULL)
 			win->winSetEnabledImage(0, TheMappedImageCollection->findImageByName("NewPlayer"));
 		else
-			win->winSetEnabledImage(0, lookupRankImage(pPlayerTemplate->getBaseSide(), currentRank));
+			win->winSetEnabledImage(0, UIStyle::rankImage(pPlayerTemplate->getBaseSide(), currentRank));
 //x		win->setTooltipText(rankStr);  //ex: Corporal
 	}
 
@@ -1113,13 +1086,12 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 		populateBattleHonors(stats, stats.battleHonors,stats.gamesInRowWithLastGeneral,stats.lastGeneral,stats.challengeMedals, win);
 	}
 
-	// -online: the site's numbers over EA's.  The rank line says tier, rating and ladder place instead
-	// of EA's rank-point title, and the record is the site's.
+	// -online, on the hub and Quick Match: the site's numbers over EA's.  The rank line says tier and
+	// rating instead of EA's rank-point title, and the record is the site's.
 	if (OnlineIsEnabled())
 	{
-		AsciiString nick = (parentWindowName == "PopupPlayerInfo.wnd") ? AsciiString(lookAtPlayerName.c_str()) : TheGameSpyInfo->getLocalName();
 		OnlinePlayerInfo card;
-		if (OnlineGetPlayerInfo(nick, card))
+		if (OnlineGetPlayerInfo(TheGameSpyInfo->getLocalName(), card))
 		{
 			if (card.hasStats && card.wins >= 0 && card.losses >= 0)
 			{
@@ -1145,22 +1117,9 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 					GadgetStaticTextSetText(win, uStr);
 				}
 			}
-			const Bool isPopup = parentWindowName == "PopupPlayerInfo.wnd";
 			UnicodeString rating = OnlineRatingText(card);
-			if (!isPopup)
-			{
-				// the hub's and Quick Match's rank box holds about a dozen letters: tier and rating only
-				if (card.hasRating && card.tier.isNotEmpty())
-					rating.format(u"%ls %d", OnlineTierName(card.tier).str(), card.rating);
-			}
-			else if (card.rank > 0)
-			{
-				UnicodeString place;
-				place.format(TheGameText->fetch("GUI:OnlineLadderPlace"), card.rank);
-				if (!rating.isEmpty())
-					rating.concat(u", ");
-				rating.concat(place);
-			}
+			if (card.hasRating && card.tier.isNotEmpty())
+				rating.format(u"%ls %d", OnlineTierName(card.tier).str(), card.rating);
 			if (card.notOnline)
 				rating = TheGameText->fetch("GUI:OnlinePlayerNotOnline");
 			if (!rating.isEmpty() && (win = findWindow(NULL, parentWindowName, "StaticTextRank")) != NULL)
@@ -1331,8 +1290,888 @@ void HandlePersistentStorageResponses( void )
 }
 
 //-------------------------------------------------------------------------------------------------
+// -online: the player card (the wrapper's experiments/proofs/2026-11-24/screens/online-self/
+// README-online-self.md, "Player card").  The master hides EA's statistics and keeps the card, Close,
+// Profile and two tabs; the glass and frame A, the head, the open tab's figures, its two army boxes and
+// its last five matches are drawn here over PopupParentOld, on the card's 1240x900 as online_layout.py
+// authors it, scaled with the fitted window as its buttons are.  While the history waits the card
+// closes under the figures, 410 high.  fitText measures with display strings of its own, so the words
+// are laid out once per change into a list the draw only replays.
+//-------------------------------------------------------------------------------------------------
+enum CardTab { CARD_TAB_QUICK_MATCH, CARD_TAB_AI, CARD_TAB_COUNT };
+static const OnlineHistoryMode CARD_HISTORY[ CARD_TAB_COUNT ] = { ONLINE_HISTORY_QM, ONLINE_HISTORY_AI };
+static const char *const CARD_TAB_WINDOW[ CARD_TAB_COUNT ] = { "PopupPlayerInfo.wnd:TabQuickMatch", "PopupPlayerInfo.wnd:TabAI" };
+static const Real CARD_WIDTH = 1240.0f;		///< online_layout.py CARD
+static const Real CARD_HEIGHT = 900.0f;
+static const Real CARD_HEIGHT_WAITING = 410.0f;
+enum { CARD_ARMY_ROWS = 4, CARD_LAST_ROWS = 5 };
+enum { CARD_FILL, CARD_OPEN, CARD_LIT };	///< a CardBox's kind
+
+static GameWindow *s_cardTabs[ CARD_TAB_COUNT ];
+static NameKeyType s_cardTabIDs[ CARD_TAB_COUNT ] = { NAMEKEY_INVALID, NAMEKEY_INVALID };
+static Int s_cardTab = CARD_TAB_AI;
+static Bool s_historyAsked[ CARD_TAB_COUNT ];
+static Int s_historyState[ CARD_TAB_COUNT ];		///< OnlineLadderState as last copied, -1 before
+static UnsignedInt s_historySerial[ CARD_TAB_COUNT ];	///< OnlineGetHistorySerial as last copied, 0 before
+static OnlineHistory s_history[ CARD_TAB_COUNT ];
+static GameWinDrawFunc s_cardWindowDraw = NULL;	///< PopupParentOld's own: GROUND under FRAME
+static Bool s_cardDirty = TRUE;
+static Int s_cardLaidWidth = 0;
+static Real s_cardScale = 1.0f;
+static Int s_cardFullTop = -1;			///< the card's top and height as the master loaded them, -1 before
+static Int s_cardFullHeight = 0;
+static GameWindow *s_addFriend = NULL;	///< ADD FRIEND left of Profile (package F4), made in code
+static Int s_addFriendState = -1;				///< what it shows: AddFriendState, -1 before
+enum AddFriendState { ADD_FRIEND_HIDDEN, ADD_FRIEND_OFFER, ADD_FRIEND_SENT };
+static GameWindow *s_inviteParty = NULL;	///< INVITE TO PARTY left of ADD FRIEND (Team vs AI), made in code
+static Int s_invitePartyState = -1;
+static Int s_invitePartyFriend = 0;					///< his account id when he is our friend, for an older server's invite{to}
+static UnsignedInt s_invitePartyError = 0;	///< OnlinePeekFriendError's serial when the invite went
+enum InvitePartyState { INVITE_PARTY_HIDDEN, INVITE_PARTY_OFFER, INVITE_PARTY_FULL, INVITE_PARTY_SENT };
+
+struct CardWords { DisplayString *words; Int x, y; Color color; Bool tracked; };
+struct CardPicture { const Image *image; Int x, y, size; };
+struct CardBox { Int x, y, width, height; Color color; Int kind; };
+static std::vector<DisplayString *> s_cardStrings;		///< kept from one layout to the next, freed at shutdown
+static std::vector<CardWords> s_cardWords;			///< relative to the card's top left, in pixels
+static std::vector<CardPicture> s_cardPictures;
+static std::vector<CardBox> s_cardBoxes;
+/// his zerohour.gg badges after the nick in the head, relative to the card's top left; size 0 for none
+static AsciiString s_cardBadgeNick;
+static Int s_cardBadgeX = 0, s_cardBadgeMiddle = 0, s_cardBadgeSize = 0;
+
+/// a length on the card as authored at 1080, in the window's pixels
+static Int at( Real at1080 )
+{
+	return REAL_TO_INT( at1080 * s_cardScale + 0.5f );
+}
+
+static void cardBox( Int x, Int y, Int width, Int height, Color color, Int kind = CARD_FILL )
+{
+	const CardBox box = { x, y, width, height, color, kind };
+	s_cardBoxes.push_back( box );
+}
+
+static void cardPicture( const Image *image, Int x, Int y, Int size )
+{
+	if( image == NULL )
+		return;
+	const CardPicture picture = { image, x, y, size };
+	s_cardPictures.push_back( picture );
+}
+
+/// words from x (ending at x when right), centred on the band from top, height tall; their width
+static Int cardWords( const UnicodeString &text, GameFont *font, Int x, Int top, Int height, Color color, Bool right = FALSE )
+{
+	if( text.isEmpty() || font == NULL )
+		return 0;
+	if( s_cardWords.size() == s_cardStrings.size() )
+		s_cardStrings.push_back( TheDisplayStringManager->newDisplayString() );
+	DisplayString *words = s_cardStrings[ s_cardWords.size() ];
+	words->setFont( font );
+	words->setText( text );
+	Int width, textHeight;
+	words->getSize( &width, &textHeight );
+	const CardWords put = { words, right ? x - width : x, top + ( height - textHeight ) / 2, color, FALSE };
+	s_cardWords.push_back( put );
+	return width;
+}
+
+/// tracked 14 px bold capitals (labels and heads) from x (ending at x when right), centred on the band
+static Int cardCaps( const UnicodeString &text, Int x, Int top, Int height, Color color, Bool right = FALSE )
+{
+	GameFont *font = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	const size_t index = s_cardWords.size();
+	if( cardWords( text, font, x, top, height, color ) == 0 )
+		return 0;
+	const Int width = UIStyle::trackedWidth( text, font, UIStyle::MENU_LABEL_TRACKING );
+	s_cardWords[ index ].tracked = TRUE;
+	s_cardWords[ index ].x = right ? x - width : x;
+	return width;
+}
+
+/// a label key's capitals as cardCaps draws them, its _Short form when the whole is wider than room
+static UnicodeString capsFit( const char *key, Int room )
+{
+	GameFont *font = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	const UnicodeString whole = UIStyle::capitals( TheGameText->fetch( key ) );
+	if( UIStyle::trackedWidth( whole, font, UIStyle::MENU_LABEL_TRACKING ) <= room )
+		return whole;
+	AsciiString shortKey = key;
+	shortKey.concat( "_Short" );
+	return UIStyle::hasText( shortKey.str() ) ? UIStyle::capitals( TheGameText->fetch( shortKey ) ) : whole;
+}
+
+/// a track on the card: a faint white channel, its share a lit EDGE line
+static void cardTrack( Int x, Int y, Int width, Int height, Real fraction )
+{
+	cardBox( x, y, width, height, GameMakeColor( 255, 255, 255, 24 ) );
+	const Int filled = REAL_TO_INT( width * max( 0.0f, min( 1.0f, fraction ) ) + 0.5f );
+	if( filled > 0 )
+		cardBox( x, y, max( 2, filled ), height, UIStyle::EDGE, CARD_LIT );
+}
+
+/// a key the strings may not have yet: its words, else the English
+static UnicodeString cardWord( const char *key, const WideChar *english )
+{
+	Bool exists = FALSE;
+	const UnicodeString word = TheGameText->fetch( key, &exists );
+	return exists ? word : UnicodeString( english );
+}
+
+static const PlayerTemplate *armyTemplate( const AsciiString &army )
+{
+	if( army.isEmpty() || ThePlayerTemplateStore == NULL )
+		return NULL;
+	return ThePlayerTemplateStore->findPlayerTemplate( TheNameKeyGenerator->nameToKey( army ) );
+}
+
+/// an army as the card names it ("China Tank"); EA's own name where the strings have no short one
+static UnicodeString armyName( const AsciiString &army, const PlayerTemplate *found )
+{
+	static const struct { const char *army; const char *key; } NAMES[] =
+	{
+		{ "FactionAmerica", "GUI:USA" },
+		{ "FactionAmericaSuperWeaponGeneral", "GUI:OnlineCardArmyUsaSuper" },
+		{ "FactionAmericaLaserGeneral", "GUI:OnlineCardArmyUsaLaser" },
+		{ "FactionAmericaAirForceGeneral", "GUI:OnlineCardArmyUsaAir" },
+		{ "FactionChina", "GUI:China" },
+		{ "FactionChinaTankGeneral", "GUI:OnlineCardArmyChinaTank" },
+		{ "FactionChinaInfantryGeneral", "GUI:OnlineCardArmyChinaInf" },
+		{ "FactionChinaNukeGeneral", "GUI:OnlineCardArmyChinaNuke" },
+		{ "FactionGLA", "GUI:GLA" },
+		{ "FactionGLAToxinGeneral", "GUI:OnlineCardArmyGlaToxin" },
+		{ "FactionGLADemolitionGeneral", "GUI:OnlineCardArmyGlaDemo" },
+		{ "FactionGLAStealthGeneral", "GUI:OnlineCardArmyGlaStealth" },
+	};
+	for( Int each = 0; each < (Int)ARRAY_SIZE( NAMES ); each++ )
+	{
+		if( army.compareNoCase( NAMES[ each ].army ) != 0 )
+			continue;
+		Bool exists = FALSE;
+		const UnicodeString name = TheGameText->fetch( NAMES[ each ].key, &exists );
+		if( exists )
+			return name;
+		break;
+	}
+	if( found )
+		return found->getDisplayName();
+	UnicodeString name;
+	name.translate( army );
+	return name;
+}
+
+/// a history row's map: a generated one by the shipped map it was built from, else as the row has it
+static UnicodeString historyMapName( const AsciiString &map )
+{
+	AsciiString shipped;
+	if( generatedMapTemplate( map, shipped ) && TheMapCache )
+	{
+		const MapMetaData *found = TheMapCache->findMap( shipped );
+		if( found && !found->m_displayName.isEmpty() )
+			return found->m_displayName;
+	}
+	// another generator version's name reads back to nothing
+	if( map.startsWithNoCase( "rmg_" ) )
+		return TheGameText->fetch( "GUI:Random" );
+	UnicodeString name;
+	name.translate( map );
+	return name;
+}
+
+static Bool moreGames( const OnlineHistoryArmy &a, const OnlineHistoryArmy &b )
+{
+	return a.games > b.games;
+}
+
+/// the armies played most, most first, four at most
+static std::vector<OnlineHistoryArmy> topArmies( std::vector<OnlineHistoryArmy> armies )
+{
+	std::stable_sort( armies.begin(), armies.end(), moreGames );
+	if( armies.size() > CARD_ARMY_ROWS )
+		armies.resize( CARD_ARMY_ROWS );
+	return armies;
+}
+
+/// the side of the army he played most, Quick Match's before the AI's; empty, a random army's
+/// portrait, until a history says
+static AsciiString cardSide( void )
+{
+	for( Int tab = 0; tab < CARD_TAB_COUNT; tab++ )
+	{
+		const std::vector<OnlineHistoryArmy> most = topArmies( s_history[ tab ].byArmy );
+		const PlayerTemplate *army = most.empty() ? NULL : armyTemplate( most[ 0 ].army );
+		if( army )
+			return army->getBaseSide();
+	}
+	return AsciiString::TheEmptyString;
+}
+
+/** Where he is: the staging room this machine sits in with him, else the chat room it shows him in,
+	* with the server's name when the welcome gave one; else only that he is online.  keep is the room's
+	* and the server's names, kept whole when the line is fitted. */
+static UnicodeString cardWhere( const AsciiString &nick, const OnlinePlayerInfo &card, UnicodeString &keep )
+{
+	UnicodeString room;
+	keep.clear();
+	if( card.notOnline )
+		return TheGameText->fetch( "GUI:OnlinePlayerNotOnline" );
+	if( TheGameSpyGame && TheGameSpyGame->isInGame() )
+	{
+		for( Int i = 0; i < MAX_SLOTS && room.isEmpty(); ++i )
+		{
+			GameSpyGameSlot *slot = TheGameSpyGame->getGameSpySlot( i );
+			AsciiString seated;
+			if( slot && slot->isHuman() )
+				seated.translate( slot->getName() );
+			if( seated.isNotEmpty() && seated.compareNoCase( nick ) == 0 )
+				room = TheGameSpyGame->getGameName();
+		}
+	}
+	if( room.isEmpty() && TheGameSpyInfo && TheGameSpyInfo->getCurrentGroupRoom() != 0 )
+	{
+		PlayerInfoMap *players = TheGameSpyInfo->getPlayerInfoMap();
+		GroupRoomMap *rooms = TheGameSpyInfo->getGroupRoomList();
+		if( players && rooms && players->find( nick ) != players->end() )
+		{
+			GroupRoomMap::const_iterator it = rooms->find( TheGameSpyInfo->getCurrentGroupRoom() );
+			if( it != rooms->end() )
+			{
+				room = it->second.m_translatedName;
+				if( room.isEmpty() )
+					room.translate( it->second.m_name );
+			}
+		}
+	}
+	if( room.isEmpty() )
+		return TheGameText->fetch( "GUI:OnlineLoginOnlineNow" );
+	keep = room;
+	UnicodeString where;
+	AsciiString serverName, city;
+	Int serverPing = -1;
+	if( OnlineGetServerInfo( serverName, city, serverPing ) && serverName.isNotEmpty() )
+	{
+		WideChar server[ 64 ];		// the site writes it in UTF-8
+		WideCharFromUtf8( serverName.str(), server, ARRAY_SIZE( server ) );
+		where.format( TheGameText->fetch( "GUI:OnlineCardInRoom" ), room.str(), server );
+		keep.concat( u" " );
+		keep.concat( server );
+	}
+	else
+		where.format( TheGameText->fetch( "GUI:OnlineLobbyInRoom" ), room.str() );
+	return where;
+}
+
+/** His page on the site: /player/<nick> beside the account page the welcome named (the register page
+	* without one), under the same locale prefix.  Empty when the welcome named neither. */
+static AsciiString profileUrl( const AsciiString &nick )
+{
+	AsciiString page = OnlineGetAccountUrl();
+	if( page.isEmpty() )
+		page = OnlineGetRegisterUrl();
+	const char *scheme = strstr( page.str(), "://" );
+	if( nick.isEmpty() || scheme == NULL )
+		return AsciiString::TheEmptyString;
+	const size_t hostStart = ( scheme - page.str() ) + 3;
+	std::string url( page.str(), strcspn( page.str(), "?#" ) );
+	while( url.size() > hostStart && url[ url.size() - 1 ] == '/' )
+		url.erase( url.size() - 1 );
+	if( url.find( '/', hostStart ) == std::string::npos )
+		url += '/';
+	else
+		url.erase( url.rfind( '/' ) + 1 );
+	url += "player/";
+	static const char HEX[] = "0123456789ABCDEF";
+	for( const char *c = nick.str(); *c; ++c )
+	{
+		const UnsignedByte byte = (UnsignedByte)*c;
+		if( isalnum( byte ) || byte == '-' || byte == '.' || byte == '_' || byte == '~' )
+			url += (char)byte;
+		else
+		{
+			url += '%';
+			url += HEX[ byte >> 4 ];
+			url += HEX[ byte & 15 ];
+		}
+	}
+	return AsciiString( url.c_str() );
+}
+
+/// a rating at the head's right: its label in capitals over the figure at 40 and the tier MUTED, their
+/// left edge shared and the widest ending at right, the tier's portrait 60 square 16 before them; returns
+/// the portrait's left edge
+static Int ratingSummary( UIStyle::RatingTier tier, const AsciiString &side, const char *label, const UnicodeString &value, Int right )
+{
+	GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
+	GameFont *figure = UIStyle::menuFont( UIStyle::MENU_TEXT_TITLE );
+	const size_t first = s_cardWords.size();
+	const Int labelWidth = cardCaps( UIStyle::capitals( TheGameText->fetch( label ) ), 0, at( 26 ), at( 18 ), UIStyle::MUTED );
+	const Int valueWidth = cardWords( value, figure, 0, at( 46 ), at( 48 ), UIStyle::INK );
+	const Int tierWidth = cardWords( OnlineTierName( AsciiString( UIStyle::tierKey( tier ) ) ), body, 0, at( 94 ), at( 26 ), UIStyle::MUTED );
+	const Int left = right - max( max( labelWidth, valueWidth ), tierWidth ) - at( 2 );
+	for( size_t each = first; each < s_cardWords.size(); each++ )
+		s_cardWords[ each ].x += left;
+	const Int portrait = left - at( 76 );
+	cardPicture( UIStyle::tierImage( tier, side ), portrait, at( 40 ), at( 60 ) );
+	return portrait;
+}
+
+/** The card's height: the master's, or 410 of its 900 while the history waits, centred where the master
+	* stands it; the keys keep their place over its foot. */
+static void fitCard( Bool compact )
+{
+	GameWindow *card = TheWindowManager->winGetWindowFromId( parent, TheNameKeyGenerator->nameToKey( "PopupPlayerInfo.wnd:PopupParentOld" ) );
+	if( parent == NULL || card == NULL )
+		return;
+	Int x, y, width, height;
+	parent->winGetPosition( &x, &y );
+	parent->winGetSize( &width, &height );
+	if( s_cardFullTop < 0 )
+	{
+		s_cardFullTop = y;
+		s_cardFullHeight = height;
+	}
+	const Int wanted = compact ? REAL_TO_INT( s_cardFullHeight * CARD_HEIGHT_WAITING / CARD_HEIGHT + 0.5f ) : s_cardFullHeight;
+	if( wanted == height )
+		return;
+	parent->winSetPosition( x, s_cardFullTop + ( s_cardFullHeight - wanted ) / 2 );
+	parent->winSetSize( width, wanted );
+	card->winSetSize( width, wanted );
+	GameWindow *keys[] = { buttonClose, buttonBuddies, s_addFriend, s_inviteParty };
+	for( Int each = 0; each < (Int)ARRAY_SIZE( keys ); each++ )
+	{
+		if( keys[ each ] == NULL )
+			continue;
+		Int keyX, keyY;
+		keys[ each ]->winGetPosition( &keyX, &keyY );
+		keys[ each ]->winSetPosition( keyX, keyY + wanted - height );
+	}
+}
+
+static UnicodeString winsAndLosses( Int wins, Int games )
+{
+	UnicodeString text;
+	if( wins >= 0 && games >= 0 )
+		text.format( u"%d\x2013%d", wins, max( 0, games - wins ) );
+	return text;
+}
+
+static void layOutCard( Int width )
+{
+	s_cardDirty = FALSE;
+	s_cardLaidWidth = width;
+	s_cardScale = width / CARD_WIDTH;
+	s_cardWords.clear();
+	s_cardPictures.clear();
+	s_cardBoxes.clear();
+	s_cardBadgeSize = 0;
+
+	const AsciiString nick( lookAtPlayerName.c_str() );
+	OnlinePlayerInfo card;
+	OnlineGetPlayerInfo( nick, card );
+	const Bool ai = s_cardTab == CARD_TAB_AI;
+	const OnlineHistory &history = s_history[ s_cardTab ];
+	const AsciiString side = cardSide();
+	const UnicodeString none( u"\x2013" );		// an en dash for a number nobody sent
+	GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
+	GameFont *strong = UIStyle::menuFont( UIStyle::MENU_TEXT_TITLE, TRUE );
+	GameFont *figure = UIStyle::menuFont( UIStyle::MENU_TEXT_TITLE );
+	GameFont *rowFigure = UIStyle::menuFont( UIStyle::MENU_TEXT_ROW_FIGURE );
+	const UIStyle::RatingTier ladderTier = UIStyle::playerTier( card );
+	const UIStyle::RatingTier aiTier = UIStyle::aiRatingTier( card.aiRating, card.hasAIRating ? card.aiGames : -1 );
+	const Int x0 = at( 28 ), x1 = at( CARD_WIDTH - 28.0f );
+
+	// while the history waits the card closes under the figures; its foot, the faint rule and the hint
+	fitCard( !history.arrived );
+	Int cardWidth = width;
+	Int height = REAL_TO_INT( ( history.arrived ? CARD_HEIGHT : CARD_HEIGHT_WAITING ) * s_cardScale + 0.5f );
+	if( parent )
+		parent->winGetSize( &cardWidth, &height );
+	cardBox( x0, height - at( 84 ), x1 - x0, 1, UIStyle::withAlpha( UIStyle::FRAME, 110 ) );
+	cardWords( TheGameText->fetch( "GUI:OnlineCardEsc" ), UIStyle::menuFont( UIStyle::MENU_TEXT_HINT ), x0, height - at( 68 ), at( 48 ),
+		UIStyle::MUTED );
+
+	// the head: the portrait of his ladder tier, the nick at 40, where he is, both ratings at the right
+	// and the lit rule closing it.  An unranked player has EA's new player's portrait here.
+	const Image *portrait = UIStyle::tierImage( ladderTier, side );
+	if( portrait == NULL )
+		portrait = TheMappedImageCollection->findImageByName( "NewPlayer" );
+	cardBox( x0 - 1, at( 24 ) - 1, at( 96 ) + 2, at( 96 ) + 2, UIStyle::withAlpha( UIStyle::FRAME, 220 ), CARD_OPEN );
+	cardPicture( portrait, x0, at( 24 ), at( 96 ) );
+	const Int aiLeft = ratingSummary( aiTier, side, "GUI:OnlineAIRatingLabel", card.hasAIRating ? UIStyle::eloText( card.aiRating ) : none, x1 );
+	const Int ratingsLeft = ratingSummary( ladderTier, side, "GUI:OnlineLadderRatingLabel",
+		card.hasRating ? UIStyle::ladderText( card.shown(), card.hasElo ) : none, aiLeft - at( 40 ) );
+	UnicodeString shown;
+	shown.translate( nick );
+	const Int nickLeft = x0 + at( 120 );
+	// his badges right after the nick, as tall as its letters; the nick gives way to them, never they to it
+	const Int badgeSize = strong ? TheWindowManager->winFontHeight( strong ) : at( 30 );
+	const Int badgeGap = at( 12 );
+	const Int badges = UIStyle::badgesWidth( nick, badgeSize );
+	Int nickRoom = ratingsLeft - at( 24 ) - nickLeft;
+	if( badges > 0 && nickRoom - badges - badgeGap >= at( 120 ) )
+		nickRoom -= badges + badgeGap;
+	const Int nickWidth = cardWords( UIStyle::fitName( shown, strong, nickRoom ), strong, nickLeft, at( 26 ), at( 50 ), UIStyle::INK );
+	if( badges > 0 && nickLeft + nickWidth + badgeGap + badges <= ratingsLeft - at( 24 ) )
+	{
+		s_cardBadgeNick = nick;
+		s_cardBadgeX = nickLeft + nickWidth + badgeGap;
+		s_cardBadgeMiddle = at( 26 ) + at( 50 ) / 2;
+		s_cardBadgeSize = badgeSize;
+	}
+	UnicodeString room;
+	const UnicodeString where = cardWhere( nick, card, room );
+	Int whereLeft = nickLeft;
+	const Image *light = card.notOnline ? NULL : UIStyle::pingImage( card.ping );
+	if( light )
+	{
+		cardPicture( light, whereLeft, at( 89 ), at( 16 ) );
+		whereLeft += at( 26 );
+	}
+	cardWords( UIStyle::fitText( where, body, ratingsLeft - at( 24 ) - whereLeft, UnicodeString::TheEmptyString, room ), body,
+		whereLeft, at( 82 ), at( 30 ), UIStyle::MUTED );
+	cardBox( at( 2 ), at( 144 ), width - at( 4 ), max( 1, at( 2 ) ), UIStyle::FRAME, CARD_LIT );
+
+	// the tab's figures: the rating with its tier, then games with the record and the win rate, with the
+	// ladder place before them on Quick Match (vs AI has three: each match plays the speed its player picked)
+	Int wins = -1;
+	Int games = -1;
+	if( ai && card.hasAIRating )
+	{
+		wins = card.aiWins;
+		games = card.aiGames;
+	}
+	else if( !ai && card.hasStats && card.wins >= 0 && card.losses >= 0 )
+	{
+		wins = card.wins;
+		games = card.games >= 0 ? card.games : card.wins + card.losses;
+	}
+	else if( history.arrived )
+	{
+		wins = history.wins;
+		games = history.games;
+	}
+	UnicodeString label[ 4 ], value[ 4 ], under[ 4 ];
+	const Int gamesAt = ai ? 1 : 2;
+	const Int figures = ai ? 3 : 4;
+	label[ 0 ] = TheGameText->fetch( ai ? "GUI:OnlineAIRatingLabel" : "GUI:OnlineLadderRatingLabel" );
+	if( ai ? card.hasAIRating : card.hasRating )
+		value[ 0 ] = ai ? UIStyle::eloText( card.aiRating ) : UIStyle::ladderText( card.shown(), card.hasElo );
+	else
+		value[ 0 ] = none;
+	under[ 0 ] = OnlineTierName( AsciiString( UIStyle::tierKey( ai ? aiTier : ladderTier ) ) );
+	label[ gamesAt ] = TheGameText->fetch( "GUI:OnlineGamesLabel" );
+	if( games >= 0 )
+		value[ gamesAt ].format( u"%d", games );
+	else
+		value[ gamesAt ] = none;
+	under[ gamesAt ] = winsAndLosses( wins, games );
+	label[ gamesAt + 1 ] = TheGameText->fetch( "GUI:OnlineWinRateLabel" );
+	value[ gamesAt + 1 ] = games > 0 ? UIStyle::percentText( UIStyle::percent( wins, games ) ) : none;
+	if( !ai )
+	{
+		label[ 1 ] = TheGameText->fetch( "GUI:OnlinePlaceLabel" );
+		if( card.rank > 0 )
+			value[ 1 ].format( TheGameText->fetch( "GUI:OnlinePlaceValue" ), card.rank );
+		else
+			value[ 1 ] = none;
+	}
+	// across the card, each its label, its figure at 40 and the tier or record after it; the win rate
+	// a track after its figure
+	const Int column = ( x1 - x0 ) / figures;
+	for( Int each = 0; each < figures; each++ )
+	{
+		const Int left = x0 + each * column;
+		const Int room = column - at( 24 );
+		cardCaps( UIStyle::fitText( UIStyle::capitals( label[ each ] ), UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE ), room ), left,
+			at( 218 ), at( 18 ), UIStyle::MUTED );
+		const Int valueWidth = cardWords( UIStyle::fitText( value[ each ], figure, room ), figure, left, at( 238 ), at( 48 ), UIStyle::INK );
+		if( each == gamesAt + 1 )
+		{
+			const Int trackLeft = left + valueWidth + at( 18 );
+			if( left + room > trackLeft )
+				cardTrack( trackLeft, at( 266 ), left + room - trackLeft, at( 5 ), games > 0 ? (Real)wins / games : 0.0f );
+		}
+		else if( !under[ each ].isEmpty() )
+		{
+			const Int underLeft = left + valueWidth + at( 14 );
+			cardWords( UIStyle::fitText( under[ each ], body, left + room - underLeft ), body, underLeft, at( 254 ), at( 28 ), UIStyle::MUTED );
+		}
+	}
+
+	// the history: a line while it is on its way or when the server has none to give
+	if( !history.arrived )
+	{
+		const UnicodeString line = s_historyState[ s_cardTab ] == ONLINE_LADDER_WAITING
+			? TheGameText->fetch( "GUI:FetchingPlayerInfo" )
+			: cardWord( "GUI:OnlineCardUnavailable", u"Match history is not available right now." );
+		cardWords( UIStyle::fitText( line, body, x1 - x0 ), body, x0, at( 300 ), at( 30 ), UIStyle::MUTED );
+		return;
+	}
+
+	// two boxes: the win rate by his own army and by the computer's or the opponent's, four rows each
+	const char *const boxHeading[ 2 ] = { "GUI:OnlineCardByOwn", ai ? "GUI:OnlineCardByAI" : "GUI:OnlineCardByOpp" };
+	const std::vector<OnlineHistoryArmy> boxArmies[ 2 ] = { topArmies( history.byArmy ), topArmies( history.byOpponentArmy ) };
+	const Int boxWidth = ( x1 - x0 - at( 24 ) ) / 2;
+	for( Int box = 0; box < 2; box++ )
+	{
+		const Int left = box == 0 ? x0 : x1 - boxWidth;
+		const Int right = left + boxWidth;
+		cardBox( left, at( 304 ), boxWidth, at( 512 ) - at( 304 ), UIStyle::withAlpha( UIStyle::FRAME, 200 ), CARD_OPEN );
+		cardCaps( capsFit( boxHeading[ box ], boxWidth - at( 328 ) ), left + at( 18 ), at( 318 ), at( 18 ), UIStyle::ACTIVE );
+		cardCaps( capsFit( "GUI:OnlineGamesLabel", at( 68 ) ), right - at( 232 ), at( 318 ), at( 18 ), UIStyle::MUTED, TRUE );
+		cardCaps( capsFit( "GUI:OnlineWinRateLabel", at( 182 ) ), right - at( 18 ), at( 318 ), at( 18 ), UIStyle::MUTED, TRUE );
+		for( size_t row = 0; row < boxArmies[ box ].size(); row++ )
+		{
+			const OnlineHistoryArmy &army = boxArmies[ box ][ row ];
+			const PlayerTemplate *found = armyTemplate( army.army );
+			const Int top = at( 348.0f + 38.0f * row );
+			const Int height = at( 348.0f + 38.0f * ( row + 1 ) ) - top;
+			if( found )
+				cardPicture( found->getGeneralImage(), left + at( 18 ), top + ( height - at( 28 ) ) / 2, at( 28 ) );
+			cardWords( UIStyle::fitText( armyName( army.army, found ), body, right - at( 300 ) - left - at( 58 ) ), body, left + at( 58 ), top,
+				height, UIStyle::INK );
+			UnicodeString count;
+			count.format( u"%d", army.games );
+			cardWords( count, body, right - at( 232 ), top, height, UIStyle::MUTED, TRUE );
+			cardTrack( right - at( 200 ), top + ( height - at( 5 ) ) / 2, at( 110 ), at( 5 ), army.games > 0 ? (Real)army.wins / army.games : 0.0f );
+			cardWords( UIStyle::percentText( UIStyle::percent( army.wins, army.games ) ), body, right - at( 18 ), top, height, UIStyle::INK, TRUE );
+		}
+	}
+
+	// the last five: result, map, both armies' logos, the computer's rating or the opponent with his,
+	// length and change
+	cardCaps( capsFit( ai ? "GUI:OnlineCardLastAI" : "GUI:OnlineCardLastQM", x1 - x0 ), x0, at( 532 ), at( 18 ), UIStyle::ACTIVE );
+	const Int headTop = at( 560 );
+	const Int headHeight = at( 18 );
+	cardCaps( capsFit( "GUI:OnlineMapLabel", at( 250 ) ), x0 + at( 130 ), headTop, headHeight, UIStyle::MUTED );
+	cardCaps( capsFit( "GUI:HudArmies", at( 160 ) ), x0 + at( 400 ), headTop, headHeight, UIStyle::MUTED );
+	if( ai )
+		cardCaps( capsFit( "GUI:OnlineCardColAI", at( 270 ) ), x0 + at( 860 ), headTop, headHeight, UIStyle::MUTED, TRUE );
+	else
+		cardCaps( capsFit( "GUI:OnlineOpponentLabel", at( 270 ) ), x0 + at( 590 ), headTop, headHeight, UIStyle::MUTED );
+	cardCaps( capsFit( "GUI:ScoreLength", at( 120 ) ), x0 + at( 1000 ), headTop, headHeight, UIStyle::MUTED, TRUE );
+	cardCaps( capsFit( "GUI:OnlineLadderShort", at( 160 ) ), x1, headTop, headHeight, UIStyle::MUTED, TRUE );
+	cardBox( x0, at( 584 ), x1 - x0, 1, UIStyle::FRAME, CARD_LIT );
+	const UnicodeString versus = TheGameText->fetch( "GUI:QMVs" );
+	for( size_t row = 0; row < history.rows.size() && row < CARD_LAST_ROWS; row++ )
+	{
+		const OnlineHistoryRow &match = history.rows[ row ];
+		const Real y = 590.0f + 38.0f * row;
+		const Int top = at( y );
+		const Int height = at( y + 38.0f ) - top;
+		if( row % 2 == 1 )
+			cardBox( x0, top, x1 - x0, height, GameMakeColor( 255, 255, 255, 7 ) );
+		cardCaps( UIStyle::capitals( TheGameText->fetch( match.won ? "GUI:OnlineWinLabel" : "GUI:OnlineLossLabel" ) ), x0 + at( 10 ), top, height,
+			match.won ? UIStyle::ACTIVE : UIStyle::MUTED );
+		cardWords( match.map.isEmpty() ? none : UIStyle::fitText( historyMapName( match.map ), body, at( 250 ) ), body, x0 + at( 130 ), top,
+			height, UIStyle::INK );
+
+		// old Quick Match rows may carry no armies
+		const PlayerTemplate *mine = armyTemplate( match.playerArmy );
+		const PlayerTemplate *theirs = armyTemplate( match.opponentArmy );
+		if( mine || theirs )
+		{
+			const Int logo = at( 26 );
+			const Int logoTop = top + ( height - logo ) / 2;
+			Int x = x0 + at( 400 );
+			if( mine )
+				cardPicture( mine->getGeneralImage(), x, logoTop, logo );
+			x += logo + at( 8 );
+			x += cardWords( versus, body, x, top, height, UIStyle::MUTED ) + at( 8 );
+			if( theirs )
+				cardPicture( theirs->getGeneralImage(), x, logoTop, logo );
+		}
+		else
+			cardWords( none, body, x0 + at( 400 ), top, height, UIStyle::MUTED );
+
+		if( ai )
+			cardWords( UIStyle::eloText( match.opponentRating ), body, x0 + at( 860 ), top, height, UIStyle::INK, TRUE );
+		else
+		{
+			// the opponent's nick, then his rating MUTED after it
+			const size_t ratingIndex = s_cardWords.size();
+			const Int ratingWidth = cardWords( UIStyle::ladderText( match.opponentRating, match.hasElo ), body, 0, top, height, UIStyle::MUTED );
+			UnicodeString opponent;
+			opponent.translate( match.opponent );
+			const Int nickWidth = cardWords( UIStyle::fitName( opponent, body, at( 270 ) - ratingWidth - at( 10 ) ), body, x0 + at( 590 ), top,
+				height, UIStyle::INK );
+			s_cardWords[ ratingIndex ].x = x0 + at( 590 ) + ( nickWidth > 0 ? nickWidth + at( 10 ) : 0 );
+		}
+
+		UnicodeString length;
+		if( match.seconds > 0 )
+			length.format( u"%d:%02d", match.seconds / 60, match.seconds % 60 );
+		else
+			length = none;
+		cardWords( length, body, x0 + at( 1000 ), top, height, match.seconds > 0 ? UIStyle::INK : UIStyle::MUTED, TRUE );
+		cardWords( UIStyle::ladderText( match.change, match.hasElo, TRUE ), rowFigure, x1 - at( 6 ), top, height,
+			match.change > 0.0f ? UIStyle::ACTIVE : UIStyle::MUTED, TRUE );
+	}
+}
+
+/// PopupParentOld: the screen stepped back, the card's glass and frame A, then the card
+static void drawCardWindow( GameWindow *window, WinInstanceData *instData )
+{
+	if( !OnlineIsEnabled() )
+	{
+		if( s_cardWindowDraw )
+			s_cardWindowDraw( window, instData );
+		return;
+	}
+	Int x, y, width, height;
+	window->winGetSize( &width, &height );
+	if( s_cardDirty || width != s_cardLaidWidth )
+		layOutCard( width );		// may close the card while the history waits
+	window->winGetScreenPosition( &x, &y );
+	window->winGetSize( &width, &height );
+	IRegion2D card;
+	card.lo.x = x;
+	card.lo.y = y;
+	card.hi.x = x + width;
+	card.hi.y = y + height;
+	UIStyle::veil( 150 );
+	UIStyle::glass( card, 200 );
+	UIStyle::frameA( card );
+	for( size_t each = 0; each < s_cardBoxes.size(); each++ )
+	{
+		const CardBox &box = s_cardBoxes[ each ];
+		if( box.kind == CARD_OPEN )
+			TheDisplay->drawOpenRect( x + box.x, y + box.y, box.width, box.height, 1.0f, box.color );
+		else if( box.kind == CARD_LIT )
+			UIStyle::litLine( x + box.x, y + box.y, box.width, box.height, box.color );
+		else
+			TheDisplay->drawFillRect( x + box.x, y + box.y, box.width, box.height, box.color );
+	}
+	for( size_t each = 0; each < s_cardPictures.size(); each++ )
+	{
+		const CardPicture &picture = s_cardPictures[ each ];
+		TheDisplay->drawImage( picture.image, x + picture.x, y + picture.y, x + picture.x + picture.size, y + picture.y + picture.size );
+	}
+	if( s_cardBadgeSize > 0 )
+		UIStyle::drawBadges( s_cardBadgeNick, x + s_cardBadgeX, y + s_cardBadgeMiddle, s_cardBadgeSize );
+	for( size_t each = 0; each < s_cardWords.size(); each++ )
+	{
+		const CardWords &put = s_cardWords[ each ];
+		if( put.tracked )
+			UIStyle::drawTracked( put.words->getText(), put.words->getFont(), x + put.x, y + put.y, put.color, UIStyle::MENU_LABEL_TRACKING );
+		else
+			put.words->draw( x + put.x, y + put.y, put.color, UIStyle::SHADOW );
+	}
+}
+
+/// a card tab: a menu tab, the open one green and never lit by the mouse
+static void drawCardTab( GameWindow *window, WinInstanceData *instData )
+{
+	Int x, y, width, height;
+	window->winGetScreenPosition( &x, &y );
+	window->winGetSize( &width, &height );
+	IRegion2D box;
+	box.lo.x = x;
+	box.lo.y = y;
+	box.hi.x = x + width;
+	box.hi.y = y + height;
+	const Bool open = window == s_cardTabs[ s_cardTab ];
+	UIStyle::menuTab( box, instData->getTextDisplayString(), open, !open && BitTest( instData->getState(), WIN_STATE_HILITED ) );
+}
+
+/// a history whose serial moved (a new state or a new answer) is copied and lays the card out again
+static void pollCardHistory( void )
+{
+	for( Int tab = 0; tab < CARD_TAB_COUNT; tab++ )
+	{
+		if( !s_historyAsked[ tab ] )
+			continue;
+		const UnsignedInt serial = OnlineGetHistorySerial( lookAtPlayerID, CARD_HISTORY[ tab ] );
+		if( serial == s_historySerial[ tab ] )
+			continue;
+		s_historySerial[ tab ] = serial;
+		s_historyState[ tab ] = OnlineGetHistory( lookAtPlayerID, CARD_HISTORY[ tab ], s_history[ tab ] );
+		s_cardDirty = TRUE;
+	}
+}
+
+/// a tab opened: its history is asked for the first time it opens while the card is up
+static void openCardTab( Int tab )
+{
+	s_cardTab = tab;
+	s_cardDirty = TRUE;
+	// the open tab is the disabled one, as on the online pages: a second click on it does nothing, and the
+	// switch shows in the window tree (a script sees which page is open), not only in the drawing
+	for( Int each = 0; each < CARD_TAB_COUNT; each++ )
+		if( s_cardTabs[ each ] )
+			s_cardTabs[ each ]->winEnable( each != tab );
+	if( !s_historyAsked[ tab ] && lookAtPlayerID > 0 )
+	{
+		s_historyAsked[ tab ] = TRUE;
+		OnlineRequestHistory( lookAtPlayerID, CARD_HISTORY[ tab ] );
+	}
+	pollCardHistory();
+}
+
+//-------------------------------------------------------------------------------------------------
 /** Initialize the Overlay */
 //-------------------------------------------------------------------------------------------------
+/// whether the card is the local player's own
+static Bool cardIsLocal( void )
+{
+	if( TheGameSpyInfo == NULL )
+		return FALSE;
+	if( lookAtPlayerID > 0 && lookAtPlayerID == TheGameSpyInfo->getLocalProfileID() )
+		return TRUE;
+	return TheGameSpyInfo->getLocalBaseName().compareNoCase( lookAtPlayerName.c_str() ) == 0;
+}
+
+/** ADD FRIEND on another player's card while the service has friends (package F4): Close's look, its
+	* width, BOX_KEY_GAP (16) left of Profile (of Close when Profile is hidden), "PopupPlayerInfo.wnd:ButtonAddFriend". */
+/// a key of the card's foot made in code with Close's size, placed by placeCardKeys
+static GameWindow *makeCardKey( const char *name, const char *label )
+{
+	GameWindow *holder = buttonClose->winGetParent();
+	WinInstanceData inst;
+	inst.init();
+	BitSet( inst.m_style, GWS_PUSH_BUTTON | GWS_MOUSE_TRACK );
+	inst.m_decoratedNameString = name;
+	inst.m_id = (Int)TheNameKeyGenerator->nameToKey( inst.m_decoratedNameString );
+	Int closeWidth, closeHeight;
+	buttonClose->winGetSize( &closeWidth, &closeHeight );
+	GameWindow *key = TheWindowManager->gogoGadgetPushButton( holder, WIN_STATUS_ENABLED, 0, 0,
+		closeWidth, closeHeight, &inst, buttonClose->winGetFont(), FALSE );
+	if( key == NULL )
+		return NULL;
+	GadgetButtonSetText( key, UIStyle::capitals( TheGameText->fetch( label ) ) );
+	UIStyle::setMenuKey( key, FALSE );
+	return key;
+}
+
+/// the foot's keys right to left: Close, Profile where the master stands it, then ADD FRIEND and INVITE TO
+/// PARTY while they show, BOX_KEY_GAP (16) apart, so a hidden one leaves no hole
+static void placeCardKeys( void )
+{
+	if( buttonClose == NULL )
+		return;
+	Int closeX, closeY, closeWidth, closeHeight;
+	buttonClose->winGetPosition( &closeX, &closeY );
+	buttonClose->winGetSize( &closeWidth, &closeHeight );
+	Int right = closeX;
+	if( buttonBuddies && !buttonBuddies->winIsHidden() )
+	{
+		Int profileX, profileY;
+		buttonBuddies->winGetPosition( &profileX, &profileY );
+		right = profileX;
+	}
+	GameWindow *keys[] = { s_addFriend, s_inviteParty };
+	for( Int each = 0; each < (Int)ARRAY_SIZE( keys ); each++ )
+	{
+		if( keys[ each ] == NULL || keys[ each ]->winIsHidden() )
+			continue;
+		right -= at( (Real)UIStyle::BOX_KEY_GAP ) + closeWidth;
+		keys[ each ]->winSetPosition( right, closeY );
+	}
+}
+
+static void makeAddFriendKey( void )
+{
+	s_addFriend = NULL;
+	s_addFriendState = -1;
+	s_inviteParty = NULL;
+	s_invitePartyState = -1;
+	if( buttonClose == NULL || buttonClose->winGetParent() == NULL || cardIsLocal() )
+		return;
+	if( OnlineFriendsAvailable() )
+		s_addFriend = makeCardKey( "PopupPlayerInfo.wnd:ButtonAddFriend", "GUI:AddFriend" );
+	// Team vs AI: anyone signed in may be asked into the party, friend or not (the server takes a nick)
+	if( OnlineTeamAIAvailable() )
+		s_inviteParty = makeCardKey( "PopupPlayerInfo.wnd:ButtonInviteParty", "GUI:OnlineInviteToParty" );
+	placeCardKeys();
+}
+
+/** INVITE TO PARTY as the party and the screen allow: hidden in a room (an invite from there is the room's)
+	* and when this player is in our party already; disabled while the party is full; SENT once asked from
+	* here.  Then the keys stand again, so a key that hid leaves no gap. */
+static void updateInvitePartyKey( void )
+{
+	if( s_inviteParty == NULL )
+		return;
+	Int state = INVITE_PARTY_OFFER;
+	std::vector<OnlinePartyMember> party;
+	OnlineGetParty( party );
+	if( !OnlineTeamAIAvailable() || ( TheGameSpyInfo && TheGameSpyInfo->getCurrentStagingRoomID() != 0 ) )
+		state = INVITE_PARTY_HIDDEN;
+	for( size_t each = 0; each < party.size() && state != INVITE_PARTY_HIDDEN; ++each )
+	{
+		if( ( lookAtPlayerID > 0 && party[ each ].id == lookAtPlayerID ) || party[ each ].nick.compareNoCase( lookAtPlayerName.c_str() ) == 0 )
+			state = INVITE_PARTY_HIDDEN;
+	}
+	// an older server (no partyNick) takes a party invite only to a friend, by id: the key shows on a friend's card alone
+	s_invitePartyFriend = 0;
+	std::vector<OnlineFriend> rows;
+	OnlineGetFriends( rows );
+	for( size_t each = 0; each < rows.size() && s_invitePartyFriend == 0; ++each )
+	{
+		const OnlineFriend &row = rows[ each ];
+		if( row.status == ONLINE_FRIEND_ACCEPTED
+			&& ( ( lookAtPlayerID > 0 && row.id == lookAtPlayerID ) || row.nick.compareNoCase( lookAtPlayerName.c_str() ) == 0 ) )
+			s_invitePartyFriend = row.id;
+	}
+	if( !OnlineInviteByNickAvailable() && s_invitePartyFriend == 0 )
+		state = INVITE_PARTY_HIDDEN;
+	if( state == INVITE_PARTY_OFFER && (Int)party.size() >= ONLINE_TEAM_SEATS )
+		state = INVITE_PARTY_FULL;
+	if( state == INVITE_PARTY_OFFER && s_invitePartyState == INVITE_PARTY_SENT )
+	{
+		// SENT holds until he answers, unless the server refused the invite (not_found, offline, rate...)
+		AsciiString forWhat;
+		const UnsignedInt serial = OnlinePeekFriendError( forWhat );
+		if( serial == s_invitePartyError || forWhat != "invite" )
+			state = INVITE_PARTY_SENT;
+		s_invitePartyError = serial;
+	}
+	if( state != s_invitePartyState )
+	{
+		s_invitePartyState = state;
+		s_inviteParty->winHide( state == INVITE_PARTY_HIDDEN );
+		s_inviteParty->winEnable( state == INVITE_PARTY_OFFER );
+		GadgetButtonSetText( s_inviteParty, UIStyle::capitals( TheGameText->fetch( state == INVITE_PARTY_SENT ? "GUI:FriendRequestSent" : "GUI:OnlineInviteToParty" ) ) );
+	}
+	placeCardKeys();
+}
+
+/// ADD FRIEND as the service's list has this player: hidden for a friend or a block, SENT while ours waits
+static void updateAddFriendKey( void )
+{
+	if( s_addFriend == NULL )
+		return;
+	Int state = ADD_FRIEND_OFFER;
+	if( !OnlineFriendsAvailable() )
+		state = ADD_FRIEND_HIDDEN;
+	else
+	{
+		std::vector<OnlineFriend> rows;
+		OnlineGetFriends( rows );
+		for( size_t each = 0; each < rows.size(); ++each )
+		{
+			const OnlineFriend &row = rows[ each ];
+			if( ( lookAtPlayerID > 0 && row.id == lookAtPlayerID ) || row.nick.compareNoCase( lookAtPlayerName.c_str() ) == 0 )
+			{
+				if( row.status == ONLINE_FRIEND_PENDING_OUT )
+					state = ADD_FRIEND_SENT;
+				else if( row.status != ONLINE_FRIEND_PENDING_IN )
+					state = ADD_FRIEND_HIDDEN;		// a friend already, or blocked
+				break;
+			}
+		}
+	}
+	if( state == ADD_FRIEND_OFFER && s_addFriendState == ADD_FRIEND_SENT )
+		state = ADD_FRIEND_SENT;		// asked from here; the server's row has not come back yet
+	if( state == s_addFriendState )
+		return;
+	s_addFriendState = state;
+	s_addFriend->winHide( state == ADD_FRIEND_HIDDEN );
+	s_addFriend->winEnable( state == ADD_FRIEND_OFFER );
+	GadgetButtonSetText( s_addFriend, UIStyle::capitals( TheGameText->fetch( state == ADD_FRIEND_SENT ? "GUI:FriendRequestSent" : "GUI:AddFriend" ) ) );
+}
+
 void GameSpyPlayerInfoOverlayInit( WindowLayout *layout, void *userData )
 {
 	parentID = TheNameKeyGenerator->nameToKey( "PopupPlayerInfo.wnd:PopupParent" );
@@ -1367,12 +2206,71 @@ void GameSpyPlayerInfoOverlayInit( WindowLayout *layout, void *userData )
 
 	GameSpyCloseOverlay(GSOVERLAY_BUDDY);
 	raiseMessageBox = true;
+	// the layout's GUI:Hide reads BACK; the card closes, as the record popup's CLOSE says
+	if (buttonClose)
+		GadgetButtonSetText( buttonClose, TheGameText->fetch( "GUI:LobbyRecordClose" ) );
+
+	// -online's card: the tabs as menu tabs sized to their words (16 px bold capitals and 22 a side, 8
+	// apart, 28 in and 164 down), the card drawn over PopupParentOld, vs AI open as the mockup opens,
+	// Close the lit key and Profile only when the welcome named the site.  Without -online neither tab shows.
+	GameWindow *cardWindow = TheWindowManager->winGetWindowFromId( parent, TheNameKeyGenerator->nameToKey( "PopupPlayerInfo.wnd:PopupParentOld" ) );
+	s_cardFullTop = -1;
+	if (cardWindow)
+	{
+		Int cardWidth, cardHeight;
+		cardWindow->winGetSize( &cardWidth, &cardHeight );
+		s_cardScale = cardWidth / CARD_WIDTH;
+	}
+	GameFont *tabFont = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL + 2, TRUE );
+	Int tabLeft = at( 28 );
+	for (Int tab = 0; tab < CARD_TAB_COUNT; ++tab)
+	{
+		s_cardTabIDs[tab] = TheNameKeyGenerator->nameToKey( CARD_TAB_WINDOW[tab] );
+		s_cardTabs[tab] = TheWindowManager->winGetWindowFromId( parent, s_cardTabIDs[tab] );
+		s_historyAsked[tab] = FALSE;
+		s_historyState[tab] = -1;
+		s_historySerial[tab] = 0;
+		s_history[tab] = OnlineHistory();
+		if (s_cardTabs[tab] == NULL)
+			continue;
+		s_cardTabs[tab]->winHide( !OnlineIsEnabled() );
+		if (!OnlineIsEnabled())
+			continue;
+		GadgetButtonSetText( s_cardTabs[tab], UIStyle::capitals( s_cardTabs[tab]->winGetText() ) );
+		DisplayString *label = s_cardTabs[tab]->winGetInstanceData()->getTextDisplayString();
+		label->setFont( tabFont );
+		Int labelWidth, labelHeight;
+		label->getSize( &labelWidth, &labelHeight );
+		const Int width = labelWidth + 2 * at( 22 );
+		s_cardTabs[tab]->winSetPosition( tabLeft, at( 164 ) );
+		s_cardTabs[tab]->winSetSize( width, at( 34 ) );
+		tabLeft += width + at( 8 );
+		s_cardTabs[tab]->winSetDrawFunc( drawCardTab );
+	}
 	if (OnlineIsEnabled())
 	{
-		OnlineRequestStats(AsciiString(lookAtPlayerName.c_str()));
+		const AsciiString nick( lookAtPlayerName.c_str() );
+		OnlineRequestStats(nick);
 		OnlinePlayerInfo card;
-		OnlineGetPlayerInfo(AsciiString(lookAtPlayerName.c_str()), card);
+		OnlineGetPlayerInfo(nick, card);
 		s_onlineInfoSerial = card.serial;
+		if (cardWindow && cardWindow->winGetDrawFunc() != drawCardWindow)
+		{
+			s_cardWindowDraw = cardWindow->winGetDrawFunc();
+			cardWindow->winSetDrawFunc( drawCardWindow );
+		}
+		UIStyle::setMenuKey( buttonClose, TRUE );
+		UIStyle::setMenuKey( buttonBuddies, FALSE );
+		// the screen under the card steps back and takes no clicks while it is up, as a box's does
+		if (parent)
+			TheWindowManager->winSetModal( parent );
+		openCardTab( CARD_TAB_AI );
+		if (buttonBuddies)
+			buttonBuddies->winHide( profileUrl( nick ).isEmpty() );
+		makeAddFriendKey();
+		updateAddFriendKey();
+		updateInvitePartyKey();
+		placeCardKeys();
 	}
 	PopulatePlayerInfoWindows("PopupPlayerInfo.wnd");
 
@@ -1418,7 +2316,25 @@ void GameSpyPlayerInfoOverlayShutdown( WindowLayout *layout, void *userData )
 	// hide menu
 	layout->hide( TRUE );
 
+	if( parent && OnlineIsEnabled() )
+		TheWindowManager->winUnsetModal( parent );
 	parent = NULL;
+
+	// the card's words go with it; its windows are destroyed after this
+	for (size_t each = 0; each < s_cardStrings.size(); ++each)
+		TheDisplayStringManager->freeDisplayString( s_cardStrings[each] );
+	s_cardStrings.clear();
+	s_cardWords.clear();
+	s_cardPictures.clear();
+	s_cardBoxes.clear();
+	s_cardBadgeSize = 0;
+	for (Int tab = 0; tab < CARD_TAB_COUNT; ++tab)
+		s_cardTabs[tab] = NULL;
+	s_addFriend = NULL;		// children of the card, destroyed with it
+	s_addFriendState = -1;
+	s_inviteParty = NULL;
+	s_invitePartyState = -1;
+	s_cardDirty = TRUE;
 
 	// our shutdown is complete
 	isOverlayActive = false;
@@ -1434,15 +2350,21 @@ void GameSpyPlayerInfoOverlayUpdate( WindowLayout * layout, void *userData)
 		RaiseGSMessageBox();
 	raiseMessageBox = false;
 
-	// -online: the stats{nick} answer (or its noplayer) lands in the session, not the PS queue.  Only
-	// this player's card counts: the room's pings move the session's serial every few seconds, and a
-	// redraw resets the honours list to its top
-	OnlinePlayerInfo card;
-	if (OnlineIsEnabled() && isOverlayActive && OnlineGetPlayerInfo(AsciiString(lookAtPlayerName.c_str()), card)
-		&& card.serial != s_onlineInfoSerial)
+	// -online: the stats{nick} answer (or its noplayer) and the history land in the session, not the
+	// PS queue.  Only this player's numbers lay the card out again, not the room's pings.
+	if (OnlineIsEnabled() && isOverlayActive)
 	{
-		s_onlineInfoSerial = card.serial;
-		PopulatePlayerInfoWindows("PopupPlayerInfo.wnd");
+		OnlineUpdate();
+		OnlinePlayerInfo card;
+		if (OnlineGetPlayerInfo(AsciiString(lookAtPlayerName.c_str()), card) && card.serial != s_onlineInfoSerial)
+		{
+			s_onlineInfoSerial = card.serial;
+			s_cardDirty = TRUE;
+		}
+		pollCardHistory();
+		updateAddFriendKey();
+		updateInvitePartyKey();
+		placeCardKeys();
 	}
 }// GameSpyPlayerInfoOverlayUpdate
 
@@ -1465,16 +2387,19 @@ WindowMsgHandledType GameSpyPlayerInfoOverlayInput( GameWindow *window, Unsigned
 			{
 
 				// ----------------------------------------------------------------------------------------
+				case KEY_ENTER:		// -online: Close is the card's lit key, Enter's
+					if( !OnlineIsEnabled() )
+						break;
 				case KEY_ESC:
 				{
-					
+
 					//
 					// send a simulated selected event to the parent window of the
 					// back/exit button
 					//
 					if( BitTest( state, KEY_STATE_UP ) )
 					{
-						TheWindowManager->winSendSystemMsg( window, GBM_SELECTED, 
+						TheWindowManager->winSendSystemMsg( window, GBM_SELECTED,
 																							(WindowMsgData)buttonClose, buttonCloseID );
 
 					}  // end if
@@ -1536,9 +2461,48 @@ WindowMsgHandledType GameSpyPlayerInfoOverlaySystem( GameWindow *window, Unsigne
 				}
 				else if (controlID == buttonBuddiesID)
 				{
-					RefreshGameListBoxes();
-					//GameSpyCloseOverlay( GSOVERLAY_PLAYERINFO );
-					GameSpyOpenOverlay( GSOVERLAY_BUDDY );
+					// -online: Profile on zerohour.gg; EA's buddy list otherwise
+					if (OnlineIsEnabled())
+					{
+						const AsciiString url = profileUrl( AsciiString( lookAtPlayerName.c_str() ) );
+						const Bool opened = url.isNotEmpty() && OnlineOpenURL( url.str() );
+						DEBUG_LOG(( "ONLINE PROFILE url=%s opened=%d\n", url.str(), (Int)opened ));		// the browser, no window here
+					}
+					else
+					{
+						RefreshGameListBoxes();
+						GameSpyOpenOverlay( GSOVERLAY_BUDDY );
+					}
+				}
+				else if (s_inviteParty != NULL && control == s_inviteParty)
+				{
+					// -online Team vs AI: into our party by nick, friend or not; SENT until he answers
+					AsciiString forWhat;
+					s_invitePartyError = OnlinePeekFriendError( forWhat );
+					if (OnlineInviteByNickAvailable())
+						OnlineInviteToParty( AsciiString( lookAtPlayerName.c_str() ) );
+					else
+						OnlineInviteFriend( s_invitePartyFriend );		// an older server: a friend, by id
+					s_invitePartyState = INVITE_PARTY_SENT;
+					s_inviteParty->winEnable( FALSE );
+					GadgetButtonSetText( s_inviteParty, UIStyle::capitals( TheGameText->fetch( "GUI:FriendRequestSent" ) ) );
+				}
+				else if (s_addFriend != NULL && control == s_addFriend)
+				{
+					// -online: a friend request by the card's nick; SENT until the service's row comes back
+					OnlineAddFriend( AsciiString( lookAtPlayerName.c_str() ) );
+					DEBUG_LOG(("ONLINE FRIEND screen add %s from the card\n", lookAtPlayerName.c_str()));
+					s_addFriendState = ADD_FRIEND_SENT;
+					s_addFriend->winEnable( FALSE );
+					GadgetButtonSetText( s_addFriend, UIStyle::capitals( TheGameText->fetch( "GUI:FriendRequestSent" ) ) );
+				}
+				else if (controlID == s_cardTabIDs[CARD_TAB_QUICK_MATCH])
+				{
+					openCardTab( CARD_TAB_QUICK_MATCH );
+				}
+				else if (controlID == s_cardTabIDs[CARD_TAB_AI])
+				{
+					openCardTab( CARD_TAB_AI );
 				}
 //				else if (controlID == buttonOptionsID)
 //				{

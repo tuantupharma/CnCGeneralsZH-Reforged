@@ -48,6 +48,7 @@
 #include "GameLogic/Module/UpdateModule.h"
 
 #include "GameClient/ControlBar.h"
+#include "GameClient/ControlBarSidebar.h"
 #include "GameClient/Display.h"
 #include "GameClient/Drawable.h"
 #include "GameClient/GameClient.h"
@@ -55,6 +56,7 @@
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/GroupPanel.h"
 #include "GameClient/Keyboard.h"
+#include "GameClient/DirectStrikeHud.h"
 #include "GameClient/LookAtXlat.h"
 #include "GameClient/SelectionInfo.h"
 #include "GameClient/SelectionPriority.h"
@@ -466,8 +468,9 @@ GameMessageDisposition SelectionTranslator::translateGameMessage(const GameMessa
 				delta.x = abs(pixel.x - m_selectFeedbackAnchor.x);
 				delta.y = abs(pixel.y - m_selectFeedbackAnchor.y);
 
-				// if mouse has moved while left button is down, begin drag selection
-				if (delta.x > TheMouse->m_dragTolerance || delta.y > TheMouse->m_dragTolerance)
+				// if mouse has moved while left button is down, begin drag selection.  Never in Direct Strike:
+				// the board is played by clicks and the HUD's own drags, so the release stays a plain click
+				if ((delta.x > TheMouse->m_dragTolerance || delta.y > TheMouse->m_dragTolerance) && !DirectStrikeHud_isShowing())
 				{
 					if (m_dragSelecting == false)
 					{
@@ -491,6 +494,26 @@ GameMessageDisposition SelectionTranslator::translateGameMessage(const GameMessa
 			}
 			else //left button is not down (not drag select)
 			{
+				// The Red Alert style layout's steel lets the mouse through its full-screen see-through
+				// parent, so nothing stopped this pick under the sidebar, the strip or the card and the
+				// world's tooltip and highlight showed through it.  On the steel: one location hint as the
+				// cursor arrives, which lets go of what was under it (InGameUI::createMouseoverHint), and
+				// no pick while it stays.  Always off under Classic
+				static Bool s_overSidebarHud = FALSE;
+				if( TheInGameUI->isOverSidebarHud( pixel ) )
+				{
+					if( !s_overSidebarHud )
+					{
+						s_overSidebarHud = TRUE;
+						Coord3D position;
+						TheTacticalView->screenToTerrain( &pixel, &position );
+						GameMessage *leave = TheMessageStream->appendMessage( GameMessage::MSG_MOUSEOVER_LOCATION_HINT );
+						leave->appendLocationArgument( position );
+					}
+					break;
+				}
+				s_overSidebarHud = FALSE;
+
 				// insert Mouseover hint into stream for CommandTranslator and HintSpy to see.
 				GameMessage *mouseoverMessage;
 
@@ -668,6 +691,8 @@ GameMessageDisposition SelectionTranslator::translateGameMessage(const GameMessa
 						TheMouse->setCursor( Mouse::ARROW );
 					}
 				}
+				// the hint stops here, before HintSpy: the sidebar's sell or repair cursor gets its word in
+				Sidebar_pointCursor();
 			}
 
 			break;
@@ -1221,6 +1246,10 @@ GameMessageDisposition SelectionTranslator::translateGameMessage(const GameMessa
 		//-----------------------------------------------------------------------------
 		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_UP:
 		{
+			// the sidebar's sell or repair cursor is all this click took back (Sidebar_translate)
+			if( Sidebar_takeRightRelease() )
+				break;
+
 			// a signal armed off its key is all the right button takes back, in either mouse style.  This
 			// stood below the Classic branch, which breaks out on every release, so with Classic's mouse,
 			// the default, a right click never reached it.  A right drag that panned still takes nothing back
@@ -1252,6 +1281,8 @@ GameMessageDisposition SelectionTranslator::translateGameMessage(const GameMessa
 					TheInGameUI->setGUICommand( NULL );
 					disp = DESTROY_MESSAGE;
 					TheInGameUI->setScrolling( FALSE );
+					if( TheLookAtTranslator )
+						TheLookAtTranslator->takeRightRelease();		// LookAtXlat never sees the eaten release
 				}
 				else if( TheGlobalData->leftButtonOrders() || TheInGameUI->getPendingPlaceSourceObjectID() != INVALID_ID )
 				{
@@ -1291,6 +1322,14 @@ GameMessageDisposition SelectionTranslator::translateGameMessage(const GameMessa
 			}
 			// The right button used to deselect here in the classic mouse mode.  It does not any
 			// more: it is the order button, and an order that hits nothing is simply no order.
+			// With the Alternate Mouse Setup off the left button orders, so the right one is the
+			// cancel again and deselects, as Classic's does; an armed key or Ctrl's force fire only
+			// goes down (CommandXlat), keeping the group.
+			else if( TheGlobalData->leftButtonOrders() && !TheInGameUI->isOrderKeyArmed()
+							 && !TheInGameUI->isInForceAttackMode() )
+			{
+				deselectAll();
+			}
 
 			break;
 		}
@@ -1311,6 +1350,7 @@ GameMessageDisposition SelectionTranslator::translateGameMessage(const GameMessa
 			if ( isValidHotkeySquadIndex( group ) )
 			{
 				DEBUG_LOG(("META: create team %d\n",group));
+				GroupPanel_squadChosen( group );	// the group panel's build tray opens for the squad just made, as a pick by its number does
 				// Assign selected items to a group
 				GameMessage *newmsg = TheMessageStream->appendMessage((GameMessage::Type)(GameMessage::MSG_CREATE_TEAM0 + group));
 				m_pendingSquad[ group ].clear();

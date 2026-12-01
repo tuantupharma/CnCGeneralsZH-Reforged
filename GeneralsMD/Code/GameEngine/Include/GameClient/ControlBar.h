@@ -70,6 +70,9 @@ class UpgradeTemplate;
 class ProductionUpdateInterface;
 class GameWindowTransitionsHandler;
 class DisplayString;
+struct HudLayoutRects;
+struct KeyGridRects;
+struct KeyGridSlot;
 
 /// one line of a code-drawn window's text (the talents, the trainer), laid out again only when its
 /// text, size or well changes
@@ -80,9 +83,10 @@ struct FittedLabel
 	Int points, wellW, wellH;
 };
 enum { FITTED_ALIGN_LEFT = -1, FITTED_ALIGN_CENTRE = 0, FITTED_ALIGN_RIGHT = 1 };
-/// draw text in a well, centred unless told, wrapped to its width when asked, shrunk a point at a time until it fits
+/// draw text in a well, centred unless told, wrapped to its width when asked, shrunk a point at a time until it fits;
+/// its black drop shadow at dropAlpha (below 255 only while a window fades in)
 void drawFittedLabel( FittedLabel &label, const UnicodeString &text, Int points, const IRegion2D &well, Color color,
-											Bool wrap, Int align = FITTED_ALIGN_CENTRE );
+											Bool wrap, Int align = FITTED_ALIGN_CENTRE, Int dropAlpha = 255 );
 
 enum ProductionID : Int;
 
@@ -965,6 +969,9 @@ public:
 	/// a press on one of the promotion window's talent plates: buys that card when logic says it can be
 	/// bought; FALSE when the window is no talent plate
 	Bool purchaseTalent( GameWindow *control );
+	/// one step of the promotion window's opening fade (WINFADE, GenExpFade): both panels, the tree and
+	/// the cameos as they will stand, at that alpha; FALSE when the window is not the promotion window
+	Bool drawFadingPurchaseScience( GameWindow *window, Int alpha );
 
 	/** What the promotion window's talent half draws, read off the watched player outside the render
 		* window (ControlBar::update's logic latch and populateTalents), so the draw, which runs while the
@@ -978,6 +985,7 @@ public:
 		Int state[ TALENT_SCIENCE_COUNT ];				///< 0 locked, 1 waiting, 2 picked, 3 rejected
 		Int rowState[ TALENT_VIEW_ROWS ];					///< the node: locked, waiting or picked
 		UnicodeString name[ TALENT_SCIENCE_COUNT ];
+		UnicodeString shortLine[ TALENT_SCIENCE_COUNT ];		///< SCIENCE:<card>Short, the gist under the name; empty where no language has one
 		UnicodeString numeral[ TALENT_VIEW_ROWS ];
 		UnicodeString caption, waitingLine, hint, rankLabel, rankText;
 	};
@@ -1056,6 +1064,10 @@ public:
 	void showSpecialPowerShortcutInstantly( Player *player );
 
 	void drawSpecialPowerShortcutMultiplierText();
+	/// `win`'s gold number: how many of `command`'s superweapons are ready, from two up, as retail showed it
+	void setShortcutReadyCount( GameWindow *win, const CommandButton *command ) const;
+	/// the sidebar's General key, shown only while there are points or a talent to spend (ControlBarSidebarLayout.cpp)
+	void updateSidebarGeneralKey( void );
 
 	Bool hasAnyShortcutSelection() const;
 
@@ -1087,6 +1099,17 @@ public:
 		* something else has moved a window - ControlBarScheme::init does, every time a scheme is
 		* set - because it remembers both the authored rectangle and the one it last handed out. */
 	void layoutPanels( void );
+
+	/** TRUE while the bar stands as the Red Alert style sidebar (HudLayout 1, docs/plans/HUD-SIDEBAR-LAYOUT.md):
+		* what layoutPanels last laid out, so everything asking agrees with what is on screen.  An observer,
+		* a replay and a defeated player get the Classic bar whatever the option says. */
+	Bool isSidebarLayout( void ) const { return m_sidebarLayout; }
+
+	/** Every rectangle of the interface on this screen for the layout the bar stands in now and the
+		* HudWidth option: HudLayoutForScreen (GameClient/Display.h).  Under Classic only the area is set. */
+	void getHudLayoutRects( HudLayoutRects *out ) const;
+
+	static void startStructurePlacement( const CommandButton *button, Object *builder, Drawable *source = NULL );	///< a structure on the cursor for builder (source: its drawable when NULL), refused with the bar's message on no money, full queue or cap
 
 	/// Whether command set slot `slot` has a window on this bar, for what lays a set out without an object.
 	Bool hasCommandWindow( Int slot ) const { return m_commandWindows[ slot ] != NULL; }
@@ -1213,6 +1236,18 @@ public:
 
 	/// getCommandAvailability for a button on no bar window: the group panel's build tray (GroupPanel.cpp)
 	CommandAvailability getButtonAvailability( const CommandButton *command, Object *obj ) const { return getCommandAvailability( command, obj, NULL ); }
+
+	/// The general's power shortcut window `i` while the powers tray shows it, else NULL: what the
+	/// player owns and may fire, his bought powers and his superweapons, captured ones too
+	/// (populateSpecialPowerShortcut).  The sidebar's powers tab lists the same buttons.
+	GameWindow *getShownPowerShortcut( Int i ) const;
+
+	/// The sidebar's power cell `cell`, carrying one of those buttons: its availability, with the
+	/// recharge clock drawn on it as the tray's own button gets it
+	CommandAvailability getPowerCellAvailability( const CommandButton *command, Object *holder, GameWindow *cell ) const { return getCommandAvailability( command, holder, cell ); }
+
+	/// A press on that cell: the tray button's own processing, which finds the holder itself
+	void firePowerCell( GameWindow *cell );
 
 protected:
 	/** The same question asked of a whole multi-selection: a command one of the selected buildings
@@ -1370,6 +1405,48 @@ protected:
 	ICoord2D m_panelOrigin;													///< where the frame was put, so the plates can follow it
 	Bool m_UIDirty;																///< the context UI must be re-evaluated
 
+	// the sidebar layout (ControlBarSidebarLayout.cpp)
+	Bool wantsSidebarLayout( void ) const;				///< the option asks for it and this seat may have it
+	void layoutSidebar( void );										///< layoutPanels' second half under the sidebar, after the Classic pass
+	void hideForSidebar( GameWindow *window );		///< hide a window the sidebar has no place for, remembered for Classic
+	void restoreClassicWindows( void );						///< what hideForSidebar and layoutSidebar changed, put back
+	void updateSelectionCardReadout( void );			///< the card's name, rank and health, copied for its draw (ControlBar::update)
+	void arrangeStripByRole( void );							///< the strip's buttons by role: own left, Attack Stop Guard right, the container's before them
+	Bool m_sidebarLayout;													///< see isSidebarLayout
+	std::vector< GameWindow * > m_sidebarHidden;	///< windows layoutSidebar (and layoutKeyGrid) hid that were showing
+	Bool m_sidebarBlockSaved;											///< the strip blocker's enabled state below was saved
+	Bool m_sidebarBlockEnabled;										///< ...and what it was under Classic
+
+	// the Key Grid layout (ControlBarKeyGrid.cpp, HUD_LAYOUT_GRID)
+	Bool wantsKeyGridLayout( void ) const;				///< the option asks for it and this seat may have it
+	void layoutKeyGrid( void );										///< layoutPanels' last step under Key Grid, and every map's radar fit
+	void arrangeKeyGrid( void );									///< each command window on its place's cell, with its letter; every frame
+	void updateKeyGridSwitch( void );							///< the squad tray switch on the spine: shown with a squad's tray
+	Bool getKeyGridPlaces( Int *places ) const;		///< getCommandPlaces under Key Grid (ControlBar_keyGridPlaces)
+	Bool m_keyGridLayout;													///< see isKeyGridLayout
+	Bool m_keyGridTrayView;												///< the deck shows the chosen squad's build tray, not the commands
+	GameWindow *m_keyGridSwitchParent;						///< the switch's window, checked against the window manager before use
+	// getKeyGridPlaces' last answer and what it was worked out from: each slot's shown command and the
+	// selection's object; the same again is the same answer (asked a few times a frame)
+	mutable const CommandButton *m_keyGridPlacedCommands[ MAX_COMMANDS_PER_SET ];
+	mutable const Object *m_keyGridPlacedOwner;
+	mutable Int m_keyGridPlaces[ MAX_COMMANDS_PER_SET ];
+	mutable Bool m_keyGridPlacesFight;
+	mutable Bool m_keyGridPlacesKnown;
+	void shutdownKeyGrid( void );									///< the switch's window gone, the caches emptied (shutdownWindows)
+public:
+	/// a command window under Key Grid's squad tray while the tray shows: its letter presses nothing (HotKey.cpp)
+	Bool keyGridTrayCovers( const GameWindow *win ) const;
+	Bool isKeyGridLayout( void ) const { return m_keyGridLayout; }
+	void getKeyGridRects( KeyGridRects *out ) const;	///< KeyGridLayoutForScreen for this screen, HUD width and map
+	Bool getKeyGridCells( IRegion2D *cells ) const;	///< the deck's eighteen cells where they stand now; FALSE off Key Grid
+	Bool keyGridTrayView( void ) const;							///< the deck shows the chosen squad's build tray now
+	void toggleKeyGridTray( void );								///< the switch and its key: the squad's tray or the commands
+	void drawKeyGridConsole( void );								///< the console's art under the windows (ControlBarSchemeManager::drawPainting)
+	void drawKeyGridEmptyKey( Int place, const IRegion2D &cell, Bool live ) const;	///< an empty place: KeyEmpty and its letter dim
+	WideChar keyGridLetter( const GameWindow *win ) const;	///< Key Grid's letter on a command window, 0 for none
+protected:
+
 	ControlBarSchemeManager *m_controlBarSchemeManager;		///< The Scheme singleton
 
 	GameWindow *m_contextParent[ NUM_CONTEXT_PARENTS ];		///< "parent" window for buttons that are part of the context sensitive interface
@@ -1435,6 +1512,7 @@ public:
 		IRegion2D cell;
 		Int edgeLeft, edgeTop, edgeBottom;
 		Int stepRight, stepBelow;
+		Int edgeRight;		///< the outer edge, only where the tray stops short of the screen's edge (a HudWidth area)
 	};
 protected:
 	TraySlot m_traySlot[ MAX_SPECIAL_POWER_SHORTCUTS ];

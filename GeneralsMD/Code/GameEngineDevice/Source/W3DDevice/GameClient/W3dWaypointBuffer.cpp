@@ -62,6 +62,7 @@
 #include <texture.h>
 
 #include "Common/GlobalData.h"
+#include "Lib/Clock.h"
 #include "GameLogic/AIPathfind.h"		// Path/PathNode, to draw a plain move order's route
 #include "Common/RandomValue.h"
 #include "Common/ThingFactory.h"
@@ -85,6 +86,9 @@
 
 #include "W3DDevice/GameClient/TerrainTex.h"
 #include "W3DDevice/GameClient/HeightMap.h"
+#include "W3DDevice/GameClient/W3DGroundMarkers.h"		// GROUND_MARKS_ZOOM
+#include "W3DDevice/GameClient/W3DRallyMarkers.h"
+#include "W3DDevice/GameClient/W3DShroud.h"
 #include "W3DDevice/GameClient/W3DSmoothMotion.h"
 
 #include "Platform/SunShadow.h"
@@ -121,8 +125,10 @@ W3DWaypointBuffer::W3DWaypointBuffer(void)
 	m_line = new SegmentedLineClass;
 
 	m_texture = WW3DAssetManager::Get_Instance()->Get_Texture( "EXLaser.tga" );
+	m_rimTexture = NULL;
 	m_linesUsed = 0;
 	m_ringWidthScale = 1.0f;
+	m_orderWidthScale = 1.0f;
 
 
   setDefaultLineStyle();
@@ -137,6 +143,7 @@ W3DWaypointBuffer::~W3DWaypointBuffer(void)
 {
 	REF_PTR_RELEASE( m_waypointNodeRobj );
 	REF_PTR_RELEASE( m_texture );
+	REF_PTR_RELEASE( m_rimTexture );
 	REF_PTR_RELEASE( m_line );
 	for( size_t i = 0; i < m_linePool.size(); ++i )
 		REF_PTR_RELEASE( m_linePool[ i ] );
@@ -160,7 +167,7 @@ void W3DWaypointBuffer::queueLine( const WaypointDraw& draw, Vector3 *points )
 	m_linePoolKinds[ m_linesUsed ] = draw.kind;
 	SegmentedLineClass *line = m_linePool[ m_linesUsed++ ];
 	setLineStyle( line, draw.kind );		// a pooled line may have been an outline last frame
-	if( draw.kind == DRAW_RING || draw.kind == DRAW_RING_GLOW )
+	if( draw.kind == DRAW_RING || draw.kind == DRAW_RING_GLOW || draw.kind == DRAW_ORDER_LINE || draw.kind == DRAW_ORDER_MARK )
 	{
 		line->Set_Color( draw.color );
 		line->Set_Width( draw.width );
@@ -174,9 +181,13 @@ void W3DWaypointBuffer::queueLine( const WaypointDraw& draw, Vector3 *points )
 		// glow lands before the line. The line writes depth and the glow lies a little further from the
 		// eye (recordRingLine): drawn after, the glow fails the depth test wherever the line is; drawn
 		// before, the line covers it. Either way the same picture, and both stay late on the sorted
-		// list, over the decals, the water and the occlusion
+		// list, over the decals, the water and the occlusion.  That holds only where the line's pixel is
+		// solid: the alpha test drops the clear edge past its rim (rimTexture), which would write depth
+		// while showing nothing and cut the glow there, segment by segment, by the camera's angle; the
+		// rim ends hard, so what passes the test is what shows
 		ShaderClass ringShader = ShaderClass::_PresetAlphaShader;
 		ringShader.Set_Depth_Mask( ShaderClass::DEPTH_WRITE_ENABLE );
+		ringShader.Set_Alpha_Test( ShaderClass::ALPHATEST_ENABLE );
 		line->Set_Shader( ringShader );
 	}
 	if( draw.kind == DRAW_RING_GLOW )
@@ -191,8 +202,8 @@ void W3DWaypointBuffer::queueLine( const WaypointDraw& draw, Vector3 *points )
 
 void W3DWaypointBuffer::renderQueuedLines( RenderInfoClass &rinfo )
 {
-	// a selection ring is paint like a building's outline, and takes no light either
-	auto isOutline = [this]( Int i ) { return m_linePoolKinds[ i ] == DRAW_OUTLINE_WHITE || m_linePoolKinds[ i ] == DRAW_OUTLINE_RED || m_linePoolKinds[ i ] == DRAW_RING || m_linePoolKinds[ i ] == DRAW_RING_GLOW; };
+	// a selection ring or an order line is paint like a building's outline, and takes no light either
+	auto isOutline = [this]( Int i ) { return m_linePoolKinds[ i ] == DRAW_OUTLINE_WHITE || m_linePoolKinds[ i ] == DRAW_OUTLINE_RED || m_linePoolKinds[ i ] == DRAW_RING || m_linePoolKinds[ i ] == DRAW_RING_GLOW || m_linePoolKinds[ i ] == DRAW_ORDER_LINE || m_linePoolKinds[ i ] == DRAW_ORDER_MARK; };
 
 	for( Int i = 0; i < m_linesUsed; ++i )
 		if( !isOutline( i ) )
@@ -230,16 +241,86 @@ void W3DWaypointBuffer::setDefaultLineStyle( void )
 	setLineStyle( m_line, DRAW_LINE );
 }
 
+// The selection rings' and the order lines' ribbon, across its width (UNIFORM_WIDTH_TEXTURE_MAP runs
+// u from one edge to the other): white in the middle, so the line's own colour is what shows there,
+// and a dark rim either side ending hard, so the ring's alpha test and what it shows agree (queueLine). One draw carries both, so nothing on the sorted
+// list can land between the rim and the colour, and the colour still reads on snow, sand and water,
+// where the additive laser it replaced washed out. Made here as W3DLaserDraw makes its glow, since no
+// file has it
+static const Int RIM_TEXTURE_SIDE = 32;
+static const Real RIM_CORE = 0.5f;				///< the colour's share of the width
+static const Real RIM_OUTSIDE = 0.88f;		///< the rim's outside edge, a share of the width; clear past it
+static const UnsignedInt RIM_RGB = 0x00101418;
+static const Real RIM_ALPHA = 1.0f;			///< solid: a selection ring writes depth wherever it passes the alpha test (queueLine), so a see-through rim would show the glow behind it or not by the sorted list's order
+
+TextureClass *W3DWaypointBuffer::rimTexture( void )
+{
+	if( m_rimTexture )
+		return m_rimTexture;
+	m_rimTexture = MSGNEW("TextureClass") TextureClass( RIM_TEXTURE_SIDE, 4, WW3D_FORMAT_A8R8G8B8, MIP_LEVELS_1 );
+	SurfaceClass *surf = m_rimTexture->Get_Surface_Level();
+	Int pitch = 0;
+	UnsignedByte *bits = surf ? (UnsignedByte *)surf->Lock( &pitch ) : NULL;
+	if( bits )
+	{
+		for( Int y = 0; y < 4; ++y )
+		{
+			UnsignedInt *row = (UnsignedInt *)( bits + y * pitch );
+			for( Int x = 0; x < RIM_TEXTURE_SIDE; ++x )
+			{
+				const Real out = (Real)fabs( ( x + 0.5f ) / RIM_TEXTURE_SIDE * 2.0f - 1.0f );	// 0 in the middle, 1 at an edge
+				if( out <= RIM_CORE )
+					row[ x ] = 0xFFFFFFFF;
+				else if( out <= RIM_OUTSIDE )
+					row[ x ] = ( (UnsignedInt)( RIM_ALPHA * 255.0f + 0.5f ) << 24 ) | RIM_RGB;
+				else
+					row[ x ] = RIM_RGB;		// clear
+
+			}
+		}
+		surf->Unlock();
+	}
+	REF_PTR_RELEASE( surf );
+	m_rimTexture->Get_Filter().Set_U_Addr_Mode( TextureFilterClass::TEXTURE_ADDRESS_CLAMP );
+	m_rimTexture->Get_Filter().Set_V_Addr_Mode( TextureFilterClass::TEXTURE_ADDRESS_CLAMP );
+	return m_rimTexture;
+}
+
+// EA's rally laser, retail's colour and texture: 1.5 wide in retail, which the owner could hardly find
+// (2026-11-30, "rally point ve cizgileri nerdeyse hic gorunmuyor")
+static const Real RALLY_LINE_WIDTH = 3.0f;
+
 void W3DWaypointBuffer::setLineStyle( SegmentedLineClass *line, DrawKind kind )
 {
+	if( kind == DRAW_ORDER_LINE || kind == DRAW_ORDER_MARK )
+	{
+		// An order's line and the small ring on its end, in the order's colour on the dark rim: alpha
+		// blended paint, where the blue additive laser before it flared on dark ground and vanished on
+		// snow. Still drawn over everything, so a line into a building's door or across a ridge stays
+		// whole, and on the sorted list after the ground (queueLine). The ring round a unit the order is
+		// aimed at lies on the ground under it and is depth tested, so the model stands in front of it
+		line->Set_Texture( rimTexture() );
+		line->Set_Texture_Mapping_Mode( SegLineRendererClass::UNIFORM_WIDTH_TEXTURE_MAP );
+		ShaderClass lineShader = ShaderClass::_PresetAlphaShader;
+		if( kind == DRAW_ORDER_LINE )
+			lineShader.Set_Depth_Compare( ShaderClass::PASS_ALWAYS );
+		line->Set_Shader( lineShader );
+		line->Set_Width( 1.0f );
+		line->Set_Color( Vector3( 1.0f, 1.0f, 1.0f ) );
+		line->Set_Opacity( 1.0f );
+		return;
+	}
+
 	if( kind == DRAW_OUTLINE_WHITE || kind == DRAW_OUTLINE_RED || kind == DRAW_RING || kind == DRAW_RING_GLOW )
 	{
 		// A building's outline is solid paint, not the order line's additive laser: added to sand, red
 		// came out a pale orange.  It is depth tested like anything else on the ground, so the building
 		// hides the far side of its own outline, and it rides the terrain (traceStructureOutline) so a
 		// hill does not swallow it.  Alpha blended to land on the sorted list, after the ground decals
-		// round a building's base that would otherwise darken it
-		line->Set_Texture( NULL );
+		// round a building's base that would otherwise darken it.  A ring wears the dark rim either side
+		// of its colour, so it holds on snow; the glow swaps in the laser (queueLine)
+		line->Set_Texture( ( kind == DRAW_RING || kind == DRAW_RING_GLOW ) ? rimTexture() : NULL );
+		line->Set_Texture_Mapping_Mode( SegLineRendererClass::UNIFORM_WIDTH_TEXTURE_MAP );
 		line->Set_Shader( ShaderClass::_PresetAlphaShader );
 		line->Set_Width( 2.0f );
 		line->Set_Color( ( kind == DRAW_OUTLINE_RED ) ? Vector3( 0.95f, 0.1f, 0.05f ) : Vector3( 1.0f, 1.0f, 1.0f ) );
@@ -251,7 +332,7 @@ void W3DWaypointBuffer::setLineStyle( SegmentedLineClass *line, DrawKind kind )
 	ShaderClass lineShader=ShaderClass::_PresetAdditiveShader;
 	lineShader.Set_Depth_Compare(ShaderClass::PASS_ALWAYS);
 	line->Set_Shader( lineShader );	//pick the alpha blending mode you want - see shader.h for others.
-	line->Set_Width( 1.5f );
+	line->Set_Width( RALLY_LINE_WIDTH );
 	line->Set_Color( Vector3( 0.25f, 0.5f, 1.0f ) );
 	line->Set_Opacity( 1.0f );
 	line->Set_Texture_Mapping_Mode( SegLineRendererClass::TILED_TEXTURE_MAP );	//this tiles the texture across the line
@@ -311,7 +392,7 @@ void W3DWaypointBuffer::drawWaypoints(RenderInfoClass &rinfo)
 		{
 			case DRAW_PUCK:
 				// an install whose W3D archives lack SCMNode.w3d (seen in a third-party repack) has no
-				// puck; retail drew one only for a rally point, every order draws one now
+				// puck; a rally point and the listening outpost's path draw one, an order its own ring
 				if( !m_waypointNodeRobj )
 					break;
 				m_waypointNodeRobj->Set_Position( points[ 0 ] );
@@ -322,6 +403,8 @@ void W3DWaypointBuffer::drawWaypoints(RenderInfoClass &rinfo)
 			case DRAW_OUTLINE_RED:
 			case DRAW_RING:
 			case DRAW_RING_GLOW:
+			case DRAW_ORDER_LINE:
+			case DRAW_ORDER_MARK:
 				queueLine( *it, points );
 				break;
 			case DRAW_OUTPOST_LINE:
@@ -337,6 +420,38 @@ void W3DWaypointBuffer::drawWaypoints(RenderInfoClass &rinfo)
 	if( m_linesUsed > 0 )
 		renderQueuedLines( localRinfo );
 }
+
+// an order's line and the rings on its points (takeReadsForRender), widths at the default camera
+// height, times the zoom scale like the selection rings'
+static const Real ORDER_LINE_WIDTH = 1.1f;		///< about four pixels of colour between the rims (0.75 until the owner's 2026-11-30 "nerdeyse hic gorunmuyor")
+static const Real ORDER_LINE_OPACITY = 0.9f;
+// the Reforged look's line, a fixed 1.3 world units at GROUND_MARKS_ZOOM: 0.49 lost its colour under a
+// pixel zoomed out and its rims on sand and snow (owner 2026-11-26). Now about four pixels of colour at
+// the default height, one at the ceiling, six at the closest, a solid dark rim either side; Classic keeps
+// the above, which follow the zoom. 3.0 since 2026-11-30, half as wide again: still too thin to find
+static const Real ORDER_LINE_WIDTH_FINE = 3.0f;
+static const Real ORDER_LINE_OPACITY_FINE = 1.0f;
+static const Real ORDER_MARK_WIDTH = 0.6f;
+static const Real ORDER_END_RADIUS = 2.2f;		///< on the last bit of ground a unit is sent to
+static const Real ORDER_JOINT_RADIUS = 1.4f;		///< on a target, and between the points of a shift list
+// the Reforged look's marks: 1.8 and 1.15 (1.17 and 0.75 world) could not be found at a move's end,
+// doubled with their band (owner 2026-11-27), so 2.34 and 1.5 world on a 0.78 band; Classic keeps the above
+static const Real ORDER_MARK_WIDTH_FINE = 1.2f;
+static const Real ORDER_END_RADIUS_FINE = 3.6f;
+static const Real ORDER_JOINT_RADIUS_FINE = 2.3f;
+static const Real ORDER_MARK_LIFT = 0.3f;
+static const Real ORDER_LINE_SHADE_STEP = 5.0f;		///< world units a piece of an order line takes one shroud light over, half a shroud cell
+static const Real ORDER_LINE_SHADE_MATCH = 1.0f / 32.0f;	///< pieces closer in light than this go as one
+enum { ORDER_MARK_SAMPLES = 24 };
+
+static Real shroudLight( Real x, Real y );		///< the shroud's light on the ground there, 0 black to 1 clear
+
+// the selection ring's width and a target ring's gap outside it, here because an order line starts on a
+// unit's own selection ring (takeReadsForRender); the rings' other constants are with takeSelectionRings
+static const Real RING_WIDTH = 0.65f;			///< the line at the default camera height: two pixels of colour between two dark rims (rimTexture)
+static const Real ORDER_TARGET_GAP = 1.0f;		///< a target's ring outside the selection ring a unit of one's own wears, times the zoom scale
+static const Real ORDER_TARGET_GAP_FINE = 1.3f;	///< the Reforged look's, for its doubled band: the same clear ground between the two rings
+static Real orderTargetGap( void ) { return TheGlobalData->m_classicGraphics ? ORDER_TARGET_GAP : ORDER_TARGET_GAP_FINE; }
 
 //=============================================================================
 // W3DWaypointBuffer::takeReadsForRender
@@ -354,42 +469,182 @@ void W3DWaypointBuffer::takeReadsForRender(void)
 	// threads (InGameUI::updateOrderHints), which cover the same ground and stay up after the key is
 	// let go, so the white duplicate is gone.
 	//
-	// Every order the selection is on is drawn the way a building's rally point is drawn: this
-	// line and a puck on each of its points, on the ground or on any unit or building it is aimed at.
-	// The hints are rebuilt off the units every frame, so a puck on a target follows it.
+	// the widths below follow the camera's zoom, read off the view here
+	takeRingView();
+
+	// Every order the selection is on is drawn as a line in the order's colour (InGameUI::orderKindColor)
+	// ending in a small ring of the same colour, on the ground or on any unit or building it is aimed
+	// at: the larger ring on the last bit of ground, the smaller on a target and on every point of a
+	// shift list short of the last. The hints are rebuilt off the units every frame, so a ring on a
+	// target follows it. The line stops at the rings either end rather than running through them. A
+	// ring means a place the player clicked (InGameUI::orderHintShowsMark): several units' own ends
+	// bunched somewhere else end bare. A unit it is aimed at wears its ring on the ground round its
+	// feet instead, under the model (orderTargetRing), and the line runs to that ring
 	{
+		// Classic's marks keep their size on the screen zoomed out and do not shrink zoomed in; the Reforged
+		// look's are the world's (takeRingView)
+		const Real markScale = TheGlobalData->m_classicGraphics ? MAX( 1.0f, m_orderWidthScale ) : m_orderWidthScale;
+		const Real markWidth = ( TheGlobalData->m_classicGraphics ? ORDER_MARK_WIDTH : ORDER_MARK_WIDTH_FINE ) * m_orderWidthScale;
+		const Real markHalf = 0.5f * markWidth;
+		const Bool classic = TheGlobalData->m_classicGraphics;
+		const Real endRadius = classic ? ORDER_END_RADIUS : ORDER_END_RADIUS_FINE;
+		const Real jointRadius = classic ? ORDER_JOINT_RADIUS : ORDER_JOINT_RADIUS_FINE;
+		const Real lineWidth = ( classic ? ORDER_LINE_WIDTH : ORDER_LINE_WIDTH_FINE ) * m_orderWidthScale;
+		const Real lineOpacity = classic ? ORDER_LINE_OPACITY : ORDER_LINE_OPACITY_FINE;
+		auto targetRing = [&]( const InGameUI::OrderHint& hint, SelectionCircle& ring ) -> Bool
+		{
+			return hint.onObject && orderTargetRing( hint.target, ring );
+		};
+		// a line cut flat at a ring's outer radius leaves a bare crescent at each corner, the ring's edge
+		// curving away from it; cut where the corners touch that edge, the chord at the line's half width
+		const Real lineHalf = 0.5f * lineWidth;
+		auto ringCut = [&]( Real outer ) -> Real
+		{
+			return (Real)sqrt( MAX( 0.0f, outer * outer - lineHalf * lineHalf ) );
+		};
+		auto markRadius = [&]( const InGameUI::OrderHint& hint ) -> Real
+		{
+			if( !InGameUI::orderHintShowsMark( hint ) )
+				return 0.0f;
+			SelectionCircle ring;
+			if( targetRing( hint, ring ) )
+				return ringCut( ring.r + markHalf );
+			return ringCut( ( hint.mark == InGameUI::ORDER_MARK_FLAG ? endRadius : jointRadius ) * markScale + markHalf );
+		};
+		std::vector< std::pair<ObjectID, UnsignedInt> > ringedTargets;
 		const std::vector<InGameUI::OrderHint>& hints = TheInGameUI->getOrderHints();
 		for( std::vector<InGameUI::OrderHint>::const_iterator it = hints.begin(); it != hints.end(); ++it )
 		{
 			if( it->mark == InGameUI::ORDER_MARK_NONE )
 				continue;		// an upgrade or ability bought where the step before ends: no line, no point
 
+			const UnsignedInt rgb = InGameUI::orderKindColor( it->kind );
+			const Vector3 color( ( ( rgb >> 16 ) & 0xFF ) / 255.0f, ( ( rgb >> 8 ) & 0xFF ) / 255.0f, ( rgb & 0xFF ) / 255.0f );
+
 			// an order's point can carry a zero height; nothing goes under the ground, and an aircraft
 			// at either end keeps its own height
 			Vector3 points[ 2 ];
 			points[ 0 ].Set( it->from.x, it->from.y, max( it->from.z, TheTerrainLogic->getGroundHeight( it->from.x, it->from.y ) ) );
 			points[ 1 ].Set( it->to.x, it->to.y, max( it->to.z, TheTerrainLogic->getGroundHeight( it->to.x, it->to.y ) ) );
+			// a unit at either end: the middle of its ring on the ground, not the spot over its top
+			SelectionCircle fromRing, toRing;
+			Bool fromOnRing = orderTargetRing( it->fromTarget, fromRing );
+			Real fromEdge = fromOnRing ? fromRing.r + markHalf : 0.0f;
+			// a unit's first leg starts on the unit itself (no fromTarget: InGameUI sets one on a shift
+			// list's later legs only), so the line ran out of its middle over the hull, drawn over
+			// everything; it starts on the outer edge of the unit's own selection ring instead
+			if( !fromOnRing && it->fromTarget == INVALID_ID && it->step <= 1 && TheGlobalData->m_selectionOutlines
+					&& orderTargetRing( it->owner, fromRing ) )
+			{
+				fromRing.r -= orderTargetGap() * m_orderWidthScale;		// the selection ring's circle, not a target's
+				const Real ox = points[ 0 ].X - fromRing.x, oy = points[ 0 ].Y - fromRing.y;
+				if( ox * ox + oy * oy < fromRing.r * fromRing.r )
+				{
+					fromOnRing = TRUE;
+					fromEdge = fromRing.r + 0.5f * RING_WIDTH * m_ringWidthScale;
+				}
+			}
+			const Bool toOnRing = targetRing( *it, toRing );
+			if( fromOnRing )
+				points[ 0 ].Set( fromRing.x, fromRing.y, ringGroundZ( fromRing, fromRing.x, fromRing.y ) );
+			if( toOnRing )
+				points[ 1 ].Set( toRing.x, toRing.y, ringGroundZ( toRing, toRing.x, toRing.y ) );
 
 			// Order Lines off in the options takes away a plain one-point order's line and nothing else:
-			// the puck at its end still shows where the order lands. A unit with more than one place to
+			// the ring at its end still shows where the order lands. A unit with more than one place to
 			// go (a shift queue, a waypoint path; step is numbered then) keeps its threads, since that
 			// list is the thing being planned
 			if( TheGlobalData->m_showOrderLines || it->step > 0 || it->kind == InGameUI::ORDER_HINT_WAYPOINT )
-				record( DRAW_LINE, TRUE, 2, points );
+			{
+				// a later leg of a shift list starts on the ring the last leg with one ended in; an ability or
+				// upgrade bought on the way has none and starts where that leg ended
+				Real startCut = 0.0f;
+				if( it->step > 1 )
+				{
+					for( std::vector<InGameUI::OrderHint>::const_iterator back = it; back != hints.begin(); )
+					{
+						--back;
+						if( back->owner != it->owner )
+							break;
+						if( back->mark != InGameUI::ORDER_MARK_NONE )
+						{
+							startCut = markRadius( *back );
+							break;
+						}
+					}
+				}
+				if( fromOnRing )
+					startCut = MAX( startCut, ringCut( fromEdge ) );		// never out of the middle of a unit
+				const Real endCut = markRadius( *it );
+				const Real dx = points[ 1 ].X - points[ 0 ].X, dy = points[ 1 ].Y - points[ 0 ].Y;
+				const Real flat = (Real)sqrt( dx * dx + dy * dy );
+				if( flat > startCut + endCut + 0.5f )
+				{
+					const Vector3 along = points[ 1 ] - points[ 0 ];
+					Vector3 cut[ 2 ];
+					cut[ 0 ] = points[ 0 ] + along * ( startCut / flat );
+					cut[ 1 ] = points[ 1 ] - along * ( endCut / flat );
+					// darkened along its length as the ground under it is, black on black shroud: a line is
+					// one colour, so it goes out in pieces ORDER_LINE_SHADE_STEP long or less, and pieces whose
+					// light differs by less than ORDER_LINE_SHADE_MATCH go as one (a line in clear ground is
+					// still a single draw)
+					const Vector3 run = cut[ 1 ] - cut[ 0 ];
+					const Real runFlat = flat - startCut - endCut;
+					const Int pieces = MAX( 1, (Int)ceil( runFlat / ORDER_LINE_SHADE_STEP ) );
+					Real from = 0.0f;
+					Real light = shroudLight( cut[ 0 ].X + run.X * 0.5f / pieces, cut[ 0 ].Y + run.Y * 0.5f / pieces );
+					for( Int k = 1; k <= pieces; ++k )
+					{
+						Real next = light;
+						if( k < pieces )
+						{
+							const Real mid = ( (Real)k + 0.5f ) / (Real)pieces;
+							next = shroudLight( cut[ 0 ].X + run.X * mid, cut[ 0 ].Y + run.Y * mid );
+							if( fabs( next - light ) < ORDER_LINE_SHADE_MATCH )
+								continue;
+						}
+						const Real to = (Real)k / (Real)pieces;
+						Vector3 piece[ 2 ];
+						piece[ 0 ] = cut[ 0 ] + run * from;
+						piece[ 1 ] = cut[ 0 ] + run * to;
+						recordRing( DRAW_ORDER_LINE, 2, piece, color * light, lineWidth, lineOpacity );
+						from = to;
+						light = next;
+					}
+				}
+			}
 
-			record( DRAW_PUCK, TRUE, 1, &points[ 1 ] );		// the end wears the puck the joints between orders do
+			if( !InGameUI::orderHintShowsMark( *it ) )
+				continue;
+			if( toOnRing )
+			{
+				// a group on one target draws its ring once, not one over another for every attacker
+				const std::pair<ObjectID, UnsignedInt> ringed( it->target, rgb );
+				if( std::find( ringedTargets.begin(), ringedTargets.end(), ringed ) == ringedTargets.end() )
+				{
+					ringedTargets.push_back( ringed );
+					recordOrderMark( points[ 1 ], toRing.r, color, markWidth, 1.0f, &toRing );
+				}
+				continue;
+			}
+			Vector3 mark = points[ 1 ];
+			mark.Z += ORDER_MARK_LIFT;
+			recordOrderMark( mark, ( it->mark == InGameUI::ORDER_MARK_FLAG ? endRadius : jointRadius ) * markScale, color,
+											 markWidth, 1.0f );
 		}
 		// the lines stay queued: the rally and placement pucks below would flush them into the
 		// terrain pass, under the buildings (see queueLine)
 	}
 
-	takeRingView();
+	takeWaterMarks();
 
 	// The outline round each selected building (InGameUI::updateStructureOutlines decides which): the
 	// units' thin glowing line in its owner's colour, round its footprint with sharp corners
 	// (recordStructureOutline). EA's red one round a building the selection is attacking is not drawn:
 	// it only ever came of the local player's own attack orders, and the target's model flashing red
-	// (Drawable_flashOrderTargets) says it now
+	// (Drawable_flashOrderTargets) says it now.  The Selection Outlines option takes these away with
+	// the rings below.
+	if( TheGlobalData->m_selectionOutlines )
 	{
 		const std::vector<InGameUI::StructureOutline>& outlines = TheInGameUI->getStructureOutlines();
 		for( std::vector<InGameUI::StructureOutline>::const_iterator it = outlines.begin(); it != outlines.end(); ++it )
@@ -407,6 +662,10 @@ void W3DWaypointBuffer::takeReadsForRender(void)
 
 	// Rally points, drawn whenever we are not actively laying down waypoints. This used to be the
 	// else of the block above, which is why turning that block on full time hid every rally line.
+	// Under the Reforged graphics each building's path goes to W3DRallyMarkers, which draws the dashed rail
+	// and the ring round EA's 3D flag (ControlBar::showRallyPoint, every look), instead of EA's laser
+	const Bool rallyMarkers = W3DRallyMarkers_on();
+	W3DRallyMarkers_beginTake();
 	if( !TheInGameUI->isInWaypointMode() )
 	{
 		Vector3 points[ MAX_DISPLAY_NODES + 1 ]; //Lines have nodes + 1 points.
@@ -545,6 +804,13 @@ void W3DWaypointBuffer::takeReadsForRender(void)
 					const Coord3D *rallyPoint = TheInGameUI->getPredictedRallyPoint( obj->getID() );
 					if( rallyPoint == NULL )
 						rallyPoint = exitInterface->getRallyPoint();
+					const Int rallyFinish = W3DRallyMarkers_finishOf( obj->getTemplate()->getDefaultOwningSide() );
+					if( rallyMarkers && rallyPoint == NULL )
+					{
+						// no point yet: the door and the natural point still go over, for the cursor's ghost rail
+						W3DRallyMarkers_addPath( obj->getID(), points, numPoints, FALSE, rallyFinish, ringColor( obj->getControllingPlayer() ) );
+						continue;
+					}
 					if( rallyPoint )
 					{
 						if( boxWrap )
@@ -699,7 +965,10 @@ void W3DWaypointBuffer::takeReadsForRender(void)
 					else
 						continue;
 
-					record( DRAW_LINE, FALSE, numPoints, points );
+					if( rallyMarkers )
+						W3DRallyMarkers_addPath( obj->getID(), points, numPoints, TRUE, rallyFinish, ringColor( obj->getControllingPlayer() ) );
+					else
+						record( DRAW_LINE, FALSE, numPoints, points );
 
 				}// end if exit interface
 				
@@ -731,7 +1000,13 @@ void W3DWaypointBuffer::takeReadsForRender(void)
 			transform->Transform_Vector( *transform, rallyLoc, &rallyLoc );
 
 			// a helipad puts both points in the same place; one puck, no line
-			if( !(exitLoc == rallyLoc) )
+			if( rallyMarkers )
+			{
+				if( !(exitLoc == rallyLoc) )
+					W3DRallyMarkers_addPlacement( exitLoc, rallyLoc, W3DRallyMarkers_finishOf( TheInGameUI->getPendingPlaceType()->getDefaultOwningSide() ),
+																				ringColor( ThePlayerList->getLocalPlayer() ) );
+			}
+			else if( !(exitLoc == rallyLoc) )
 			{
 				record( DRAW_PUCK, FALSE, 1, &rallyLoc );	//The little hockey puck
 
@@ -742,6 +1017,8 @@ void W3DWaypointBuffer::takeReadsForRender(void)
 			}
 		}
 	}
+
+	W3DRallyMarkers_endTake();
 }
 
 //=============================================================================
@@ -755,7 +1032,8 @@ void W3DWaypointBuffer::takeReadsForRender(void)
 //
 // The line is the building outline's: a thin ribbon on the sorted list, depth tested so a unit's
 // own body hides the part of its circle behind its feet, riding the terrain point by point. Its
-// colour is the owner's pushed to full brightness (the brightest channel at one, the hue kept). A
+// colour is the owner's pushed to full brightness (the brightest channel at one, the hue kept), with
+// a dark rim either side in the same ribbon (rimTexture), so a white or yellow seat still reads on snow. A
 // wider additive copy under it, through the order line's soft laser texture, is the glow; it lies a
 // little behind the line, which writes depth, so the two read the same in either order (queueLine).
 // The rim is sampled every world unit, fine enough that no facet shows close up. Widths and the lift follow the camera's
@@ -771,16 +1049,19 @@ static const Real RING_STEP = 1.0f;					///< world units between two points of a
 static const Int RING_MIN_SAMPLES = 48;
 static const Real RING_LIFT = 1.0f;					///< over the ground at the default camera height, times the zoom scale
 static const Real RING_MIN_LIFT = 0.6f;			///< never lower, or the ground pokes through between two points on a bump
-static const Real RING_WIDTH = 0.3f;				///< the line at the default camera height: about two pixels
 static const Real RING_OPACITY = 1.0f;
-static const Real RING_GLOW_WIDTH = 1.4f;		///< the soft additive glow under it
-static const Real RING_GLOW_STRENGTH = 0.5f;	///< the glow's colour, a share of the line's
+static const Real RING_GLOW_WIDTH = 1.2f;		///< the soft additive glow under it, a little past the rims
+static const Real RING_GLOW_STRENGTH = 0.35f;	///< the glow's colour, a share of the line's; kept low, the rim is what gives the edge
 static const Real RING_GLOW_BEHIND = 0.4f;	///< how far nearer the eye the line lies than its glow, times the zoom scale
 static const Real RING_BEVEL_COS = -0.17f;	///< a corner turning further than this (about 100 degrees) is bevelled
 static const Int RING_MAX_LINE_POINTS = 120;	///< under the line's 128-point chunk
 static const Real RING_MIN_ZOOM_SCALE = 0.3f;	///< widths and the lift follow the camera's height, so a line keeps
 static const Real RING_MAX_ZOOM_SCALE = 3.0f;	///< about the same width on the screen at any zoom, between these two
 static const Real RING_JOIN_TOLERANCE = 0.25f;	///< two runs whose crossing points are this close are one corner of the outline
+// The order lines and marks follow the zoom all the way out: the wheel's ceiling is MaxCameraHeight
+// 310 times ZOOM_OUT_LIMIT_FACTOR 2.9 over CameraHeight 232, a zoom near 3.9, and held at the rings'
+// 3.0 a ribbon came out under two pixels there, its colour under one, and broke into dashes
+static const Real ORDER_MAX_ZOOM_SCALE = 4.5f;
 
 // an attack order's pulse: copies of the outline rising off the ground and fading (recordRingLoop)
 static const Int PULSE_COUNT = 2;
@@ -796,7 +1077,13 @@ static const Real STRUCTURE_MARGIN = 6.0f;
 		glow; both read off the view at the sync point, before the building outlines and the rings. */
 void W3DWaypointBuffer::takeRingView( void )
 {
-	m_ringWidthScale = MAX( RING_MIN_ZOOM_SCALE, MIN( RING_MAX_ZOOM_SCALE, TheTacticalView->getZoom() ) );
+	// under the Reforged look the order lines and marks are a fixed size in the world, the one they drew at
+	// the closest zoom (GROUND_MARKS_ZOOM, owner 2026-11-26); Classic keeps them following the zoom between
+	// its bounds.  The selection rings follow the bounded zoom on both looks, as they always did
+	const Real zoom = TheTacticalView->getZoom();
+	const Bool classic = TheGlobalData->m_classicGraphics;
+	m_ringWidthScale = MAX( RING_MIN_ZOOM_SCALE, MIN( RING_MAX_ZOOM_SCALE, zoom ) );
+	m_orderWidthScale = classic ? MAX( RING_MIN_ZOOM_SCALE, MIN( ORDER_MAX_ZOOM_SCALE, zoom ) ) : GROUND_MARKS_ZOOM;
 	const Coord3D& eye = TheTacticalView->get3DCameraPosition();
 	m_ringCamera.Set( eye.x, eye.y, eye.z );
 }
@@ -807,7 +1094,7 @@ void W3DWaypointBuffer::takeRingView( void )
 void W3DWaypointBuffer::takeSelectionRings( void )
 {
 	m_circles.clear();
-	if( CinemaDirector_hidesHud() )
+	if( CinemaDirector_hidesHud() || !TheGlobalData->m_selectionOutlines )
 		return;
 
 	// A selected Angry Mob is drawn from its nexus: its members come from the sync point's copy whether
@@ -843,7 +1130,7 @@ void W3DWaypointBuffer::takeSelectionRings( void )
 		}
 		if( obj->isContained() || draw->isDrawableEffectivelyHidden() )
 			continue;
-		// a building wears its outline; an aircraft in the air has the altitude line's ring under it
+		// a building wears its outline; an aircraft in the air has the altitude line's diamond under it
 		if( obj->isKindOf( KINDOF_STRUCTURE ) || obj->isAirborneTarget() )
 			continue;
 		if( std::find( m_selectedNexus.begin(), m_selectedNexus.end(), obj->getProducerID() ) != m_selectedNexus.end() )
@@ -1007,10 +1294,31 @@ void W3DWaypointBuffer::takeSelectionRings( void )
 			m_ringPoints.insert( m_ringPoints.end(), m_runPoints.begin() + m_runFirst[ next ] + 1, m_runPoints.begin() + m_runFirst[ next + 1 ] );
 		}
 		if( closed )
-		{
 			m_ringPoints.pop_back();		// the crossing it started on
-			recordRingLoop( m_circles[ m_runCircle[ r ] ].color, loopPulse );
+
+		// Every arc runs anticlockwise round its own circle, so the outline round the outside of a knot
+		// comes out anticlockwise and a gap the circles close in on clockwise. A small gap, the curved
+		// diamond between four tanks parked in a square or a sliver between three, said nothing and read
+		// as a marker on the ground, so it goes, closed or left open by the join; a large one, a ring of
+		// units round a building, keeps its inside outline. Measured about the first point: world
+		// coordinates in the thousands squared lose the area
+		const Real r0 = m_circles[ m_runCircle[ r ] ].r;
+		const Real smallHole = 2.0f * PI * r0 * r0;		// under two of the loop's own circles
+		Real twiceArea = 0.0f;
+		if( m_ringPoints.size() >= 2 )
+		{
+			const Vector3 origin = m_ringPoints[ 0 ];
+			for( size_t k = 0; k < m_ringPoints.size(); ++k )
+			{
+				const Vector3 a = m_ringPoints[ k ] - origin;
+				const Vector3 b = m_ringPoints[ ( k + 1 ) % m_ringPoints.size() ] - origin;
+				twiceArea += a.X * b.Y - b.X * a.Y;
+			}
 		}
+		if( twiceArea < 0.0f && -0.5f * twiceArea < smallHole )
+			continue;
+		if( closed )
+			recordRingLoop( m_circles[ m_runCircle[ r ] ].color, loopPulse );
 		else if( m_ringPoints.size() >= 2 )
 			recordRingLine( (Int)m_ringPoints.size(), &m_ringPoints[ 0 ], m_circles[ m_runCircle[ r ] ].color );
 	}
@@ -1075,7 +1383,11 @@ Real W3DWaypointBuffer::ringGroundZ( const SelectionCircle& c, Real x, Real y ) 
 	const Real lift = MAX( RING_MIN_LIFT, RING_LIFT * m_ringWidthScale );
 	if( c.layer != LAYER_GROUND )
 		return TheTerrainLogic->getLayerHeight( x, y, c.layer, NULL, FALSE ) + lift;
-	return MAX( TheTerrainLogic->getLayerHeight( x, y, c.layer ), c.waterZ ) + lift;
+	// on the subdivided ground the drawn surface, which leaves logic's plane by up to a unit
+	const Real ground = ( TheTerrainRenderObject && TheTerrainRenderObject->terrainSubdivided() )
+		? TheTerrainRenderObject->getDrawnHeight( x, y )
+		: TheTerrainLogic->getLayerHeight( x, y, c.layer );
+	return MAX( ground, c.waterZ ) + lift;
 }
 
 /** A circle round one selected unit, at the position it is drawn. A second circle on the same spot
@@ -1098,6 +1410,34 @@ void W3DWaypointBuffer::addSelectionCircle( const Coord3D& pos, Real radius, Pat
 	Real waterZ = 0.0f;
 	c.waterZ = TheTerrainLogic->isUnderwater( c.x, c.y, &waterZ ) ? waterZ : -1.0e9f;
 	m_circles.push_back( c );
+}
+
+/** The ground round a unit an order is aimed at, where the order's ring goes: the selection ring's
+		circle at the model's drawn position, a little outside it. A ring over the unit's top, drawn over
+		everything, covered the model. A building keeps the end its hint gave it (its outline, or over the
+		roof), an aircraft in the air the spot over it, and so does a unit whose model is not drawn. */
+Bool W3DWaypointBuffer::orderTargetRing( ObjectID id, SelectionCircle& c ) const
+{
+	const Object *obj = ( id != INVALID_ID ) ? TheGameLogic->findObjectByID( id ) : NULL;
+	if( obj == NULL || obj->isEffectivelyDead() || obj->isContained() || obj->isKindOf( KINDOF_STRUCTURE ) || obj->isAirborneTarget() )
+		return FALSE;
+	const Drawable *draw = obj->getDrawable();
+	if( draw == NULL || draw->isDrawableEffectivelyHidden() )
+		return FALSE;
+
+	Coord3D pos = *draw->getPosition();
+	if( TheSmoothMotionActive && TheSmoothMotionAlpha < 1.0f )
+		draw->getSmoothMotionPosition( TheSmoothMotionAlpha, &pos );
+	c.x = pos.x;
+	c.y = pos.y;
+	c.r = MAX( RING_MIN_RADIUS, MIN( RING_MAX_RADIUS, obj->getGeometryInfo().getBoundingCircleRadius() + RING_MARGIN ) )
+			+ orderTargetGap() * m_orderWidthScale;
+	c.layer = obj->getLayer();
+	c.color.Set( 1.0f, 1.0f, 1.0f );
+	c.pulse = -1.0f;
+	Real waterZ = 0.0f;
+	c.waterZ = TheTerrainLogic->isUnderwater( c.x, c.y, &waterZ ) ? waterZ : -1.0e9f;
+	return TRUE;
 }
 
 /** The owner's colour at full brightness: the brightest channel at one, the hue kept. A grey seat
@@ -1260,6 +1600,185 @@ void W3DWaypointBuffer::recordStructureOutline( const Object *obj )
 			push( ctr->x + r * (Real)Cos( 2.0f * PI * k / samples ), ctr->y + r * (Real)Sin( 2.0f * PI * k / samples ) );
 	}
 	recordRingLoop( ground.color );
+}
+
+/** The shroud's light on the ground at x, y, 0 black to 1 clear, as the ground there took it: on
+		Direct3D 11 outside Classic the cubic B-spline over the sixteen cells round it that smooths the
+		soft picture (dx11post's SHROUD_SOFTEN_SHADER_BODY), elsewhere the texture's bilinear filter.
+		Read from the cells logic last wrote, so a cell still easing on Direct3D 11 is a few tenths of a
+		second ahead of the ground under it.
+		ponytail: CPU, one sample a mark; a mark drawn on the sorted list has no stage left to take the
+		soft picture itself, so a ring straddling the shroud's edge goes dark as one. */
+static Real shroudLight( Real x, Real y )
+{
+	W3DShroud *shroud = TheTerrainRenderObject ? TheTerrainRenderObject->getShroud() : NULL;
+	if( shroud == NULL || shroud->getShroudTexture() == NULL )
+		return 1.0f;
+	const Int lastX = shroud->getNumShroudCellsX() - 1;
+	const Int lastY = shroud->getNumShroudCellsY() - 1;
+	if( lastX < 0 || lastY < 0 || shroud->getCellWidth() <= 0.0f || shroud->getCellHeight() <= 0.0f )
+		return 1.0f;
+	// cell centres at a half, the cells from the world's origin (W3DShroud::getDrawOriginX)
+	const Real fx = x / shroud->getCellWidth() - 0.5f;
+	const Real fy = y / shroud->getCellHeight() - 0.5f;
+	const Int baseX = REAL_TO_INT_FLOOR( fx ), baseY = REAL_TO_INT_FLOOR( fy );
+	const Real s = fx - (Real)baseX, t = fy - (Real)baseY;
+	Real across[ 4 ], down[ 4 ];
+	Int first, taps;
+	if( Direct3D11_Present_Is_Enabled() && !TheGlobalData->m_classicGraphics )
+	{
+		auto spline = []( Real f, Real *w )
+		{
+			const Real g = 1.0f - f, f2 = f * f, f3 = f2 * f;
+			w[ 0 ] = g * g * g / 6.0f;
+			w[ 1 ] = ( 3.0f * f3 - 6.0f * f2 + 4.0f ) / 6.0f;
+			w[ 2 ] = ( -3.0f * f3 + 3.0f * f2 + 3.0f * f + 1.0f ) / 6.0f;
+			w[ 3 ] = f3 / 6.0f;
+		};
+		spline( s, across );
+		spline( t, down );
+		first = -1;
+		taps = 4;
+	}
+	else
+	{
+		across[ 0 ] = 1.0f - s;  across[ 1 ] = s;
+		down[ 0 ] = 1.0f - t;    down[ 1 ] = t;
+		first = 0;
+		taps = 2;
+	}
+	// a tap off the cells reads the border's ring round them and past it the ring's outer texel, as the
+	// soften pass's clamp and the sampler's do (W3DShroud::fillBorderRamp)
+	Real sum = 0.0f;
+	for( Int j = 0; j < taps; ++j )
+	{
+		const Int cy = baseY + first + j;
+		Real row = 0.0f;
+		for( Int i = 0; i < taps; ++i )
+			row += across[ i ] * (Real)shroud->getTexelLevel( baseX + first + i, cy );
+		sum += down[ j ] * row;
+	}
+	return MAX( 0.0f, MIN( 1.0f, sum / 255.0f ) );
+}
+
+/** The small ring on an order line's point, flat at the point's height: it is drawn over everything
+		like the line, so a slope under it costs nothing. Closed halfway along its first stretch, as
+		recordRingLoop closes a selection ring, so the two caps meet flush. With a ground it is a
+		target's ring instead (orderTargetRing): every point on the ground as a selection ring's, a
+		point every RING_STEP, and depth tested, so the unit stands in front of it. */
+void W3DWaypointBuffer::recordOrderMark( const Vector3& at, Real radius, const Vector3& color, Real width, Real opacity, const SelectionCircle *ground )
+{
+	// a point every two units round a large one, so the click marker's opening ring shows no facets
+	const Real step = ground ? RING_STEP : 2.0f;
+	const Int samples = MAX( (Int)ORDER_MARK_SAMPLES, (Int)ceil( 2.0f * PI * radius / step ) );
+	m_ringPoints.clear();
+	for( Int k = 0; k < samples; ++k )
+	{
+		const Real a = 2.0f * PI * k / samples;
+		const Real x = at.X + radius * (Real)Cos( a ), y = at.Y + radius * (Real)Sin( a );
+		m_ringPoints.push_back( Vector3( x, y, ground ? ringGroundZ( *ground, x, y ) : at.Z ) );
+	}
+	const Vector3 mid = ( m_ringPoints[ 0 ] + m_ringPoints[ 1 ] ) * 0.5f;
+	m_cleanPoints.clear();
+	m_cleanPoints.push_back( mid );
+	m_cleanPoints.insert( m_cleanPoints.end(), m_ringPoints.begin() + 1, m_ringPoints.end() );
+	m_cleanPoints.push_back( m_ringPoints[ 0 ] );
+	m_cleanPoints.push_back( mid );
+	// darkened as the ground under it is, black on black shroud: drawn on the sorted list after the
+	// terrain's shroud pass, it was full bright on both
+	recordRingPieces( ground ? DRAW_ORDER_MARK : DRAW_ORDER_LINE, color * shroudLight( at.X, at.Y ), width, opacity, 0.0f );
+}
+
+// The click marker and the destination dots on water (W3DInGameUI paints them on land): the same
+// shapes and timing as W3DInGameUI's MARKER_* and ORDER_DOT_* constants, drawn as order lines. A
+// ribbon's width takes in its rims (rimTexture: colour in the middle half), so it is the land band
+// plus a rim either side, or the water marks came out a third as bold with no dark edge
+static const Real WATER_MARK_MIN_ZOOM = 0.6f;
+static const Real WATER_MARK_MAX_ZOOM = 4.5f;		///< W3DInGameUI's ORDER_MARK_MAX_ZOOM
+static const Real WATER_MARK_LIFT = 0.35f;
+static const Real WATER_MARK_HULL_MARGIN = 3.0f;					///< world units an attack's ring rests outside its target (W3DGroundMarkers' TARGET_HULL_MARGIN)
+static const Real WATER_DOT_RADIUS = 0.75f;						///< with a ribbon twice as wide, a disc of the land dot's 1.1 and its rim
+static const Real WATER_DOT_RADIUS_FINE = ( 1.8f + 0.5f ) * 0.5f;		///< the Reforged look's, of its 1.8 and 0.5 (W3DInGameUI's ORDER_DOT_*_FINE, doubled 2026-11-27)
+static const Real WATER_MARKER_START_RADIUS = 18.0f;			///< the marker is the Reforged look's only, so these follow W3DInGameUI's MARKER_*
+static const Real WATER_MARKER_END_RADIUS = 4.8f;
+static const Real WATER_MARKER_CLOSE_MS = 320.0f;
+static const Real WATER_MARKER_IN_MS = 50.0f;
+static const Real WATER_MARKER_FADE_MS = 260.0f;
+static const Real WATER_MARKER_WIDTH = 1.2f + 2.0f * 0.5f;
+static const Real WATER_MARKER_ARROW_GAP = 1.0f;
+static const Real WATER_MARKER_ARROW_ARM = 4.0f;
+static const Real WATER_MARKER_ARROW_SPREAD = 0.62f;
+static const Real WATER_MARKER_DOT_RADIUS = ( 2.0f + 0.5f ) * 0.5f;		///< a ribbon twice this wide closes it to a disc the land centre dot's size with its rim
+
+/** The order marks that stand on water, read at the sync point. Painted in the terrain pass they lay
+		under the water and took its tint; here they go on the sorted list after it, clean. They are
+		taken when the picture is, so the marker's closing steps with the sync point on water; on land
+		it is smooth. */
+void W3DWaypointBuffer::takeWaterMarks( void )
+{
+	if( CinemaDirector_hidesHud() )
+		return;
+	const UnsignedInt now = Clock_Milliseconds();
+	const Real scale = TheGlobalData->m_classicGraphics ? MAX( WATER_MARK_MIN_ZOOM, MIN( WATER_MARK_MAX_ZOOM, m_orderWidthScale ) )
+																											: m_orderWidthScale;		// GROUND_MARKS_ZOOM under Reforged (takeRingView)
+	auto colorOf = []( InGameUI::OrderHintKind kind )
+	{
+		const UnsignedInt rgb = InGameUI::orderKindColor( kind );
+		return Vector3( ( ( rgb >> 16 ) & 0xFF ) / 255.0f, ( ( rgb >> 8 ) & 0xFF ) / 255.0f, ( rgb & 0xFF ) / 255.0f );
+	};
+
+	// each unit's destination dot
+	const std::vector<InGameUI::OrderRing>& rings = TheInGameUI->getOrderRings();
+	for( std::vector<InGameUI::OrderRing>::const_iterator ring = rings.begin(); ring != rings.end(); ++ring )
+	{
+		const UnsignedInt age = now - ring->bornMs;
+		Real waterZ;
+		if( ring->bornMs == 0 || age >= (UnsignedInt)InGameUI::ORDER_RING_MS || !InGameUI::isOrderMarkOnWater( ring->at.x, ring->at.y, &waterZ ) )
+			continue;
+		const Vector3 at( ring->at.x, ring->at.y, MAX( ring->at.z, waterZ ) + WATER_MARK_LIFT );
+		const Real dot = TheGlobalData->m_classicGraphics ? WATER_DOT_RADIUS : WATER_DOT_RADIUS_FINE;
+		recordOrderMark( at, dot * scale, colorOf( ring->kind ), 2.0f * dot * scale, 1.0f - (Real)age / (Real)InGameUI::ORDER_RING_MS );
+	}
+
+	// the click marker; Classic has EA's ring
+	if( TheGlobalData->m_classicGraphics )
+		return;
+	for( Int i = 0; i < InGameUI::MAX_MOVE_HINTS; ++i )
+	{
+		const InGameUI::MoveHintStruct& hint = TheInGameUI->getMoveHint( i );
+		Real waterZ;
+		if( hint.bornMs == 0 || now - hint.bornMs >= (UnsignedInt)InGameUI::MOVE_MARKER_MS || !InGameUI::isOrderMarkOnWater( hint.pos.x, hint.pos.y, &waterZ ) )
+			continue;
+		const Real age = (Real)( now - hint.bornMs );
+		const Real fade = MIN( 1.0f, age / WATER_MARKER_IN_MS ) * MIN( 1.0f, ( (Real)InGameUI::MOVE_MARKER_MS - age ) / WATER_MARKER_FADE_MS );
+		const Vector3 color = colorOf( hint.kind );
+		const Vector3 at( hint.pos.x, hint.pos.y, MAX( hint.pos.z, waterZ ) + WATER_MARK_LIFT );
+		const Real close = MIN( 1.0f, age / WATER_MARKER_CLOSE_MS );
+		const Real left = 1.0f - close;
+		// an attack on a unit (an aircraft or a hovercraft over the water) closes outside its bounding circle
+		// (InGameUI::markAttackTarget), as the land's cursor triangles do
+		const Real endRadius = MAX( WATER_MARKER_END_RADIUS * scale, hint.hull > 0.0f ? hint.hull + WATER_MARK_HULL_MARGIN : 0.0f );
+		const Real radius = endRadius + ( WATER_MARKER_START_RADIUS - WATER_MARKER_END_RADIUS ) * scale * left * left * left;
+		const Real width = WATER_MARKER_WIDTH * scale;
+		recordOrderMark( at, radius, color, width, fade );		// shaded by the shroud there itself
+		const Vector3 arrowColor = color * shroudLight( at.X, at.Y );
+		for( Int k = 0; k < 4; ++k )
+		{
+			const Real spoke = 0.25f * PI + 0.5f * PI * (Real)k;
+			const Real tip = radius + WATER_MARKER_ARROW_GAP * scale + 0.5f * width;
+			const Vector3 tipAt( at.X + tip * (Real)cos( spoke ), at.Y + tip * (Real)sin( spoke ), at.Z );
+			for( Int side = -1; side <= 1; side += 2 )
+			{
+				const Real arm = spoke + side * WATER_MARKER_ARROW_SPREAD;
+				Vector3 points[ 2 ];
+				points[ 0 ] = tipAt;
+				points[ 1 ].Set( tipAt.X + WATER_MARKER_ARROW_ARM * scale * (Real)cos( arm ), tipAt.Y + WATER_MARKER_ARROW_ARM * scale * (Real)sin( arm ), at.Z );
+				recordRing( DRAW_ORDER_LINE, 2, points, arrowColor, width, fade );
+			}
+		}
+		if( close >= 1.0f && hint.hull <= 0.0f )
+			recordOrderMark( at, WATER_MARKER_DOT_RADIUS * scale, color, 2.0f * WATER_MARKER_DOT_RADIUS * scale, fade );		// closed to a disc
+	}
 }
 
 

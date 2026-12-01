@@ -50,17 +50,20 @@
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
+#include "Common/Team.h"
 #include "Common/ThingFactory.h"
 #include "Common/ThingTemplate.h"
 #include "Common/Xfer.h"
 
 #include "GameLogic/ExperienceTracker.h"
 #include "GameLogic/GameLogic.h"		// for logic frame count
+#include "GameLogic/DirectStrikeDirector.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/Module/SpecialPowerModule.h"
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include "Common/SpecialPower.h"
 		// countdown text over a building
 #include "GameLogic/Locomotor.h"
@@ -69,6 +72,7 @@
 #include "GameLogic/Module/ContainModule.h"
 #include "GameLogic/Module/PhysicsUpdate.h"
 #include "GameLogic/Module/ProductionUpdate.h"
+#include "GameLogic/Module/SlowDeathBehavior.h"
 #include "GameLogic/Module/SupplyWarehouseDockUpdate.h"
 #include "Common/Upgrade.h"
 #include "GameLogic/Module/StealthUpdate.h"
@@ -96,6 +100,7 @@
 #include "GameClient/Mouse.h"
 #include "GameClient/Shadow.h"
 #include "GameClient/GameText.h"
+#include "GameLogic/DayNightCycle.h"
 
 //#define KRIS_BRUTAL_HACK_FOR_AIRCRAFT_CARRIER_DEBUGGING 
 #ifdef KRIS_BRUTAL_HACK_FOR_AIRCRAFT_CARRIER_DEBUGGING
@@ -110,6 +115,151 @@
 
 #define VERY_TRANSPARENT_MATERIAL_PASS_OPACITY (0.001f)
 #define MATERIAL_PASS_OPACITY_FADE_SCALAR (0.8f)
+
+// m_stealthFade runs straight at these, on the picture's clock, and the shader's front gives it its
+// shape: into stealth (glass or heat coming) a little slow so the ripple reads, out of it quick,
+// since a unit coming out is usually firing.  Not the detector pulse's scalar above.
+#define STEALTH_FADE_IN_SECONDS (0.6f)
+#define STEALTH_FADE_OUT_SECONDS (0.3f)
+// How long a detected enemy's heat holds once the logic hides it again, bridging a detector's
+// sweeps (Drawable::draw).
+#define STEALTH_HEAT_GRACE_SECONDS (0.3f)
+// An enemy going into its cloak fades out only when it was on the screen in plain sight at least this
+// long up to a moment ago; one that spawns cloaked, drawn a frame or two first, still hides at once.
+#define STEALTH_SHOWN_MS (250)
+
+// The clock the stealth fades and the detector's pulse run on, read once a client frame in
+// Drawable::draw: the wall clock, or the recorded picture's own under -video, so footage shows the
+// fades at their real length.
+static UnsignedInt theStealthClockMs = 0;
+// Whether the main pass could draw the cloak's glass (Drawable::noteStealthCloakDrawn); a frame that
+// could not ends a fade into the cloak at once.
+static Bool theStealthCloakDrawn = TRUE;
+
+void Drawable::noteStealthCloakDrawn( Bool drawn )
+{
+	theStealthCloakDrawn = drawn;
+}
+
+// The burn-away at the end of a death (Drawable::takeDissolve).  Wall seconds, short like the fork's
+// other smoke and fire (about two and a half seconds), cut to what is left before the object goes.
+static const Real DISSOLVE_SECONDS = 2.2f;
+static const char *const DISSOLVE_SMOKE = "ReforgedDissolveSmoke";
+static const Real DISSOLVE_NO_Z = -1.0e30f;	// m_dissolveZ before any walk has seen the object dead
+// whether the main pass can draw it (noteDissolveDrawn); until it says so the dead sink as in 2003
+static Bool theDissolveDrawn = FALSE;
+// the logic frame the sync walk last saw and the clock then, so the draw moves the burn between ticks
+static UnsignedInt theDissolveFrame = 0;
+static UnsignedInt theDissolveFrameMs = 0;
+static UnsignedInt stealthClockNow( Bool &onPicture );
+
+void Drawable::noteDissolveDrawn( Bool drawn )
+{
+	theDissolveDrawn = drawn;
+}
+
+/** GameClient::update's sync walk, outside the tick's window, for a dead object.  Until its death
+	* starts the retail sink the height it lies at is kept; the frame the sink starts, the burn begins
+	* there, with a wisp of smoke.  The object goes on sinking and is destroyed on its own frame: only
+	* the drawing changes, so the CRC and every replay stay as they were. */
+void Drawable::takeDissolve( const Object *object )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	if( now != theDissolveFrame )
+	{
+		Bool onPicture = FALSE;
+		theDissolveFrame = now;
+		theDissolveFrameMs = stealthClockNow( onPicture );
+	}
+	if( !theDissolveDrawn )
+	{
+		// Classic switched on mid-burn, or a device without it: back to the sink where the object is
+		m_dissolveStartFrame = 0;
+		m_dissolveZ = object->getPosition()->z;
+		return;
+	}
+	if( m_dissolveStartFrame != 0 )
+		return;
+	const UnsignedInt wanted = (UnsignedInt)( DISSOLVE_SECONDS * LOGICFRAMES_PER_SECOND );
+	UnsignedInt framesLeft = 0;
+	Bool sinking = FALSE;
+	Bool reported = FALSE;
+	for( BehaviorModule **module = object->getBehaviorModules(); *module && !reported; ++module )
+	{
+		const SlowDeathBehaviorInterface *death = (*module)->getSlowDeathBehaviorInterface();
+		reported = death != NULL && death->getSinkForDraw( framesLeft, sinking );
+	}
+	// from the sink's first frame, or the burn's length before the destruction when that comes first:
+	// a hulk destroyed a second into its sink burned for that second only
+	if( !reported || ( !sinking && framesLeft > wanted ) )
+	{
+		// not while held: a soldier snagged in a tree has been dropped already (SlowDeathBehavior::update)
+		if( !object->isDisabledByType( DISABLED_HELD ) || m_dissolveZ == DISSOLVE_NO_Z )
+			m_dissolveZ = object->getPosition()->z;
+		return;
+	}
+	// a save loaded mid-sink, or a death that started sinking between two walks: where it is now
+	if( m_dissolveZ == DISSOLVE_NO_Z )
+		m_dissolveZ = object->getPosition()->z;
+	m_dissolveStartFrame = now;
+	const UnsignedInt least = (UnsignedInt)( LOGICFRAMES_PER_SECOND / 4 );
+	// never past the object's own end: a burn cut off by the destruction pops out half done
+	m_dissolveFrames = framesLeft < least ? max( (UnsignedInt)1, framesLeft ) : min( wanted, framesLeft );
+	m_dissolve = 0.0f;
+
+	// a wisp off it while it burns, as wide as it is
+	const ParticleSystemTemplate *smoke = TheParticleSystemManager ? TheParticleSystemManager->findTemplate( DISSOLVE_SMOKE ) : NULL;
+	if( smoke && !getFullyObscuredByShroud() )
+	{
+		ParticleSystem *system = TheParticleSystemManager->createParticleSystem( smoke );
+		if( system )
+		{
+			const GeometryInfo &geometry = getTemplate()->getTemplateGeometryInfo();
+			Coord3D at = *object->getPosition();
+			at.z = m_dissolveZ + geometry.getMaxHeightAbovePosition() * 0.3f;
+			system->setPosition( &at );
+			Coord3D half;
+			half.x = max( 1.0f, geometry.getMajorRadius() * 0.7f );
+			half.y = max( 1.0f, ( geometry.getGeomType() == GEOMETRY_BOX ? geometry.getMinorRadius() : geometry.getMajorRadius() ) * 0.7f );
+			half.z = max( 1.0f, geometry.getMaxHeightAbovePosition() * 0.3f );
+			system->setEmissionVolumeBox( half );
+			// a soldier's wisp is a third of a tank's
+			system->setSizeMultiplier( clamp( 0.35f, geometry.getMajorRadius() / 12.0f, 1.6f ) );
+			system->setFiniteSystemLifetime( m_dissolveFrames );
+		}
+	}
+}
+
+// The stealth fade clock now: a recorded picture's own time inside a -video range, as the shader's
+// time is (W3DDisplay::draw), but not under a frozen scripted pan, whose pictures hold one logic
+// frame (W3DView's onPictureClock); the wall clock everywhere else.
+static UnsignedInt stealthClockNow( Bool &onPicture )
+{
+	onPicture = GameEngine_isVideoFrame()
+		&& !( TheTacticalView && TheTacticalView->isTimeFrozen() && !TheTacticalView->isCameraMovementFinished() );
+	return onPicture ? GameEngine_pictureMilliseconds() : Clock_Milliseconds();
+}
+
+// stealthClockNow read once a pass (Drawable::takeStealthClock) for every drawable's takeLookForDraw
+static UnsignedInt theStealthPassMs = 0;
+
+void Drawable::takeStealthClock( void )
+{
+	Bool onPicture = FALSE;
+	theStealthPassMs = stealthClockNow( onPicture );
+}
+
+// Direct3D 11 outside Classic draws a stealth change as a fade; Direct3D 9, Classic and the SDL3 builds
+// (which draw no cloak body, only its shadow) have no cloak shader to fade with and hide and show at
+// once, as in 2003.
+static Bool stealthFadesByShader( void )
+{
+#ifdef _WIN32
+	return TheGlobalData && TheGlobalData->m_direct3D11 && !TheGlobalData->m_classicGraphics;
+#else
+	return FALSE;
+#endif
+}
 
 static const char *TheDrawableIconNames[] = 
 {
@@ -555,11 +705,174 @@ Real Drawable::getEffectiveOpacity() const
 }
 
 //-------------------------------------------------------------------------------------------------
+/** The stealth fades, moved once a rendered picture for every drawable, drawn or not, by the time
+	* since this drawable's last move on the stealth fade clock (a recorded picture's own time under
+	* -video).  They used to move in draw(), which runs only on a pass whose logic clock moved, so a
+	* fade stepped once a logic frame (every second picture at 60) and stood still off the screen. */
+//-------------------------------------------------------------------------------------------------
+void Drawable::advanceStealthFades( void )
+{
+	const UnsignedInt nowMs = theStealthPassMs;
+	Real seconds = 0.0f;
+	if( m_stealthClockMs != 0 && nowMs > m_stealthClockMs )
+		seconds = MIN( 4.0f / 30.0f, (Real)( nowMs - m_stealthClockMs ) * 0.001f );	// a level load must not fade everything out at once
+	m_stealthClockMs = nowMs;
+	if( seconds <= 0.0f )
+		return;
+
+	const Bool wantEffect = ( m_stealthLook == STEALTHLOOK_VISIBLE_FRIENDLY
+		|| m_stealthLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED
+		|| m_stealthLook == STEALTHLOOK_VISIBLE_DETECTED );
+	// A detector's first sweep can mark a unit for a few frames and the next one again a moment
+	// later: the heat came up, went out and came back.  Heat the logic hides again holds where it
+	// is for STEALTH_HEAT_GRACE_SECONDS before it fades, so the next sweep finds it still drawn.
+	// Deliberate, and Direct3D 11 only (the others hide at once): a unit the logic hid shows its
+	// heat at most that grace plus the fade out longer.
+	const Bool heatGrace = !wantEffect && m_stealthLook == STEALTHLOOK_INVISIBLE
+		&& m_stealthDrawnLook == STEALTHLOOK_VISIBLE_DETECTED && m_stealthFade > 0.0f
+		&& m_stealthHeatHeld < STEALTH_HEAT_GRACE_SECONDS;
+	// A heat that was still coming out of nothing when the unit went into plain sight builds to
+	// whole, then turns to paint (setStealthLook).
+	const Bool heatFinishing = m_stealthLook == STEALTHLOOK_NONE
+		&& m_stealthDrawnLook == STEALTHLOOK_VISIBLE_DETECTED && !m_stealthOverPaint;
+	// Going into hiding (an enemy seen in plain sight, setStealthLook): the fade climbs from paint
+	// to nothing and the unit is hidden there.
+	const Bool cloakingOut = m_stealthLook == STEALTHLOOK_INVISIBLE && !m_hiddenByStealth
+		&& ( m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY
+			|| m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED );
+	if( wantEffect )
+	{
+		m_stealthDrawnLook = m_stealthLook;
+		m_stealthHeatHeld = 0.0f;
+		m_stealthFade += seconds / STEALTH_FADE_IN_SECONDS;
+		if( m_stealthFade > 1.0f )
+			m_stealthFade = 1.0f;
+	}
+	else if( heatFinishing )
+	{
+		m_stealthFade += seconds / STEALTH_FADE_IN_SECONDS;
+		if( m_stealthFade >= 1.0f )
+		{
+			m_stealthFade = 1.0f;
+			m_stealthOverPaint = TRUE;
+		}
+	}
+	else if( cloakingOut )
+	{
+		// a frame that cannot draw the cloak ends it at once (takeLookForDraw ends one whose draw()
+		// stopped)
+		m_stealthFade += seconds / STEALTH_FADE_IN_SECONDS;
+		if( m_stealthFade >= 1.0f || !theStealthCloakDrawn )
+		{
+			m_stealthFade = 0.0f;
+			m_stealthDrawnLook = STEALTHLOOK_INVISIBLE;
+			m_hiddenByStealth = true;
+			updateHiddenStatus();
+			// draw() turned them off at the fade's middle; hidden it casts nothing anyway, and coming
+			// out of hiding off the screen it has to cast again before its next draw
+			if( getObject() && !getObject()->isEffectivelyDead() )
+				setShadowsEnabled( TRUE );
+		}
+	}
+	else if( heatGrace )
+	{
+		m_stealthHeatHeld += seconds;
+	}
+	else
+	{
+		m_stealthFade -= seconds / STEALTH_FADE_OUT_SECONDS;
+		if( m_stealthFade <= 0.0f )
+		{
+			m_stealthFade = 0.0f;
+			m_stealthDrawnLook = m_stealthLook;
+			if( m_stealthLook == STEALTHLOOK_INVISIBLE && !m_hiddenByStealth )
+			{
+				m_hiddenByStealth = true;
+				updateHiddenStatus();
+			}
+		}
+	}
+
+	// an own cloaked unit's amber eases in as an enemy detector finds it and out as it loses it
+	if( m_stealthLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED )
+		m_stealthAmber = MIN( 1.0f, m_stealthAmber + seconds / STEALTH_FADE_IN_SECONDS );
+	else if( m_stealthAmber > 0.0f )
+		m_stealthAmber = MAX( 0.0f, m_stealthAmber - seconds / STEALTH_FADE_OUT_SECONDS );
+}
+
+//-------------------------------------------------------------------------------------------------
 /** LOGIC-THREAD.md phase 3, step 3b: see LookForDraw.  Outside the window, so every getter reads the
 	* drawable's own fields. */
 //-------------------------------------------------------------------------------------------------
 void Drawable::takeLookForDraw( void )
 {
+	// A unit spawned already cloaked is drawn before its StealthUpdate's first update tells this
+	// drawable how it looks, and for that picture it stood in full paint with its health bar.  On a
+	// drawable's first pass only, a unit that can stealth now (CAN_STEALTH: innate stealth sets it at
+	// birth, an upgrade or a GPS Scrambler grant when it lands; the stealth every template inherits
+	// from the default object never has it and never updates) and whose module will hide it from this
+	// player is hidden until that first update has said.  If the next logic frame passes without a
+	// look from the logic (a module asleep, a forbidden condition), it is shown again at once.  Read at
+	// the sync point, outside the window; nothing is written back to the logic.
+	if( !m_stealthProvisionChecked )
+	{
+		m_stealthProvisionChecked = TRUE;
+		Object *obj = getObject();
+		StealthUpdate *stealth = obj ? obj->getStealth() : NULL;
+		if( !m_stealthLookKnown && m_stealthLook == STEALTHLOOK_NONE && stealthFadesByShader()
+			&& stealth && stealth->isStealthEnabled() && !stealth->isDisguised() && !obj->isEffectivelyDead()
+			&& !obj->isKindOf( KINDOF_MINE ) && obj->testStatus( OBJECT_STATUS_CAN_STEALTH )
+			&& !obj->testStatus( OBJECT_STATUS_DETECTED )
+			// not allowedToStealth: its black market check draws from the logic's random stream
+			&& ( obj->testStatus( OBJECT_STATUS_STEALTHED )
+				|| stealth->getStealthAllowedFrame() <= TheGameLogic->getFrame() ) )
+		{
+			const Player *viewer = ThePlayerList ? ThePlayerList->getNthPlayer( TheObserverCamera.getShroudPlayerIndex() ) : NULL;
+			const Team *team = obj->getTeam();
+			if( viewer && viewer->isPlayerActive() && team && team->getRelationship( viewer->getDefaultTeam() ) != ALLIES )
+			{
+				setStealthLook( STEALTHLOOK_INVISIBLE );
+				m_stealthLookKnown = FALSE;	// still the logic's to say
+				m_stealthProvisionalFrame = TheGameLogic->getFrame() + 1;
+			}
+		}
+	}
+	else if( m_stealthProvisionalFrame != 0 && TheGameLogic->getFrame() + 1 != m_stealthProvisionalFrame )
+	{
+		// a logic frame has passed: the logic set its own look (setStealthLook cleared the mark), or
+		// it said nothing and the unit is not hidden after all
+		m_stealthProvisionalFrame = 0;
+		if( !m_stealthLookKnown && m_stealthLook == STEALTHLOOK_INVISIBLE )
+		{
+			m_stealthLook = STEALTHLOOK_NONE;
+			m_stealthDrawnLook = STEALTHLOOK_NONE;
+			m_stealthFade = 0.0f;
+			m_stealthOverPaint = FALSE;
+			m_stealthEnemy = FALSE;
+			m_hiddenByStealth = false;
+			updateHiddenStatus();
+		}
+	}
+
+	advanceStealthFades();
+
+	// An enemy fading into its cloak whose own draw() stopped (the view region missed it: an aircraft
+	// high at the far edge, a unit on a hill at the near one) is gone now, not left in the frustum
+	// part-way to glass and pickable.  Every drawable comes through here every pass.
+	if( m_stealthLook == STEALTHLOOK_INVISIBLE && !m_hiddenByStealth
+		&& ( m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY || m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED ) )
+	{
+		if( m_stealthShownLastMs == 0 || theStealthPassMs - m_stealthShownLastMs > STEALTH_SHOWN_MS )
+		{
+			m_stealthFade = 0.0f;
+			m_stealthDrawnLook = STEALTHLOOK_INVISIBLE;
+			m_hiddenByStealth = true;
+			updateHiddenStatus();
+			if( getObject() && !getObject()->isEffectivelyDead() )
+				setShadowsEnabled( TRUE );
+		}
+	}
+
 	LookForDraw &look = m_lookForDraw;
 	look.hidden = isDrawableEffectivelyHidden();
 	look.fullyObscured = m_drawableFullyObscuredByShroud;
@@ -569,7 +882,9 @@ void Drawable::takeLookForDraw( void )
 	look.stealthLook = m_stealthLook;
 	look.stealthDrawnLook = m_stealthDrawnLook;
 	look.stealthFade = m_stealthFade;
-	look.stealthSolid = getStealthSolid();
+	look.stealthOverPaint = m_stealthOverPaint;
+	look.stealthAmber = m_stealthAmber;
+	look.stealthEnemy = m_stealthEnemy;
 	look.secondMaterialPassOpacity = m_secondMaterialPassOpacity;
 	look.effectiveOpacity = getEffectiveOpacity();
 	look.tintStatus = m_tintStatus;
@@ -599,6 +914,7 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatus statusBit
 	m_clientWorkQueued = FALSE;
 	m_transformPending = FALSE;
 	m_renderPending = FALSE;
+	m_doomed = FALSE;
 
 	// Added By Sadullah Nader
 	// Initialization missing and needed
@@ -666,6 +982,10 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatus statusBit
 	m_objectForDraw.safeOcclusionFrame = 0;
 	m_objectForDraw.layer = LAYER_GROUND;
 	m_objectForDraw.layerHeight = 0.0f;
+	m_dissolveStartFrame = 0;
+	m_dissolveFrames = 1;
+	m_dissolveZ = DISSOLVE_NO_Z;
+	m_dissolve = 0.0f;
 	m_lookForDraw.hidden = FALSE;
 	m_lookForDraw.fullyObscured = FALSE;
 	m_lookForDraw.drawsInMirror = FALSE;
@@ -676,7 +996,9 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatus statusBit
 	m_lookForDraw.stealthLook = STEALTHLOOK_NONE;
 	m_lookForDraw.stealthDrawnLook = STEALTHLOOK_NONE;
 	m_lookForDraw.stealthFade = 0.0f;
-	m_lookForDraw.stealthSolid = 1.0f;
+	m_lookForDraw.stealthOverPaint = FALSE;
+	m_lookForDraw.stealthAmber = 0.0f;
+	m_lookForDraw.stealthEnemy = FALSE;
 	m_lookForDraw.secondMaterialPassOpacity = 0.0f;
 	m_lookForDraw.effectiveOpacity = 1.0f;
 	m_lookForDraw.tintStatus = 0;
@@ -689,6 +1011,16 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatus statusBit
 	m_stealthLook = STEALTHLOOK_NONE;
 	m_stealthDrawnLook = STEALTHLOOK_NONE;
 	m_stealthFade = 0.0f;
+	m_stealthOverPaint = FALSE;
+	m_stealthHeatHeld = 0.0f;
+	m_stealthAmber = 0.0f;
+	m_stealthShownSinceMs = 0;
+	m_stealthShownLastMs = 0;
+	m_stealthClockMs = 0;
+	m_stealthLookKnown = FALSE;
+	m_stealthEnemy = FALSE;
+	m_stealthProvisionChecked = FALSE;
+	m_stealthProvisionalFrame = 0;
 
 	m_flashCount = 0;
 
@@ -727,7 +1059,9 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatus statusBit
 	m_drawableFullyObscuredByShroud = false;
 
   m_receivesDynamicLights = TRUE; // a good default... overridden by one of my draw modules if at all
-	
+	m_takesImpacts = FALSE;	// before the modules: one that draws hits sets it
+	m_iconUIHidden = FALSE;
+
 	// allocate any modules we need to, we should keep
 	// this at or near the end of the drawable construction so that we have
 	// all the valid data about the thing when we create the module
@@ -794,6 +1128,7 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatus statusBit
 	m_iconInfo = NULL;								// lazily allocate!
 	m_selectionFlashEnvelope = NULL;	// lazily allocate!
 	m_orderFlash = FALSE;
+	m_hitFlashFrame = 0xffffffff;			// ActiveBody's "never hit" stamp
 	m_colorTintEnvelope = NULL;				// lazily allocate!
 
 	initStaticImages();
@@ -829,10 +1164,84 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatus statusBit
 }  // end Drawable
 
 //-------------------------------------------------------------------------------------------------
+/** Damage Numbers, per drawable with a body: the health it had at the last look, the drop gathered
+	* since the last figure and the frame that figure rose.  The drop, not the body's last damage info:
+	* the body merges hits inside its own window and keeps one record, so ten tanks firing in one tick
+	* showed one tank's damage and a catch-up pass of several ticks lost the rest.  A rise (healing) only
+	* moves the mark.  Kept here and not on Drawable, an entry for each drawable seen while the option is
+	* on, taken away by the destructor.  updateDrawable also runs from the tick (StealthUpdate's disguise
+	* calls it), so a call on the logic thread or one of its workers returns at once: the map and the
+	* floating text list are the main thread's alone, and its next walk counts the drop.  The frames are
+	* logic frames read on the client side; nothing here is written back.
+	*
+	* Only units and structures a weapon can hurt take a figure.  Helpers carry bodies too, and lose
+	* health no player would call damage: a Dragon Tank's fire wall is a row of UNATTACKABLE segments
+	* with an ImmortalBody that burn each other down to 1 health (a field of figures over bare ground),
+	* and a crate's parachute (UNATTACKABLE, 100000 health) is killed the moment it lands, on the
+	* Supply Drop Zone's pad.  A change of max health is no hit either: a body rescaled with
+	* PRESERVE_RATIO (a lobby handicap when a garrison hands a building to its new owner, Hold the Line
+	* ending on a whole army) loses health in proportion, and that drop only moves the mark. */
+//-------------------------------------------------------------------------------------------------
+struct DamageNumberState
+{
+	Real lastHealth;
+	Real lastMaxHealth;
+	Real pending;
+	UnsignedInt shownFrame;
+};
+static std::map<DrawableID, DamageNumberState> theDamageNumbers;
+
+static void showDamageNumber( Drawable *draw, const Object *obj, UnsignedInt now )
+{
+	if( LogicThread::t_isLogicThread || LogicThread::t_isLogicWorker )
+		return;
+	const BodyModuleInterface *body = obj->getBodyModule();
+	if( body == NULL || TheInGameUI == NULL || TheGlobalData->m_headless )
+		return;
+	if( obj->isKindOf( KINDOF_UNATTACKABLE ) || !( obj->isKindOf( KINDOF_INFANTRY ) || obj->isKindOf( KINDOF_VEHICLE )
+			|| obj->isKindOf( KINDOF_AIRCRAFT ) || obj->isKindOf( KINDOF_STRUCTURE ) ) )
+		return;
+	const UnsignedInt gather = LOGICFRAMES_PER_SECOND * 2 / 5;		// at most a figure every 0.4 wall seconds
+	const Real health = body->getHealth();
+	const Real maxHealth = body->getMaxHealth();
+	std::map<DrawableID, DamageNumberState>::iterator it = theDamageNumbers.find( draw->getID() );
+	if( it == theDamageNumbers.end() )
+	{
+		// first sight sets the mark and shows nothing; shownFrame a whole gather back (unsigned, so it
+		// wraps alike early on) lets the first hit rise at once
+		DamageNumberState fresh = { health, maxHealth, 0.0f, now - gather };
+		theDamageNumbers.insert( std::make_pair( draw->getID(), fresh ) );
+		return;
+	}
+	DamageNumberState &state = it->second;
+	// a hit landing on the very look the max health changed goes uncounted; the rescale is the likelier drop
+	if( maxHealth == state.lastMaxHealth )
+		state.pending += max( 0.0f, state.lastHealth - health );
+	state.lastHealth = health;
+	state.lastMaxHealth = maxHealth;
+	if( state.pending > 0.0f && now - state.shownFrame >= gather )
+	{
+		// what the player cannot see takes no figure: a stealthed unit, or one under fog or shroud
+		if( !draw->isDrawableEffectivelyHidden() && !draw->getFullyObscuredByShroud() )
+		{
+			UnicodeString text;
+			text.format( u"-%d", max( 1, REAL_TO_INT( state.pending + 0.5f ) ) );
+			Coord3D at = *draw->getPosition();
+			at.z += obj->getGeometryInfo().getMaxHeightAbovePosition();
+			TheInGameUI->addFloatingText( text, &at, GameMakeColor( 255, 48, 48, 255 ) );	// the money text's loss red
+		}
+		state.pending = 0.0f;
+		state.shownFrame = now;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
 Drawable::~Drawable()
 {
 	Int i;
+
+	theDamageNumbers.erase( getID() );
 
 	if( m_constructDisplayString )
 		TheDisplayStringManager->freeDisplayString( m_constructDisplayString );
@@ -1404,16 +1813,20 @@ const Vector3 * Drawable::getTintColor( void ) const
 
 }
 //-------------------------------------------------------------------------------------------------
+/** The tint an order's target blips in: the local player's house colour, made once a sync point by
+	* Drawable_flashOrderTargets. One for every drawable, since every flash is the same player's order. */
+static Vector3 s_orderFlashTint( 0.55f, -0.2f, -0.2f );
+
+//-------------------------------------------------------------------------------------------------
 /** get SELECTION color value to add to ALL LIGHTS when drawing */
 //-------------------------------------------------------------------------------------------------
 const Vector3 * Drawable::getSelectionColor( void )	const
 {
 	if( LogicThread::isInsideWindow() )
 		return m_lookForDraw.hasSelectionColor ? &m_lookForDraw.selectionColor : NULL;
-	// the target of the local player's order, lit for a blip (Drawable_flashOrderTargets)
-	static const Vector3 ORDER_FLASH_RED( 1.0f, 0.05f, 0.02f );
+	// the target of the local player's order, lit for a blip in his own colour (Drawable_flashOrderTargets)
 	if( m_orderFlash )
-		return &ORDER_FLASH_RED;
+		return &s_orderFlashTint;
 	if (m_selectionFlashEnvelope)
 	{
 		if (m_selectionFlashEnvelope->isEffective())
@@ -1479,6 +1892,19 @@ void Drawable::startCollapse()
 }
 
 //-------------------------------------------------------------------------------------------------
+void Drawable::reactToImpact( const Coord3D &pos, Real radius, const Coord3D *source, DamageType damageType )
+{
+	if( !m_takesImpacts )
+		return;
+	const Bool hasSource = source != NULL;
+	const Coord3D from = hasSource ? *source : pos;
+	doClientWork( [this, pos, radius, hasSource, from, damageType]() {
+		for( DrawModule **dm = getDrawModulesNonDirty(); *dm; ++dm )
+			(*dm)->reactToImpact( pos, radius, hasSource ? &from : NULL, damageType );
+	}, WORK_AFTER_FLUSH );
+}
+
+//-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
 void Drawable::reactToBodyDamageStateChange(BodyDamageType newState)
 {
@@ -1539,6 +1965,9 @@ void Drawable::imitateStealthLook( Drawable& otherDraw )
   m_stealthLook = otherDraw.getStealthLook();
   m_stealthDrawnLook = otherDraw.getStealthDrawnLook();
   m_stealthFade = otherDraw.getStealthFade();
+  m_stealthOverPaint = otherDraw.getStealthOverPaint();
+  m_stealthAmber = otherDraw.getStealthAmber();
+  m_stealthEnemy = otherDraw.getStealthEnemy();
   m_secondMaterialPassOpacity = otherDraw.getSecondMaterialPassOpacity();
 
 }
@@ -1697,6 +2126,36 @@ void Drawable::updateDrawable( void )
 
 	if (m_colorTintEnvelope)
 	  m_colorTintEnvelope->update(); // defector fx, disable fx, etc...
+
+	// Hit Flash: the body stamps the frame it last took damage (healing does not stamp it), and a new
+	// stamp lights the drawable through the selection flash's envelope.  Read here, outside the render
+	// window, like the dead check above; the logic never sees the option.  Skipped when the tick runs
+	// this (StealthUpdate's disguise), as Damage Numbers is: the next client walk takes the stamp.
+	if( TheGlobalData->m_hitFlash && obj && !LogicThread::t_isLogicThread && !LogicThread::t_isLogicWorker )
+	{
+		const BodyModuleInterface *body = obj->getBodyModule();
+		const UnsignedInt hitFrame = body ? body->getLastDamageTimestamp() : 0xffffffff;
+		const UnsignedInt flashFrames = LOGICFRAMES_PER_SECOND / 5;	// a fifth of a wall second: the client walk runs once a tick
+		const UnsignedInt cooldownFrames = LOGICFRAMES_PER_SECOND * 3 / 5;	// at most one flash every 0.6 wall seconds
+		if( Drawable_hitFlashDue( hitFrame, m_hitFlashFrame, now, flashFrames, cooldownFrames ) && !obj->isEffectivelyDead() )
+		{
+			// W3DScene adds this to every scene light's diffuse and to the ambient, so it lands three or
+			// four times over: a positive green and blue brightened every channel and a struck tan tank
+			// clamped to white.  Red reads by taking green and blue away, as Frenzy's infantry tint does,
+			// and only a little of it: summed about twice over on a face (ambient plus the lights it
+			// faces), 0.15/-0.2 painted a whole Battlemaster red.  This is a hint on the shaded paint;
+			// an overbright sunlit face mostly clamps it away.
+			static const RGBColor HIT_FLASH_COLOR = { 0.04f, -0.05f, -0.05f };
+			if( m_selectionFlashEnvelope == NULL )
+				m_selectionFlashEnvelope = newInstance(TintEnvelope);
+			m_selectionFlashEnvelope->play( &HIT_FLASH_COLOR, 0, flashFrames );
+			m_hitFlashFrame = hitFrame;
+		}
+	}
+
+	// Damage Numbers: the body's health drop, read in the same place, and the figure on the floating text line
+	if( TheGlobalData->m_damageNumbers && obj )
+		showDamageNumber( this, obj, now );
 
 	if (m_selectionFlashEnvelope)
 		m_selectionFlashEnvelope->update(); // selection flashing
@@ -3176,10 +3635,23 @@ void Drawable::validatePos() const
 //=============================================================================
 void Drawable::setStealthLook(StealthLookType look)
 {
+	// a look takeLookForDraw set itself for a unit spawned cloaked, now answered by the logic
+	const Bool wasProvisional = !m_stealthLookKnown && m_stealthProvisionalFrame != 0;
+	m_stealthProvisionalFrame = 0;
+	m_stealthLookKnown = TRUE;
+	// who the look is for: an ally's cloak is glass, an enemy's goes to and from nothing
+	if( look == STEALTHLOOK_VISIBLE_FRIENDLY || look == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED )
+		m_stealthEnemy = FALSE;
+	else if( look != STEALTHLOOK_NONE )
+		m_stealthEnemy = TRUE;
 	if (look != m_stealthLook)
 	{
 		const StealthLookType previous = m_stealthLook;
 		const Bool wasHidden = m_hiddenByStealth;
+		// an enemy part-way into its cloak's glass (draw()'s cloakingOut)
+		const Bool midCloakOut = previous == STEALTHLOOK_INVISIBLE && !wasHidden
+			&& ( m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY
+				|| m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED );
 
 		m_stealthOpacity = 1.0f;	//assume not transparent
 		switch (look)
@@ -3187,6 +3659,15 @@ void Drawable::setStealthLook(StealthLookType look)
 			case STEALTHLOOK_NONE:
 				m_hiddenByStealth = false;
 				m_secondMaterialPassOpacity = 0.0f;
+				// An enemy dropping its cloak out of hiding (it fired) comes in as one's own unit leaves
+				// its cloak: glass at once, the front then crossing it to paint, instead of popping in.
+				// Not out of a provisional hiding the logic never asked for: that unit snaps in.
+				if( wasHidden && previous == STEALTHLOOK_INVISIBLE && stealthFadesByShader() && !isKindOf( KINDOF_MINE )
+					&& !wasProvisional )
+				{
+					m_stealthDrawnLook = STEALTHLOOK_VISIBLE_FRIENDLY;
+					m_stealthFade = 1.0f;
+				}
 				break;
 
 			case STEALTHLOOK_VISIBLE_FRIENDLY:
@@ -3234,6 +3715,12 @@ void Drawable::setStealthLook(StealthLookType look)
 			case STEALTHLOOK_DISGUISED_ENEMY:
 				m_hiddenByStealth = false;
 				m_secondMaterialPassOpacity = 0.0f;
+				// a disguise taken half-way into the glass shows at once, as it always did
+				if( midCloakOut )
+				{
+					m_stealthDrawnLook = STEALTHLOOK_DISGUISED_ENEMY;
+					m_stealthFade = 0.0f;
+				}
 				break;
 
 			// this is for the non-controllingplayer that can see me anyway
@@ -3249,32 +3736,55 @@ void Drawable::setStealthLook(StealthLookType look)
 
 			case STEALTHLOOK_INVISIBLE:
 				m_secondMaterialPassOpacity = 0.0f;
-				// snap hide when the unit has never been drawn stealthed: an enemy spawning cloaked
-				// must not flash a frame of its body.  Classic and Direct3D 9 have no cloak shader
-				// to fade with, so they hide at once as they did in 2003.  The D3D11 path keeps
-				// drawing while draw() eases the fade out.
+				// snap hide when the unit has not been on the screen in plain sight: an enemy spawning
+				// cloaked must not flash a frame of its body.  One that was seen goes into its cloak
+				// the way one's own does, paint to glass, and is gone once the glass is whole (draw()).
+				// Classic and Direct3D 9 have no cloak shader to fade with, so they hide at once as
+				// they did in 2003.  The D3D11 path keeps drawing while draw() eases the fade.
 				{
-					const Bool shaderFade = TheGlobalData
-						&& TheGlobalData->m_direct3D11
-						&& !TheGlobalData->m_classicGraphics;
-					if( ( previous == STEALTHLOOK_NONE && m_stealthFade <= 0.0f ) || !shaderFade )
+					const Bool fromPlainSight = previous == STEALTHLOOK_NONE && m_stealthFade <= 0.0f;
+					// a frame that could not draw the glass (a screen filter holds the target) hides at once
+					// rather than hold the painted body for the fade
+					const Bool wasShown = m_stealthShownLastMs != 0 && !isKindOf( KINDOF_MINE ) && theStealthCloakDrawn
+						&& theStealthClockMs - m_stealthShownLastMs <= STEALTH_SHOWN_MS
+						&& m_stealthShownLastMs - m_stealthShownSinceMs >= STEALTH_SHOWN_MS;
+					if( ( fromPlainSight && !wasShown ) || !stealthFadesByShader() )
 					{
 						m_hiddenByStealth = true;
 						m_stealthDrawnLook = STEALTHLOOK_INVISIBLE;
 						m_stealthFade = 0.0f;
 					}
 					else
+					{
 						m_hiddenByStealth = false;
+						if( fromPlainSight )
+							m_stealthDrawnLook = STEALTHLOOK_VISIBLE_FRIENDLY;
+					}
 				}
 				break;
 		}
 
 		m_stealthLook = look;
 
+		// the heat's far end: the paint while plain sight is either end of the fade, else nothing
+		// A heat still building out of nothing (a detector found the unit a moment before it broke
+		// its own stealth) keeps building to whole first and only then turns to paint (draw()):
+		// flipped to paint here, every pixel the heat had not reached yet came in opaque at once.
+		// Direct3D 11 only: the others draw no heat fade to finish.
+		if( look == STEALTHLOOK_NONE )
+			m_stealthOverPaint = !( stealthFadesByShader() && m_stealthDrawnLook == STEALTHLOOK_VISIBLE_DETECTED
+				&& !m_stealthOverPaint && m_stealthFade < 1.0f );
+		// A unit found part-way into its glass still shows its paint, so the heat comes up over the
+		// paint from the start instead of out of nothing.
+		else if( look == STEALTHLOOK_VISIBLE_DETECTED )
+			m_stealthOverPaint = ( previous == STEALTHLOOK_NONE || midCloakOut );
+		else if( look == STEALTHLOOK_INVISIBLE )
+			m_stealthOverPaint = FALSE;
+
 		if( look != STEALTHLOOK_INVISIBLE && look != STEALTHLOOK_NONE && look != STEALTHLOOK_DISGUISED_ENEMY )
 		{
 			m_stealthDrawnLook = look;
-			if( wasHidden )
+			if( wasHidden || ( midCloakOut && look == STEALTHLOOK_VISIBLE_DETECTED ) )
 				m_stealthFade = 0.0f;
 		}
 
@@ -3297,15 +3807,21 @@ void Drawable::draw( View *view )
 	//
 	static UnsignedInt fadeFrame = ~0;
 	static UnsignedInt fadeLastMs = 0;
+	static Bool fadeOnPicture = FALSE;
 	static Real fadeScalar = MATERIAL_PASS_OPACITY_FADE_SCALAR;
 
 	if ( fadeFrame != TheGameClient->getFrame() )
 	{
 		fadeFrame = TheGameClient->getFrame();
 
-		const UnsignedInt nowMs = Clock_Milliseconds();
-		if ( fadeLastMs == 0 )
+		// a recorded picture is its share of a logic frame however long it took to draw and save, so
+		// the fades run on the picture's clock there (stealthClockNow)
+		Bool onPicture = FALSE;
+		const UnsignedInt nowMs = stealthClockNow( onPicture );
+		if ( fadeLastMs == 0 || onPicture != fadeOnPicture || nowMs < fadeLastMs )
 			fadeLastMs = nowMs;
+		fadeOnPicture = onPicture;
+		theStealthClockMs = nowMs;
 
 		Real steps = (Real)( nowMs - fadeLastMs ) * 0.001f * 30.0f;
 		fadeLastMs = nowMs;
@@ -3325,38 +3841,47 @@ void Drawable::draw( View *view )
 		  m_secondMaterialPassOpacity = 0.0f;
   }
 
-	{
-		const Bool wantEffect = ( m_stealthLook == STEALTHLOOK_VISIBLE_FRIENDLY
-			|| m_stealthLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED
-			|| m_stealthLook == STEALTHLOOK_VISIBLE_DETECTED );
-		if( wantEffect )
-		{
-			m_stealthDrawnLook = m_stealthLook;
-			m_stealthFade = 1.0f - ( 1.0f - m_stealthFade ) * fadeScalar;
-			if( m_stealthFade > 0.999f )
-				m_stealthFade = 1.0f;
-		}
-		else
-		{
-			m_stealthFade *= fadeScalar;
-			if( m_stealthFade <= VERY_TRANSPARENT_MATERIAL_PASS_OPACITY )
-			{
-				m_stealthFade = 0.0f;
-				m_stealthDrawnLook = m_stealthLook;
-				if( m_stealthLook == STEALTHLOOK_INVISIBLE && !m_hiddenByStealth )
-				{
-					m_hiddenByStealth = true;
-					updateHiddenStatus();
-				}
-			}
-		}
-	}
+	// the stealth fades move in advanceStealthFades, once a rendered picture
 
 	if (m_hidden || m_hiddenByStealth || getFullyObscuredByShroud())
 		return;	// my, that was easy
 
+	// on the screen in plain sight, or fading into its glass (setStealthLook's fade into the cloak
+	// asks, and the fade itself, to tell a skipped frame)
+	if( m_stealthLook == STEALTHLOOK_NONE || ( m_stealthLook == STEALTHLOOK_INVISIBLE
+		&& ( m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY || m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED ) ) )
+	{
+		if( m_stealthShownLastMs == 0 || theStealthClockMs - m_stealthShownLastMs > STEALTH_SHOWN_MS )
+			m_stealthShownSinceMs = theStealthClockMs;
+		m_stealthShownLastMs = theStealthClockMs;
+	}
+
+	// A detected enemy's heat casts nothing, as the heat vision never did.  On Direct3D 11 the shadow
+	// changes at the fade's middle, with the body: a heat over paint keeps the paint's shadow for its
+	// first half (going) or last half (coming back), and an enemy going into its cloak keeps it until
+	// half its body is gone.  The others switch at the look, as they always did.
 	if ( getObject() && !getObject()->isEffectivelyDead() )
-		setShadowsEnabled( m_stealthLook != STEALTHLOOK_VISIBLE_DETECTED );
+	{
+		Bool shadows;
+		if( stealthFadesByShader() )
+		{
+			const Bool heat = m_stealthLook == STEALTHLOOK_VISIBLE_DETECTED || m_stealthDrawnLook == STEALTHLOOK_VISIBLE_DETECTED;
+			const Bool cloakingOut = m_stealthLook == STEALTHLOOK_INVISIBLE
+				&& ( m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY || m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED );
+			if( heat )
+				shadows = m_stealthOverPaint && m_stealthDrawnLook == STEALTHLOOK_VISIBLE_DETECTED && m_stealthFade < 0.5f;
+			else if( m_stealthLook == STEALTHLOOK_INVISIBLE )
+				shadows = cloakingOut && m_stealthFade < 0.5f;
+			else
+				// an enemy coming in out of nothing (it fired) casts from its middle on
+				shadows = !( m_stealthEnemy && m_stealthLook == STEALTHLOOK_NONE && m_stealthFade >= 0.5f
+					&& m_stealthDrawnLook == STEALTHLOOK_VISIBLE_FRIENDLY );
+		}
+		else
+			shadows = m_stealthLook != STEALTHLOOK_VISIBLE_DETECTED
+				&& !( m_stealthDrawnLook == STEALTHLOOK_VISIBLE_DETECTED && m_stealthFade > 0.0f );
+		setShadowsEnabled( shadows );
+	}
 
 
 
@@ -3373,6 +3898,19 @@ void Drawable::draw( View *view )
 #else
 		transformMtx.postMul(*getInstanceMatrix());
 #endif
+	}
+
+	// Burning away where it stood (takeDissolve): held at that height while the object sinks, and how
+	// far the burn has gone, moved on between ticks by the clock and held still with the game paused.
+	if( m_dissolveStartFrame != 0 )
+	{
+		Real between = 0.0f;
+		if( theStealthClockMs > theDissolveFrameMs )
+			between = min( 1.0f, (Real)( theStealthClockMs - theDissolveFrameMs ) * (Real)LOGICFRAMES_PER_SECOND * 0.001f );
+		const Real burned = ( (Real)( theDissolveFrame - m_dissolveStartFrame ) + between ) / (Real)m_dissolveFrames;
+		m_dissolve = burned < 1.0f ? burned : 1.0f;
+		// by the difference, so an instance matrix's own lift is kept
+		transformMtx.Adjust_Z_Translation( m_dissolveZ - getTransformMatrix()->Get_Z_Translation() );
 	}
 
 	applyPhysicsXform(&transformMtx);
@@ -3536,7 +4074,7 @@ Real Drawable_attackOrderSeconds( DrawableID id )
 	return -1.0f;
 }
 
-/** The objects the local player's orders were aimed at. Each one's model blips full red
+/** The objects the local player's orders were aimed at. Each one's model blips in his house colour
 	* ORDER_FLASH_BLIPS times, the instant the click lands, as quick click feedback: lit, dark, lit, off.
 	* The tint goes on and off outright through the selection colour (setOrderFlash, getSelectionColor),
 	* not the selection flash's envelope, which steps on logic frames and fades. A phase lasts its
@@ -3577,8 +4115,37 @@ void Drawable_noteOrderTarget( ObjectID target )
 	s_orderTargets.push_back( stamp );
 }
 
+/** The order flash's tint from the local player's house colour. W3DScene sums it into every scene
+	* light and the ambient, two to four times over on a face, so a plain positive colour only pushes a
+	* bright target toward white. The hue is the colour's offset from its own grey, stretched to the same
+	* reach for every house colour (a pale one would otherwise barely show), so the colour's own channels
+	* rise and the others fall, with a small lift on top. A grey house colour just brightens. Full red
+	* came out at (0.5, -0.6, -0.6) before and read too strong; it is (0.55, -0.2, -0.2) here. */
+static void updateOrderFlashTint( void )
+{
+	const Player *local = ThePlayerList ? ThePlayerList->getLocalPlayer() : NULL;
+	if( local == NULL )
+		return;
+	RGBColor house;
+	house.setFromInt( clientPlayerColor( local ) );
+	const Real grey = ( house.red + house.green + house.blue ) / 3.0f;
+	const Real dr = house.red - grey, dg = house.green - grey, db = house.blue - grey;
+	const Real reach = MAX( fabs( dr ), MAX( fabs( dg ), fabs( db ) ) );
+	const Real HUE = 0.5f;		// the largest channel's push off grey
+	const Real LIFT = 0.05f;
+	if( reach < 0.05f )
+	{
+		s_orderFlashTint.Set( 0.3f, 0.3f, 0.3f );
+		return;
+	}
+	const Real k = HUE / reach;
+	s_orderFlashTint.Set( dr * k + LIFT, dg * k + LIFT, db * k + LIFT );
+}
+
 void Drawable_flashOrderTargets( void )
 {
+	if( !s_orderTargets.empty() )
+		updateOrderFlashTint();
 	for( size_t i = 0; i < s_orderTargets.size(); ++i )
 	{
 		OrderTargetStamp& stamp = s_orderTargets[ i ];
@@ -3924,9 +4491,9 @@ void Drawable::drawAltitudeLine( void )
 		startY = topScreen.y + dy * ( trim / length );
 	}
 
-	// The owner's colour on the line, the ring and the disc inside it, so whose plane is over this
-	// spot reads from the ground as well as from the sky. Civilians and anything without a colour
-	// borrow the old white.
+	// The owner's colour on the line and the diamond at its foot, so whose plane is over this spot
+	// reads from the ground as well as from the sky. Civilians and anything without a colour borrow
+	// the old white.
 	UnsignedByte ownerR = 255, ownerG = 255, ownerB = 255;
 	const Player *owner = obj->getControllingPlayer();
 	if( owner != NULL && owner->getPlayerColor() != 0 )
@@ -3935,93 +4502,25 @@ void Drawable::drawAltitudeLine( void )
 		GameGetColorComponents( clientPlayerColor( owner ), &ownerR, &ownerG, &ownerB, &a );
 	}
 
-	//
-	// One pixel of the owner's colour inside three of near black, so it holds on snow and sand alike.
-	// Faint where it leaves the plane, firm where it meets the ground: the foot is the answer, the
-	// top is only where the question came from.
-	//
-	const Int SEGMENTS = 8;
+	// One even pixel of the owner's colour inside three of faint black, so it holds on snow and sand
+	// alike without weighing on the picture.
 	if( lineLength > 2.0f )
 	{
-		const Real sx = ( bottomScreen.x - startX ) / SEGMENTS, sy = ( bottomScreen.y - startY ) / SEGMENTS;
-		for( Int pass = 0; pass < 2; ++pass )
-		{
-			for( Int i = 0; i < SEGMENTS; ++i )
-			{
-				const Int step = i + 1;
-				const Color color = pass == 0
-					? GameMakeColor( 0, 0, 0, (UnsignedByte)( 20 + ( 120 - 20 ) * step / SEGMENTS ) )
-					: GameMakeColor( ownerR, ownerG, ownerB, (UnsignedByte)( 50 + ( 220 - 50 ) * step / SEGMENTS ) );
-				TheDisplay->drawLine( REAL_TO_INT( startX + sx * i ), REAL_TO_INT( startY + sy * i ),
-															REAL_TO_INT( startX + sx * step ), REAL_TO_INT( startY + sy * step ),
-															pass == 0 ? 3.0f : 1.0f, color );
-			}
-		}
+		TheDisplay->drawLine( REAL_TO_INT( startX ), REAL_TO_INT( startY ), bottomScreen.x, bottomScreen.y, 3.0f, GameMakeColor( 0, 0, 0, 80 ) );
+		TheDisplay->drawLine( REAL_TO_INT( startX ), REAL_TO_INT( startY ), bottomScreen.x, bottomScreen.y, 1.0f, GameMakeColor( ownerR, ownerG, ownerB, 150 ) );
 	}
 
-	//
-	// A ring lying on the ground at the foot. It is flat on the terrain, so the camera squashes it to
-	// an ellipse exactly as it does the ground: a faint disc of the owner's colour, then a two pixel
-	// ring of it inside a dark one a pixel wider on each side.
-	//
+	// A small diamond at the foot, a pixel of dark round it, flat on the screen whatever the camera.
 	if( !bottomOn )
 		return;
-
-	const Real ringRadius = MAX( 6.0f, MIN( 18.0f, obj->getGeometryInfo().getMajorRadius() * 0.6f ) );
-	const Int RING_POINTS = 20;
-	ICoord2D ring[ RING_POINTS ];
-	Bool ringOn[ RING_POINTS ];
-	Bool allOn = TRUE;
-	for( Int i = 0; i < RING_POINTS; ++i )
-	{
-		const Real angle = 2.0f * PI * i / RING_POINTS;
-		Coord3D p = bottom;
-		p.x += ringRadius * Cos( angle );
-		p.y += ringRadius * Sin( angle );
-		ringOn[ i ] = TheTacticalView->worldToScreen( &p, &ring[ i ] );
-		allOn = allOn && ringOn[ i ];
-	}
-
-	// the disc, one screen row at a time across the ellipse; it is convex, so each row is one span
-	if( allOn )
-	{
-		Int minY = ring[ 0 ].y, maxY = ring[ 0 ].y;
-		for( Int i = 1; i < RING_POINTS; ++i )
-		{
-			minY = MIN( minY, ring[ i ].y );
-			maxY = MAX( maxY, ring[ i ].y );
-		}
-		const Color discColor = GameMakeColor( ownerR, ownerG, ownerB, 45 );
-		for( Int y = minY; y <= maxY; ++y )
-		{
-			const Real rowY = y + 0.5f;
-			Real left = 1e9f, right = -1e9f;
-			for( Int i = 0; i < RING_POINTS; ++i )
-			{
-				const ICoord2D &a = ring[ i ];
-				const ICoord2D &b = ring[ ( i + 1 ) % RING_POINTS ];
-				if( a.y == b.y || rowY < MIN( a.y, b.y ) || rowY > MAX( a.y, b.y ) )
-					continue;
-				const Real x = a.x + ( rowY - a.y ) * ( b.x - a.x ) / (Real)( b.y - a.y );
-				left = MIN( left, x );
-				right = MAX( right, x );
-			}
-			if( right > left )
-				TheDisplay->drawFillRect( REAL_TO_INT( left ), y, REAL_TO_INT( right - left ), 1, discColor );
-		}
-	}
-
-	// a foot at the screen's edge keeps the part of its ring still on the screen
 	for( Int pass = 0; pass < 2; ++pass )
 	{
-		const Real width = pass == 0 ? 4.0f : 2.0f;
-		const Color color = pass == 0 ? GameMakeColor( 0, 0, 0, 150 ) : GameMakeColor( ownerR, ownerG, ownerB, 230 );
-		for( Int i = 0; i < RING_POINTS; ++i )
+		const Int h = pass == 0 ? 4 : 3;
+		const Color color = pass == 0 ? GameMakeColor( 0, 0, 0, 200 ) : GameMakeColor( ownerR, ownerG, ownerB, 255 );
+		for( Int dy = -h; dy <= h; ++dy )
 		{
-			const Int j = ( i + 1 ) % RING_POINTS;
-			if( !ringOn[ i ] || !ringOn[ j ] )
-				continue;
-			TheDisplay->drawLine( ring[ i ].x, ring[ i ].y, ring[ j ].x, ring[ j ].y, width, color );
+			const Int w = h - ( dy < 0 ? -dy : dy );
+			TheDisplay->drawFillRect( bottomScreen.x - w, bottomScreen.y + dy, 2 * w + 1, 1, color );
 		}
 	}
 }
@@ -4040,6 +4539,15 @@ void Drawable::drawIconUI( void )
 		 -directorrecord keeps the health bar alone: a cup film has to show who is losing a fight. */
 	const Bool barOnly = CinemaDirector_hidesHud();
 	if( barOnly && !TheGlobalData->m_directorRecord )
+		return;
+
+	// a Direct Strike plot unit is a piece on a board: the board shows nothing over it
+	if( m_iconUIHidden )
+		return;
+
+	// A unit the logic hides from this player shows nothing over it, though its body may still be
+	// fading out on Direct3D 11: the bar would outlive the body and say where it went.
+	if( m_stealthLook == STEALTHLOOK_INVISIBLE )
 		return;
 
 	if( TheGameLogic->getDrawIconUI() && (TheScriptEngine->getFade()==ScriptEngine::FADE_NONE) )
@@ -4198,6 +4706,23 @@ Bool Drawable_emptySeatsShow( Bool isStructure, Bool isGarrisonable, Bool isHeal
 }
 
 // ------------------------------------------------------------------------------------------------
+Bool Drawable_hitFlashDue( UnsignedInt hitFrame, UnsignedInt flashedHitFrame, UnsignedInt now, UnsignedInt window,
+													 UnsignedInt cooldown )
+{
+	// ActiveBody's "never hit" stamp is 0xffffffff, in the future of every frame
+	if( hitFrame == flashedHitFrame || hitFrame > now )
+		return FALSE;
+	// a hit older than the flash itself is one this drawable never saw happen: the first look after a
+	// load, or after the box was ticked mid-match, finds every old stamp and lights nothing
+	if( now - hitFrame >= window )
+		return FALSE;
+	// under steady fire the body restamps every shot, and answering each one kept a tank red nine
+	// frames in ten: a hit inside the cooldown of the last flash stays dark (a never or future stamp
+	// there is no last flash)
+	return flashedHitFrame > now || now - flashedHitFrame >= cooldown;
+}
+
+// ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
 Int Drawable_pipPixel( Real uiScale )
 {
@@ -4206,8 +4731,24 @@ Int Drawable_pipPixel( Real uiScale )
 	return max( 1, (Int)( uiScale / 1.8f + 0.5f ) );
 }
 
+// ------------------------------------------------------------------------------------------------
+Real Drawable_pipScale( Real uiScale, Real zoom )
+{
+	// at the default camera and closer the chips keep their whole step; pulled back past it they
+	// shrink as the health bar's width does, so a far view of a town is not a field of seat rows
+	// wider than the buildings under them
+	const Real k = (Real)Drawable_pipPixel( uiScale );
+	return zoom > 1.0f ? k / zoom : k;
+}
+
 namespace
 {
+	// n chip pixels at s screen pixels each, never under `least`
+	Int pipLen( Int n, Real s, Int least )
+	{
+		return max( least, (Int)( n * s + 0.5f ) );
+	}
+
 	// the first free row under a bar nothing hangs from: the selection frame's row and one clear
 	Int pipsClearTop( const IRegion2D *bar )
 	{
@@ -4216,28 +4757,28 @@ namespace
 
 	// the first row's top: past the selection frame's row, whether or not it is drawn, then three
 	// clear pixels, so the row never touches the bar and does not jump when the unit is selected
-	Int pipsTop( const IRegion2D *bar, Int k )
+	Int pipsTop( const IRegion2D *bar, Real s )
 	{
-		return bar->lo.y + max( 3, (Int)(bar->hi.y - bar->lo.y) ) + 1 + 3 * k;
+		return bar->lo.y + max( 3, (Int)(bar->hi.y - bar->lo.y) ) + 1 + pipLen( 3, s, 1 );
 	}
 
 	//
-	// The shapes are masks in 1080p pixels, each pixel k screen pixels square: a seat is a 6x6 chip
-	// with its corners cut, a round a 4x8 slug with a 2 pixel tip. The outer mask is the 1 pixel edge,
-	// what lies inside every neighbour is the fill.
+	// The shapes are masks in 1080p pixels, each pixel s screen pixels square: a seat is a 6x6 chip
+	// with its corners cut, a round a 4x8 slug with a 2 pixel tip. The outer mask is the edge `e`
+	// thick, what lies inside every neighbour is the fill.
 	//
-	void fillChip( Int x, Int y, Int k, Color edge, Color fill )
+	void fillChip( Int x, Int y, Int c, Int e, Color edge, Color fill )
 	{
-		TheDisplay->drawFillRect( x + k, y, 4 * k, 6 * k, edge );
-		TheDisplay->drawFillRect( x, y + k, 6 * k, 4 * k, edge );
-		TheDisplay->drawFillRect( x + k, y + k, 4 * k, 4 * k, fill );
+		TheDisplay->drawFillRect( x + e, y, c - 2 * e, c, edge );
+		TheDisplay->drawFillRect( x, y + e, c, c - 2 * e, edge );
+		TheDisplay->drawFillRect( x + e, y + e, c - 2 * e, c - 2 * e, fill );
 	}
 
-	void fillSlug( Int x, Int y, Int k, Color edge, Color fill )
+	void fillSlug( Int x, Int y, Int w, Int h, Int e, Color edge, Color fill )
 	{
-		TheDisplay->drawFillRect( x + k, y, 2 * k, k, edge );
-		TheDisplay->drawFillRect( x, y + k, 4 * k, 7 * k, edge );
-		TheDisplay->drawFillRect( x + k, y + k, 2 * k, 6 * k, fill );
+		TheDisplay->drawFillRect( x + e, y, w - 2 * e, e, edge );
+		TheDisplay->drawFillRect( x, y + e, w, h - e, edge );
+		TheDisplay->drawFillRect( x + e, y + e, w - 2 * e, h - 2 * e, fill );
 	}
 }
 
@@ -4248,9 +4789,29 @@ namespace
 // ------------------------------------------------------------------------------------------------
 Int Drawable::loadPips( const IRegion2D *healthBarRegion, Bool draw ) const
 {
-	const Int k = Drawable_pipPixel( TheUIScale() );
+	//
+	// a building's row is half as big again: under a house's wide bar the 6 pixel chips of a Troop
+	// Crawler read as a speck and players missed that it was garrisoned. The same masks and the same
+	// zoom curve, only a larger pixel, so pulled back to twice the default camera a seat is still a
+	// 5 pixel chip with a fill where a vehicle's has already turned to dots.
+	//
+	const Object *obj = getObject();
+	const Real STRUCTURE_PIP_SCALE = 1.5f;
+	const Real s = Drawable_pipScale( TheUIScale(), TheTacticalView->getZoom() )
+		* ( obj && obj->isKindOf( KINDOF_STRUCTURE ) ? STRUCTURE_PIP_SCALE : 1.0f );
+	const Int e = pipLen( 1, s, 1 );		// the edge
+	const Int gap = pipLen( 2, s, 1 );
+	const Int c = pipLen( 6, s, 2 );		// a seat's side
+	//
+	// Zoomed far enough out that a chip's corners would leave under two pixels of fill (a three pixel
+	// chip drew a plus with one pixel of colour), both rows turn to plain dots of the seat's or the
+	// round's colour, the light edge's when free. A dark rim inside a dot that small left one pixel
+	// of colour and read dark, lit and free alike, and a dot never reaches four pixels: the switch
+	// comes at three.
+	//
+	const Bool dots = c - 2 * e < 2;
 	const Int left = healthBarRegion->lo.x;
-	Int y = pipsTop( healthBarRegion, k );
+	Int y = pipsTop( healthBarRegion, s );
 	Int bottom = pipsClearTop( healthBarRegion );
 	Int total, full, infantry;
 
@@ -4263,15 +4824,24 @@ Int Drawable::loadPips( const IRegion2D *healthBarRegion, Bool draw ) const
 	// rounds: amber slugs, six pixels apart
 	if( ammoPipCounts( total, full ) )
 	{
+		// as wide as a fill inside the edge needs while the chips still have one
+		const Int w = dots ? pipLen( 4, s, 2 ) : max( pipLen( 4, s, 2 ), 2 * e + 1 );
+		const Int h = pipLen( 8, s, 3 );
 		if( draw )
 		{
 			const Color ROUND = GameMakeColor( 255, 190, 48, 255 );
+			const Int pitch = max( w + 1, pipLen( 6, s, 1 ) );
 			for( Int i = 0; i < total; ++i )
-				fillSlug( left + i * 6 * k, y, k, i < full ? EDGE : EMPTY_EDGE, i < full ? ROUND : EMPTY_FILL );
+			{
+				if( dots )
+					TheDisplay->drawFillRect( left + i * pitch, y, w, h, i < full ? ROUND : EMPTY_EDGE );
+				else
+					fillSlug( left + i * pitch, y, w, h, e, i < full ? EDGE : EMPTY_EDGE, i < full ? ROUND : EMPTY_FILL );
+			}
 		}
-		y += 8 * k;
-		bottom = y + 2 * k;
-		y += 2 * k;		// a unit carrying both keeps its seats under its rounds
+		y += h;
+		bottom = y + gap;
+		y += gap;		// a unit carrying both keeps its seats under its rounds
 	}
 
 	// seats: soldiers first in green, anything else aboard in blue, then the free seats; eight apart
@@ -4283,11 +4853,16 @@ Int Drawable::loadPips( const IRegion2D *healthBarRegion, Bool draw ) const
 			const Color VEHICLE = GameMakeColor( 110, 190, 255, 255 );
 			const Int soldiers = min( infantry, full );
 			for( Int i = 0; i < total; ++i )
-				fillChip( left + i * 8 * k, y, k, i < full ? EDGE : EMPTY_EDGE,
-									i < soldiers ? SOLDIER : i < full ? VEHICLE : EMPTY_FILL );
+			{
+				const Color fill = i < soldiers ? SOLDIER : i < full ? VEHICLE : EMPTY_FILL;
+				if( dots )
+					TheDisplay->drawFillRect( left + i * ( c + gap ), y, c, c, i < full ? fill : EMPTY_EDGE );
+				else
+					fillChip( left + i * ( c + gap ), y, c, e, i < full ? EDGE : EMPTY_EDGE, fill );
+			}
 		}
-		y += 6 * k;
-		bottom = y + 2 * k;
+		y += c;
+		bottom = y + gap;
 	}
 	return bottom;
 }
@@ -4495,6 +5070,21 @@ void Drawable::drawBattlePlans( const IRegion2D *healthBarRegion )
 }
 
 // ------------------------------------------------------------------------------------------------
+/** Where drawUIText puts the control group digit's left edge across the screen. drawVeterancy asks
+	* it too, to keep the chevrons off the digit. */
+// ------------------------------------------------------------------------------------------------
+static Int groupNumberX( const IRegion2D *healthBarRegion )
+{
+	Int xPos = healthBarRegion->lo.x;
+	if (TheDrawGroupInfo->m_usingPixelOffsetX) {
+		xPos += TheDrawGroupInfo->m_pixelOffsetX;
+	} else {
+		xPos += (healthBarRegion->width() * TheDrawGroupInfo->m_percentOffsetX);
+	}
+	return xPos;
+}
+
+// ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
 void Drawable::drawUIText()
 {
@@ -4520,14 +5110,8 @@ void Drawable::drawUIText()
 
 	if (groupNum > NO_HOTKEY_SQUAD && groupNum < NUM_HOTKEY_SQUADS ) 
 	{
-		Int xPos = healthBarRegion->lo.x;
+		Int xPos = groupNumberX( healthBarRegion );
 		Int yPos = healthBarRegion->lo.y;
-
-		if (TheDrawGroupInfo->m_usingPixelOffsetX) {
-			xPos += TheDrawGroupInfo->m_pixelOffsetX;
-		} else {
-			xPos += (healthBarRegion->width() * TheDrawGroupInfo->m_percentOffsetX);
-		}
 
 		if (TheDrawGroupInfo->m_usingPixelOffsetY) {
 			yPos += TheDrawGroupInfo->m_pixelOffsetY;
@@ -4545,7 +5129,9 @@ void Drawable::drawUIText()
 	}
 
 
-	if ( obj->getFormationID() != NO_FORMATION_ID )
+	// Direct Strike puts every wave in a formation to hold it to its slowest unit's speed; the player
+	// never made it, so it wears no F there
+	if ( obj->getFormationID() != NO_FORMATION_ID && ( TheDirectStrikeDirector == NULL || !TheDirectStrikeDirector->isActive() ) )
 	{
 		//draw an F, here
 		Coord3D p;
@@ -5294,12 +5880,44 @@ void Drawable::drawVeterancy( const IRegion2D *healthBarRegion )
 	// bar's middle over its right end, which sat on the old ammo strip: an amber chevron on the
 	// last amber round. Beside the bar nothing else is drawn.
 	//
+	// Without one (smart mode on a unit nobody selected or hurt) the right end is empty air a
+	// screen-scaled bar's width from a small unit: an ejected pilot, which select-all skips and
+	// nothing shoots, wore his rank floating off to one side. They sit centred over the unit then,
+	// just above where the bar would be.
+	//
 	if( healthBarRegion )
 	{
-		const Int barHeight = max( 3, (Int)(healthBarRegion->hi.y - healthBarRegion->lo.y) );
-		const Int x = healthBarRegion->hi.x + 2;
-		const Int y = healthBarRegion->lo.y + barHeight / 2 - REAL_TO_INT( vetBoxHeight * 0.5f );
-		TheDisplay->drawImage( image, x, y, x + REAL_TO_INT( vetBoxWidth ), y + REAL_TO_INT( vetBoxHeight ) );
+		const Int w = REAL_TO_INT( vetBoxWidth );
+		const Int h = REAL_TO_INT( vetBoxHeight );
+		Int x, y;
+		if( wearsHealthBar() )
+		{
+			const Int barHeight = max( 3, (Int)(healthBarRegion->hi.y - healthBarRegion->lo.y) );
+			x = healthBarRegion->hi.x + 2;
+			y = healthBarRegion->lo.y + barHeight / 2 - REAL_TO_INT( vetBoxHeight * 0.5f );
+		}
+		else
+		{
+			// the region runs from 0.45 of its width left of the unit to 0.55 right (computeHealthRegion)
+			const Int unitX = healthBarRegion->lo.x + REAL_TO_INT( (healthBarRegion->hi.x - healthBarRegion->lo.x) * 0.45f );
+			x = unitX - w / 2;
+			y = healthBarRegion->lo.y - h;
+
+			// the control group digit stands at the region's left end, about as high: start past it
+			const Player *owner = obj->getControllingPlayer();
+			const Int groupNum = owner ? owner->getSquadNumberForObject( obj ) : NO_HOTKEY_SQUAD;
+			if( obj->isLocallyControlled() && groupNum > NO_HOTKEY_SQUAD && groupNum < NUM_HOTKEY_SQUADS )
+			{
+				DisplayString *digit = TheDisplayStringManager->getGroupNumeralString( groupNum );
+				if( digit )
+					x = max( x, groupNumberX( healthBarRegion ) + digit->getWidth() + 1 );
+			}
+
+			// a disabled unit's lightning sits over the region's left end, its foot on the bar's line
+			if( m_iconInfo && m_iconInfo->m_icon[ ICON_DISABLED ] )
+				y -= m_iconInfo->m_icon[ ICON_DISABLED ]->getCurrentFrameHeight();
+		}
+		TheDisplay->drawImage( image, x, y, x + w, y + h );
 		return;
 	}
 
@@ -5581,65 +6199,78 @@ void Drawable::healthBarColors( Real healthRatio, Color *color, Color *outlineCo
 }
 
 //-------------------------------------------------------------------------------------------------
+/** Whether this drawable wears a health bar this frame. drawHealthBar draws one only when this says
+	* so, and drawVeterancy asks it too: chevrons beside a bar that is not there float off to one side
+	* of the unit. */
+//-------------------------------------------------------------------------------------------------
+Bool Drawable::wearsHealthBar( void ) const
+{
+	// m_showObjectHealth is the debug master switch (a cheat key toggles it); which units wear a bar
+	// while it is on is the player's HealthBars setting, applied last once the health is known
+	if( !TheGlobalData->m_showObjectHealth )
+		return FALSE;
+
+	const Object *obj = getObject();
+
+	// if no object, nothing to do
+	if( obj == NULL )
+		return FALSE;
+
+	// effect objects, scenery and death puppets wear none (Drawable_kindShowsHealthBar)
+	if( !Drawable_kindShowsHealthBar( obj->getTemplate()->getKindOfMask() ) )
+		return FALSE;
+
+	if( obj->isKindOf( KINDOF_STRUCTURE ) )
+	{
+		const ContainModuleInterface *contain = obj->getContain();
+		const Bool isBridge = obj->isKindOf( KINDOF_BRIDGE ) ||
+													obj->isKindOf( KINDOF_LANDMARK_BRIDGE ) ||
+													obj->isKindOf( KINDOF_BRIDGE_TOWER );
+		//
+		// "nobody's" is a side test, not a player-pointer test: a map hands its houses either to
+		// the neutral player or to a Civilian-faction player of its own, and both are equally not
+		// in the match. Every faction anyone plays is a playable side, so a captured tech building
+		// or a rebuilt GLA hole is owned the moment it changes hands.
+		//
+		const Player *owner = obj->getControllingPlayer();
+		const Bool isUnowned = owner == NULL || !owner->isPlayableSide();
+
+		if( !Drawable_structureShowsHealthBar( isBridge, isUnowned,
+																					 contain != NULL && contain->isGarrisonable(),
+																					 obj->isKindOf( KINDOF_CAPTURABLE ) ) )
+			return FALSE;
+	}
+
+	// get the health and max health
+	const BodyModuleInterface *body = obj->getBodyModule();
+	const Real health = body->getHealth();
+	const Real maxHealth = body->getMaxHealth();
+
+	// if no max health or health at all we will draw nothing
+	if( maxHealth == 0.0f || health == 0.0f )
+		return FALSE;
+
+	// the player's setting decides who wears one.  It is tested last because smart mode needs the
+	// health, and the health needs the body module.
+	return Drawable_healthBarModeShows( TheGlobalData->m_healthBarMode,
+																			isSelected(),
+																			TheInGameUI != NULL &&
+																				TheInGameUI->getMousedOverDrawableID() == getID(),
+																			health < maxHealth );
+}
+
+//-------------------------------------------------------------------------------------------------
 void Drawable::drawHealthBar(const IRegion2D* healthBarRegion)
 {
 	if (!healthBarRegion)
 		return;
 
-	// m_showObjectHealth is the debug master switch (a cheat key toggles it); which units wear a bar
-	// while it is on is the player's HealthBars setting, applied further down once the health is known
-	if( TheGlobalData->m_showObjectHealth )
+	if( wearsHealthBar() )
 	{
 		Object *obj = getObject();
-
-		// if no object, nothing to do
-		if( obj == NULL )
-			return;
-
-		// effect objects, scenery and death puppets wear none (Drawable_kindShowsHealthBar)
-		if( !Drawable_kindShowsHealthBar( obj->getTemplate()->getKindOfMask() ) )
-			return;
-
-		if( obj->isKindOf( KINDOF_STRUCTURE ) )
-		{
-			const ContainModuleInterface *contain = obj->getContain();
-			const Bool isBridge = obj->isKindOf( KINDOF_BRIDGE ) ||
-														obj->isKindOf( KINDOF_LANDMARK_BRIDGE ) ||
-														obj->isKindOf( KINDOF_BRIDGE_TOWER );
-			//
-			// "nobody's" is a side test, not a player-pointer test: a map hands its houses either to
-			// the neutral player or to a Civilian-faction player of its own, and both are equally not
-			// in the match. Every faction anyone plays is a playable side, so a captured tech building
-			// or a rebuilt GLA hole is owned the moment it changes hands.
-			//
-			const Player *owner = obj->getControllingPlayer();
-			const Bool isUnowned = owner == NULL || !owner->isPlayableSide();
-
-			if( !Drawable_structureShowsHealthBar( isBridge, isUnowned,
-																						 contain != NULL && contain->isGarrisonable(),
-																						 obj->isKindOf( KINDOF_CAPTURABLE ) ) )
-				return;
-		}
-
-		// get body module of object
 		BodyModuleInterface *body = obj->getBodyModule();
-
-		// get the health and max health
 		Real health = body->getHealth();
 		Real maxHealth = body->getMaxHealth();
-
-		// if no max health or health at all we will draw nothing
-		if( maxHealth == 0.0f || health == 0.0f )
-			return;
-
-		// the player's setting decides who wears one.  It is tested here rather than at the top of the
-		// function because smart mode needs the health, and the health needs the body module.
-		if( !Drawable_healthBarModeShows( TheGlobalData->m_healthBarMode,
-																			isSelected(),
-																			TheInGameUI != NULL &&
-																				TheInGameUI->getMousedOverDrawableID() == getID(),
-																			health < maxHealth ) )
-			return;
 
 		// what is our health ratio
 		Real healthRatio = health / maxHealth;
@@ -5987,7 +6618,10 @@ void Drawable::flushModelCondition( Bool onDemand ) const
 		return;
 	}
 	// a shell another drawable's work reaches before its own turn in the flush: the render objects
-	// come first, as they did in the constructor
+	// come first, as they did in the constructor; one the same tick destroyed keeps its states unapplied
+	// and is deleted at the flush unbuilt (doPendingClientWork)
+	if (m_renderPending && m_doomed)
+		return;
 	if (m_renderPending)
 		const_cast<Drawable*>(this)->buildRenderObjects();
 	LogicThread::census( onDemand ? LogicThread::CENSUS_ON_DEMAND_FLUSH : LogicThread::CENSUS_MODEL_CONDITION );
@@ -6042,6 +6676,11 @@ void Drawable::flushModelCondition( Bool onDemand ) const
 //-------------------------------------------------------------------------------------------------
 void Drawable::doPendingClientWork( Bool onDemand )
 {
+	// a shell the same tick destroyed is never drawn: a bone read on it (a queued FX, a death effect at
+	// its bones) finds no render object, which every draw module answers as no bones, rather than
+	// building one for flushDestroyedDrawables to delete
+	if (m_renderPending && m_doomed)
+		return;
 	if (m_renderPending)
 		buildRenderObjects();
 	if (m_isModelDirty || !m_pendingSteps.empty())
@@ -6567,7 +7206,12 @@ void	Drawable::setTimeOfDay(TimeOfDay tod)
 	startAmbientSound(dt, tod);
 
 	ModelConditionFlags c = m_conditionState;
-	c.set(MODELCONDITION_NIGHT, (tod == TIME_OF_DAY_NIGHT) ? 1 : 0);
+	// under the day and night cycle the object's own lights at this frame, never the hour (DayNightCycle.h)
+	const Object *obj = getObject();
+	const Bool night = DayNight_isOn()
+		? (obj != NULL && TheGameLogic != NULL && DayNight_objectLightsOn(obj, TheGameLogic->getFrame()))
+		: tod == TIME_OF_DAY_NIGHT;
+	c.set(MODELCONDITION_NIGHT, night ? 1 : 0);
 	replaceModelConditionFlags(c);
 }
 
@@ -7535,6 +8179,17 @@ void Drawable::xfer( Xfer *xfer )
 		m_stealthLook = STEALTHLOOK_NONE;
 		m_stealthDrawnLook = STEALTHLOOK_NONE;
 		m_stealthFade = 0.0f;
+		m_stealthOverPaint = FALSE;
+		m_stealthHeatHeld = 0.0f;
+		m_stealthAmber = 0.0f;
+		m_stealthShownSinceMs = 0;
+		m_stealthShownLastMs = 0;
+		m_stealthClockMs = 0;
+		m_stealthLookKnown = FALSE;
+		m_stealthEnemy = FALSE;
+		// a loaded unit is not a new one: no provisional look (takeLookForDraw)
+		m_stealthProvisionChecked = TRUE;
+		m_stealthProvisionalFrame = 0;
 		// Also, need to update the hidden status for all sub-modules.
 		if (m_hidden || m_hiddenByStealth) {
 			updateHiddenStatus();

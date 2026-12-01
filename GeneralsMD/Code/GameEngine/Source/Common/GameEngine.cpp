@@ -41,6 +41,7 @@
 #include <thread>		// the picture cap spins its last millisecond on std::this_thread::yield
 
 #include "Lib/WideCharFns.h"
+#include "Common/EarlyCommandLine.h"
 
 #include "Common/ActionManager.h"
 #include "Common/AudioAffect.h"
@@ -67,6 +68,7 @@
 #include "Common/LocalFileSystem.h"
 #include "Common/CDManager.h"
 #include "Common/GlobalData.h"
+#include "Common/InstallFiles.h"
 #include "Common/OptionsCatalog.h"		// frameRateLimitForLevel, the picture cap's rate
 #include "Common/PerfTimer.h"
 #include "Common/JobSystem.h"
@@ -76,6 +78,7 @@
 #include "Common/NameKeyGenerator.h"
 #include "Common/ModuleFactory.h"
 #include "Common/Debug.h"
+#include "Common/StackDump.h"		// the recent throws' stacks, when an exception ends the game
 #include "Common/GameState.h"
 #include "Common/GameStateMap.h"
 #include "Common/Science.h"
@@ -98,6 +101,7 @@
 #include "GameLogic/Armor.h"
 #include "GameLogic/AI.h"
 #include "GameLogic/AIPathfind.h"		// the headless run summary reports the match's pathfinder totals
+#include "GameLogic/AodDirector.h"		// -aodlevel
 #include "GameLogic/CaveSystem.h"
 #include "GameLogic/CrateSystem.h"
 #include "GameLogic/Damage.h"
@@ -112,6 +116,7 @@
 #include "GameLogic/ScriptEngine.h"
 #include "GameLogic/SidesList.h"
 
+#include "GameClient/CampaignManager.h"		// -campaign
 #include "GameClient/ChromaKeyboard.h"
 #include "GameClient/CinemaDirector.h"
 #include "GameClient/Display.h"
@@ -180,8 +185,11 @@ void DeepCRCSanityCheck::reset(void)
 	// EA wrote the whole deep CRC out to CRCAfter<n>Maps.dat in the user data folder here, on every
 	// player's machine, for a comparison only this function makes and only against the number.  A
 	// folder that refused the write threw out of the shell map's first frame as "Uncaught exception
-	// in WinMain"; the number alone is all the check needs.
-	UnsignedInt thisCRC = TheGameLogic->getCRC( CRC_RECALC );
+	// in WinMain"; the number alone is all the check needs.  Not the light CRC a frame sends, though:
+	// that one folds in the logic random seed, which every match moves and the next match seeds again,
+	// so it differed after every game and Debug asserted on the first reset after one.  EA's deep CRC
+	// was taken in save mode and never had the seed in it.
+	UnsignedInt thisCRC = TheGameLogic->getCRC( CRC_RECALC_WITHOUT_SEED );
 
 	DEBUG_LOG(("DeepCRCSanityCheck: CRC is %X\n", thisCRC));
 	DEBUG_ASSERTCRASH(timesThrough == 0 || thisCRC == lastCRC,
@@ -201,12 +209,37 @@ GameEngine *TheGameEngine = NULL;
 SubsystemInterfaceList* TheSubsystemList = NULL;
 
 //-------------------------------------------------------------------------------------------------
+/* Two machines died of 0xC0000374 at every stage from the EA logo to a map load, four times with the
+	 log ending just before the Direct3D device was made: something writes past a heap block while the
+	 game starts, and the heap only notices later, somewhere else.  The process heap is walked before and
+	 after every subsystem's init, and the first walk that finds it broken says between which two, which
+	 is the line a crash report's log tail carries.  Startup only; once broken, no more walks. */
+static Int s_startupHeapChecks = 0;
+static Bool s_startupHeapBroken = FALSE;
+
+static void startupHeapCheck( const char *when, const AsciiString &name )
+{
+#if defined(_WIN32)
+	if ( s_startupHeapBroken )
+		return;
+	++s_startupHeapChecks;
+	if ( !HeapValidate( GetProcessHeap(), 0, NULL ) )
+	{
+		s_startupHeapBroken = TRUE;
+		DEBUG_LOG(( "HEAPCHECK: the process heap is corrupt %s %s (check %d)\n", when, name.str(), s_startupHeapChecks ));
+	}
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
 template<class SUBSYSTEM>
-void initSubsystem(SUBSYSTEM*& sysref, AsciiString name, SUBSYSTEM* sys, Xfer *pXfer,  const char* path1 = NULL, 
+void initSubsystem(SUBSYSTEM*& sysref, AsciiString name, SUBSYSTEM* sys, Xfer *pXfer,  const char* path1 = NULL,
 									 const char* path2 = NULL, const char* dirpath = NULL)
 {
+	startupHeapCheck( "before", name );
 	sysref = sys;
 	TheSubsystemList->initSubsystem(sys, path1, path2, dirpath, pXfer, name);
+	startupHeapCheck( "after", name );
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -214,6 +247,67 @@ void initSubsystem(SUBSYSTEM*& sysref, AsciiString name, SUBSYSTEM* sys, Xfer *p
 extern HINSTANCE ApplicationHInstance;  ///< our application instance
 extern CComModule _Module;		// ATL's module, for the embedded browser's COM; nothing off Windows uses COM
 #endif
+
+//-------------------------------------------------------------------------------------------------
+/* An ErrorCode is a bare C++ throw, and by the time a catch here runs the frames that threw are gone:
+	 the crash report's stack starts at the catch.  Crash reports 4032, 4056 and 4073 (ERROR_OUT_OF_MEMORY)
+	 and 3946 (ERROR_BAD_ARG) named no thrower at all.  A first-chance handler keeps the return addresses
+	 of the last few throws, any thread, and a catch that ends the game writes them into the log.  A ring,
+	 not one slot: a throw on the logic thread reaches the main thread as a rethrow, which is a throw too.
+	 Racy by design; a torn entry costs one wrong line in a dying process. */
+#if defined(_WIN32)
+static const ULONG THROW_RING_SIZE = 4;
+// deep enough that the five or so dispatch frames (this handler, RtlpCallVectoredHandlers,
+// RtlDispatchException, RaiseException, _CxxThrowException) still leave the thrower's callers
+static const ULONG THROW_STACK_DEPTH = 28;
+static void *s_throwStacks[ THROW_RING_SIZE ][ THROW_STACK_DEPTH ];
+static DWORD s_throwThreads[ THROW_RING_SIZE ];
+static volatile LONG s_throwCount = 0;
+
+static LONG CALLBACK recordCxxThrow( EXCEPTION_POINTERS *info )
+{
+	const EXCEPTION_RECORD *rec = info->ExceptionRecord;
+	// MSVC's code for a C++ throw, and only the exe's own: [3] is the ThrowImageBase on x64 and ARM64,
+	// so a driver's or a runtime DLL's internal throw cannot push ours out of the four slots
+	if (rec->ExceptionCode == 0xE06D7363 && rec->NumberParameters >= 4
+		&& rec->ExceptionInformation[ 3 ] == (ULONG_PTR)GetModuleHandle( NULL ))
+	{
+		const ULONG slot = ( (ULONG)InterlockedIncrement( &s_throwCount ) - 1 ) % THROW_RING_SIZE;
+		memset( s_throwStacks[ slot ], 0, sizeof( s_throwStacks[ slot ] ) );
+		::CaptureStackBackTrace( 1, THROW_STACK_DEPTH, s_throwStacks[ slot ], NULL );	// 1: not this frame
+		s_throwThreads[ slot ] = GetCurrentThreadId();
+	}
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+static void installThrowRecorder()
+{
+#if defined(_WIN32)
+	static PVOID handler = AddVectoredExceptionHandler( 0, recordCxxThrow );
+	(void)handler;
+#endif
+}
+
+/* Oldest first, so the throw that started it comes before the rethrows it set off.  The first few
+	 frames of each are the exception dispatch and _CxxThrowException; the thrower follows them. */
+static void logRecentThrows()
+{
+#if defined(_WIN32)
+	const ULONG count = (ULONG)s_throwCount;
+	void *stacks[ THROW_RING_SIZE ][ THROW_STACK_DEPTH ];
+	DWORD threads[ THROW_RING_SIZE ];
+	memcpy( stacks, s_throwStacks, sizeof( stacks ) );
+	memcpy( threads, s_throwThreads, sizeof( threads ) );
+	const ULONG first = count > THROW_RING_SIZE ? count - THROW_RING_SIZE : 0;
+	for( ULONG n = first; n != count; n++ )
+	{
+		const ULONG slot = n % THROW_RING_SIZE;
+		DEBUG_LOG(( "C++ throw %u of %u, thread %u:\n", (UnsignedInt)( n + 1 ), (UnsignedInt)count, (UnsignedInt)threads[ slot ] ));
+		StackDumpFromAddresses( stacks[ slot ], THROW_STACK_DEPTH, NULL );
+	}
+#endif
+}
 
 //-------------------------------------------------------------------------------------------------
 static void updateTGAtoDDS();
@@ -365,30 +459,44 @@ static Bool isSameFile( const FileInfo &left, const FileInfo &right )
 	* logic reads of a model is its bones, never its meshes.
 	* Reading all of them is about 375 MB, so what a model hashed to is kept in the user folder
 	* against the size and write time of the file it came from, and read again only when that file
-	* changes. */
+	* changes.
+	* The fork's own loose textures go in after the models, loose only and through the same cache: of a
+	* name EA ships, the fork's copy is the one loose file the game draws (FileSystem::looseTextureRefused),
+	* so an edited one has to refuse the join like an edited model. */
 //-------------------------------------------------------------------------------------------------
 static void checksumModels( XferCRC &xferCRC )
 {
 	FilenameList models;
 	TheFileSystem->getFileListInDirectory( AsciiString( "Art\\W3D\\" ), AsciiString( "*.w3d" ), models, TRUE );
+	std::vector<AsciiString> files( models.begin(), models.end() );
+	const size_t modelCount = files.size();
+	const std::set<std::string> &forkTextures = FileSystem::forkTextures();
+	for( std::set<std::string>::const_iterator it = forkTextures.begin(); it != forkTextures.end(); ++it )
+	{
+		AsciiString texture( "art\\textures\\" );
+		texture.concat( it->c_str() );
+		files.push_back( texture );
+	}
 
 	const ModelChecksumMap cache = readModelChecksumCache();
 	ModelChecksumMap current;
 	Int modelsRead = 0, modelsCounted = 0;
 
-	for( FilenameListIter it = models.begin(); it != models.end(); ++it )
+	for( size_t i = 0; i < files.size(); ++i )
 	{
-		AsciiString model = *it;
+		AsciiString model = files[i];
 		model.toLower();
 
 		const Bool loose = TheLocalFileSystem->doesFileExist( model.str() );
-		AsciiString source = loose ? model : TheArchiveFileSystem->getRetailArchiveFilenameForFile( model );
+		// a fork texture with no loose copy is drawn from nowhere the CRC could vouch for: left out
+		AsciiString source = loose ? model
+			: i < modelCount ? TheArchiveFileSystem->getRetailArchiveFilenameForFile( model ) : AsciiString::TheEmptyString;
 		if (source.isEmpty())
 			continue;		// only a Reforged archive has it, so a player without one has nothing to hash
 		++modelsCounted;
 
 		ModelChecksum entry;
-		const Bool sourceKnown = TheLocalFileSystem->getFileInfo( source, &entry.source );
+		Bool sourceKnown = TheLocalFileSystem->getFileInfo( source, &entry.source );
 
 		std::string key( modelChecksumSourceKey( source ).str() );
 		key.append( "|" );
@@ -403,13 +511,25 @@ static void checksumModels( XferCRC &xferCRC )
 		{
 			// the loose master, never the Reforged batch copy TheFileSystem may hand the renderer instead
 			File *file = loose ? TheLocalFileSystem->openFile( model.str(), File::READ ) : TheArchiveFileSystem->openRetailFile( model );
-			Int fileSize = file->size();
-			char *contents = file->readEntireAndClose();
-			CRC modelCRC;
-			modelCRC.computeCRC( contents, fileSize );
-			delete [] contents;
-			entry.crc = modelCRC.get();
-			++modelsRead;
+			if (file != NULL)
+			{
+				Int fileSize = file->size();
+				char *contents = file->readEntireAndClose();
+				CRC modelCRC;
+				modelCRC.computeCRC( contents, fileSize );
+				delete [] contents;
+				entry.crc = modelCRC.get();
+				++modelsRead;
+			}
+			else
+			{
+				// There but not readable: a build's copy into Run\Art\W3D holding it, a lock, no rights.
+				// Its name goes in with no bytes, so this start's CRC refuses every join rather than
+				// vouching for a file nobody read, and it stays out of the cache to be read next start.
+				DEBUG_LOG(( "INI CRC: %s would not open; counted as unread, so this start's CRC matches no one's\n", model.str() ));
+				entry.crc = 0;
+				sourceKnown = FALSE;
+			}
 		}
 		if (sourceKnown)
 			current[key] = entry;
@@ -420,7 +540,7 @@ static void checksumModels( XferCRC &xferCRC )
 
 	if (modelsRead > 0)
 		writeModelChecksumCache( current );
-	DEBUG_LOG(( "INI CRC covers %d models, %d of them read this start\n", modelsCounted, modelsRead ));
+	DEBUG_LOG(( "INI CRC covers %d models and fork textures, %d of them read this start\n", modelsCounted, modelsRead ));
 }
 
 Int GameEngine::getFramesPerSecondLimit( void )
@@ -772,6 +892,10 @@ static void startAutoSkirmish( Int numPlayersWanted )
 		else if (takeover && (TheGlobalData->m_autoSkirmishTakeoverSlot < 0 || TheGlobalData->m_autoSkirmishTakeoverSlot == i))
 		{
 			slot.setState( SLOT_TAKEOVER );
+			// the one at the keyboard drives it, so it carries his name with its seat, not "Human"
+			UnicodeString seatName;
+			seatName.format( u"%ls %d", localName.str(), i + 1 );
+			slot.setName( seatName );
 		}
 		else
 		{
@@ -779,7 +903,21 @@ static void startAutoSkirmish( Int numPlayersWanted )
 			Int state = TheGlobalData->m_autoSkirmishAIState;
 			if ((i & 1) && TheGlobalData->m_autoSkirmishAIStateOdd != 0)
 				state = TheGlobalData->m_autoSkirmishAIStateOdd;
+			// -airating and -airating2 the same way, over the rung: the seat takes the nearest rung, and the
+			// rating goes in the slot only when it is not that rung's anchor
+			Int rating = TheGlobalData->m_autoSkirmishRating;	// hundredths
+			if ((i & 1) && TheGlobalData->m_autoSkirmishRatingOdd != AI_RATING_NONE)
+				rating = TheGlobalData->m_autoSkirmishRatingOdd;
+			if (rating != AI_RATING_NONE)
+			{
+				static const SlotState RUNG_STATES[ AISKILL_COUNT ] = { SLOT_EASY_AI, SLOT_MED_AI, SLOT_BRUTAL_AI };
+				const AISkillLevel rung = aiSkillOfRating( aiRatingFromHundredths( rating ) );
+				state = RUNG_STATES[ rung ];
+				if (rating == aiRatingToHundredths( aiRatingOfSkill( rung ) ))
+					rating = AI_RATING_NONE;
+			}
 			slot.setState( (SlotState)state );
+			slot.setAIRating( rating );	// after setState, which drops a rating on a change of state
 			slot.setAIPersonality( TheGlobalData->autoSkirmishPersona( i ) );
 			if (TheGlobalData->m_autoSkirmishSeatName[ i ].isNotEmpty())
 			{
@@ -816,6 +954,15 @@ static void startAutoSkirmish( Int numPlayersWanted )
 	TheSkirmishGameInfo->setIncomeSharing( TheGlobalData->m_incomeSharing );
 	TheSkirmishGameInfo->setTechRespawn( TheGlobalData->m_techRespawn );
 	TheSkirmishGameInfo->setSupplyPileLimit( TheGlobalData->m_supplyPileLimit );
+	TheSkirmishGameInfo->setStartShrouded( TheGlobalData->m_startShrouded );
+	TheSkirmishGameInfo->setDayNight( TheGlobalData->m_dayNight );
+	// -nosupplyregrow: the Supply Regrow box off for an -autoskirmish run; the replay's header carries it as RG=0
+	TheSkirmishGameInfo->setSupplyRegrow( findEarlyCommandLineOption( L"-nosupplyregrow" ) == NULL );
+	// -dsmixed: Direct Strike's Mixed box for an -autoskirmish run; the replay's header carries it as MX
+	TheSkirmishGameInfo->setDirectStrikeMixed( findEarlyCommandLineOption( L"-dsmixed" ) != NULL );
+	// -aodlevel <0..6>: Art of Defense's difficulty for an -autoskirmish run, Easy without it; the replay's header carries it as AL
+	char aodLevel[ 16 ];
+	TheSkirmishGameInfo->setAodLevel( findEarlyCommandLineValue( L"-aodlevel", aodLevel, sizeof( aodLevel ) ) ? Aod_clampLevel( atoi( aodLevel ) ) : AOD_LEVEL_EASY );
 	TheSkirmishGameInfo->setSuperweaponRestriction( (UnsignedShort)TheGlobalData->m_superweapons );
 	TheSkirmishGameInfo->setGameSpeedPercent( TheGlobalData->m_autoSkirmishGameSpeedPercent );
 	if (TheGlobalData->m_startingCash > 0)
@@ -924,9 +1071,38 @@ static void startAutoNetGame( void )
 	if (TheLAN == NULL)
 		TheLAN = NEW LANAPI();
 
-	TheLAN->StartAutomatedGame( mapName, TheGlobalData->m_fixedSeed, slotIPs, numSlots,
+	const Bool started = TheLAN->StartAutomatedGame( mapName, TheGlobalData->m_fixedSeed, slotIPs, numSlots,
 		TheGlobalData->m_netGameLocalSlot );
 	TheWritableGlobalData->m_netGameStarted = TRUE;
+
+	/* -rejoin <file> plays the match from a replay on this disk, -rejoinfrom <slot> from the one that seat
+		 sends once the room has taken this seat back.  A refused replay would start the match from frame 0
+		 against seats that are far into it. */
+	if (started && (TheGlobalData->m_rejoinReplay.isNotEmpty() || TheGlobalData->m_rejoinFromSlot >= 0))
+	{
+		AsciiString path = TheGlobalData->m_rejoinReplay;
+		Int from = MAX_SLOTS;
+		if (TheGlobalData->m_rejoinFromSlot >= 0)
+		{
+			from = TheGlobalData->m_rejoinFromSlot;
+			TheFileSystem->createDirectory( TheRecorder->getReplayDir() );
+			path.format( "%srejoin.rep", TheRecorder->getReplayDir().str() );
+		}
+		if (!TheNetwork->startRejoin( path, from ))
+		{
+			DEBUG_LOG(("-rejoin: cannot come back from '%s', quitting\n", path.str()));
+			TheGameEngine->setQuitting( TRUE );
+		}
+	}
+}
+
+/** -----------------------------------------------------------------------------------------------
+ * The same door, for -control's "netagain": a second -netgame match in the same process, on the
+ * same slot list and seed, once the first is cleared.  A test route for what a match leaves behind.
+ */
+void GameEngine_startNetGame( void )
+{
+	startAutoNetGame();
 }
 
 /** -----------------------------------------------------------------------------------------------
@@ -935,6 +1111,7 @@ static void startAutoNetGame( void )
 void GameEngine::init( void ) {} /// @todo: I changed this to take argc & argv so we can parse those after the GDF is loaded.  We need to rethink this immediately as it is a nasty hack
 void GameEngine::init( int argc, char *argv[] )
 {
+	installThrowRecorder();
 	try {
 		//create an INI object to use for loading stuff
 		INI ini;
@@ -1127,6 +1304,11 @@ void GameEngine::init( int argc, char *argv[] )
 		// special-case: parse command-line parameters after loading global data
 		parseCommandLine(argc, argv);
 
+		// Online login sends the sha256 of every install file the game reads.  The first start on a machine
+		// reads them all (13.7 GB here), so it runs beside the rest of init; a headless run never signs in.
+		if (!TheGlobalData->m_headless)
+			InstallFiles_start();
+
 		// doesn't require resets so just create a single instance here.
 		TheGameLODManager = MSGNEW("GameEngineSubsystem") GameLODManager;
 		TheGameLODManager->init();
@@ -1172,7 +1354,7 @@ void GameEngine::init( int argc, char *argv[] )
 
 
 		initSubsystem(TheScienceStore,"TheScienceStore", MSGNEW("GameEngineSubsystem") ScienceStore(), &xferCRC, "Data\\INI\\Default\\Science.ini", "Data\\INI\\Science.ini");
-		// New sciences only: a name EA already defined stops the load
+		// A name EA already defined is edited in place and only the fields written here change; a new name is added
 		ini.load( AsciiString( "Data\\INI\\ScienceReforged.ini" ), INI_LOAD_MULTIFILE, &xferCRC );
 		initSubsystem(TheMultiplayerSettings,"TheMultiplayerSettings", MSGNEW("GameEngineSubsystem") MultiplayerSettings(), &xferCRC, "Data\\INI\\Default\\Multiplayer.ini", "Data\\INI\\Multiplayer.ini");
 		// The fork's player colours, after EA's eight
@@ -1288,6 +1470,12 @@ void GameEngine::init( int argc, char *argv[] )
 		ini.load( AsciiString( "Data\\INI\\TurkiyeReforged.ini" ), INI_LOAD_MULTIFILE, &xferCRC );
 		// The general's talents, ranks 6 to 10: each card a science and whatever it grants
 		ini.load( AsciiString( "Data\\INI\\TalentsReforged.ini" ), INI_LOAD_MULTIFILE, &xferCRC );
+		/* The Apocalypse mode's zombies, their locomotors and weapons: every name new, so OVERWRITE,
+			 which MULTIFILE would refuse for an object that is not a reskin. */
+		ini.load( AsciiString( "Data\\INI\\ApocalypseReforged.ini" ), INI_LOAD_OVERWRITE, &xferCRC );
+		/* Art of Defense's resistances, armours only its director lays over a wave unit's own (AodDirector::resistShare):
+			 new names, so OVERWRITE, which MULTIFILE would drop as patches of armours never defined. */
+		ini.load( AsciiString( "Data\\INI\\AodReforged.ini" ), INI_LOAD_OVERWRITE, &xferCRC );
 
 	#ifdef DUMP_PERF_STATS///////////////////////////////////////////////////////////////////////////
 	GetPrecisionTimer(&endTime64);//////////////////////////////////////////////////////////////////
@@ -1383,6 +1571,9 @@ void GameEngine::init( int argc, char *argv[] )
 		checksumFileContents( xferCRC, "Data\\INI\\CommandButton.ini" );
 		checksumFileContents( xferCRC, "Data\\INI\\CommandSet.ini" );
 		checksumFileContents( xferCRC, "Data\\INI\\CommandSetReforged.ini" );
+		// TheChallengeGenerals loads it without the checksum, and its StartsEnabled decides the Random
+		// pool's candidates and whether a seat gets its starting buildings (GameLogic::startNewGame)
+		checksumFileContents( xferCRC, "Data\\INI\\ChallengeMode.ini" );
 		checksumModels( xferCRC );
 
 		xferCRC.close();
@@ -1460,6 +1651,20 @@ void GameEngine::init( int argc, char *argv[] )
 		// load the initial shell screen
 		//TheShell->push( AsciiString("Menus/MainMenu.wnd") );
 		
+		// -campaign <campaign> <mission>: the menu's campaign start (setCampaignAndMission), then -file's path
+		// with the mission's map, so its load screen, briefing and movies are the campaign's own
+		if (TheGlobalData->m_initialCampaign.isNotEmpty() && TheCampaignManager)
+		{
+			AsciiString mission = TheGlobalData->m_initialMission;
+			mission.toLower();	// the INI's names are kept lower case, and getMission compares as is
+			TheCampaignManager->setCampaignAndMission( TheGlobalData->m_initialCampaign, mission );
+			TheCampaignManager->setGameDifficulty( DIFFICULTY_NORMAL );
+			if (TheCampaignManager->getCurrentMission())
+				TheWritableGlobalData->m_initialFile = TheCampaignManager->getCurrentMap();
+			DEBUG_LOG(("-campaign: %s %s -> '%s'\n", TheGlobalData->m_initialCampaign.str(),
+				TheGlobalData->m_initialMission.str(), TheGlobalData->m_initialFile.str()));
+		}
+
 		// This allows us to run a map/reply from the command line
 		if (TheGlobalData->m_initialFile.isEmpty() == FALSE)
 		{
@@ -1535,6 +1740,7 @@ void GameEngine::init( int argc, char *argv[] )
 			 during startup.  Say which code it was and where it left the engine. */
 		DEBUG_LOG(("GameEngine::init - ErrorCode %d escaped initialization (TheGameLogic=%p, TheGameClient=%p)\n",
 			(Int)ec, TheGameLogic, TheGameClient));
+		logRecentThrows();
 		if (ec == ERROR_INVALID_D3D)
 		{
 			RELEASE_CRASHLOCALIZED("ERROR:D3DFailurePrompt", "ERROR:D3DFailureMessage");
@@ -1566,6 +1772,14 @@ void GameEngine::init( int argc, char *argv[] )
 		RELEASE_CRASH(("Uncaught Exception during initialization."));
 	}
 
+	// Options > Skip Intro: -nologo's path, straight to the main menu with no EA logo and no sizzle.
+	if(TheGlobalData->m_skipIntro && TheGlobalData->m_playIntro)
+	{
+		TheWritableGlobalData->m_playIntro = FALSE;
+		TheWritableGlobalData->m_playSizzle = FALSE;
+		DEBUG_LOG(("GameEngine::init - Skip Intro: no EA logo, no sizzle\n"));
+	}
+
 	if(!TheGlobalData->m_playIntro)
 		TheWritableGlobalData->m_afterIntro = TRUE;
 
@@ -1575,6 +1789,12 @@ void GameEngine::init( int argc, char *argv[] )
 
 	TheSubsystemList->resetAll();
 	HideControlBar();
+
+	startupHeapCheck( "after", AsciiString( "resetAll" ) );
+#if defined(_WIN32)
+	if ( !s_startupHeapBroken )
+		DEBUG_LOG(( "HEAPCHECK: the process heap was whole at all %d checks of startup\n", s_startupHeapChecks ));
+#endif
 
 	/* Now that every subsystem has been reset, the recorder can be handed the replay and keep
 		 it: the file stays open, the mode stays PLAYBACK, and the MSG_NEW_GAME appended here is
@@ -1622,6 +1842,13 @@ void GameEngine::init( int argc, char *argv[] )
 /** -----------------------------------------------------------------------------------------------
 	* Reset all necessary parts of the game engine to be ready to accept new game data 
 	*/
+static Bool theKeepNetworkThroughReset = FALSE;
+
+void GameEngine_keepNetworkThroughReset( Bool keep )
+{
+	theKeepNetworkThroughReset = keep;
+}
+
 void GameEngine::reset( void )
 {
 
@@ -1636,7 +1863,7 @@ void GameEngine::reset( void )
 		background->getFirstWindow()->winClearStatus(WIN_STATUS_IMAGE);
 	}
 	Bool deleteNetwork = false;
-	if (TheGameLogic->isInMultiplayerGame())
+	if (TheGameLogic->isInMultiplayerGame() && !theKeepNetworkThroughReset)
 		deleteNetwork = true;
 
 	// the clear-game tick resets from inside the tick; its sounds and effects have no game to play in
@@ -1806,6 +2033,9 @@ static Bool isVideoFrame( Int frame )
 {
 	if (TheGlobalData->m_videoEndFrame <= 0 || TheGameLogic == NULL || !TheGameLogic->isInGame() || TheGameLogic->isInShellGame())
 		return FALSE;
+	// -directorreplays records its replays' frames alone, back to back
+	if (TheObserverCamera.isReplaying())
+		return frame > 0 && TheObserverCamera.replayRecords( (UnsignedInt)frame );
 	return frame >= TheGlobalData->m_videoStartFrame && frame <= TheGlobalData->m_videoEndFrame;
 }
 
@@ -2081,6 +2311,25 @@ static UnsignedInt theShadowNotedDraws = 0;
 static Int64 thePassStart = 0;			///< execute's pass start, moved on by every extra picture
 static Int thePassPictures = 0;			///< the extra pictures this pass presented before its last
 
+/* Phase 7.0's split of the sync point (GameEngine.h, ParkPart): this picture's parts, taken and zeroed
+	 by GameEngine_noteFrameTime, and their sums over the pictures with a tick and those without. */
+static Real theParkMS[ PARK_COUNT ];
+static double theParkTickSum[ PARK_COUNT ];
+static double theParkNoTickSum[ PARK_COUNT ];
+static Int theSerialTicks = 0;
+static double theSerialTickSum = 0.0, theSerialFlushSum = 0.0;
+
+void GameEngine_noteParkMS( ParkPart part, Real ms )
+{
+	theParkMS[ part ] += ms;
+}
+
+void GameEngine_notePark( ParkPart part, Int64 start )
+{
+	const Int64 now = Clock_Ticks();
+	theParkMS[ part ] += engineElapsedMS( start, now );
+}
+
 void GameEngine_noteFrameTime( Real ms, UnsignedInt logicFrame );
 
 void GameEngine_noteExtraPicture( void )
@@ -2127,9 +2376,20 @@ void GameEngine_noteFrameTime( Real ms, UnsignedInt logicFrame )
 			++s_slowPassSkipped;
 	}
 
+	// this picture's sync point parts, its own whether or not anything counts them
+	Real park[ PARK_COUNT ];
+	for( Int i = 0; i < PARK_COUNT; ++i )
+	{
+		park[ i ] = theParkMS[ i ];
+		theParkMS[ i ] = 0.0f;
+	}
+
 	if( !theFrameTimesStarted )
 		return;
 	theFrameTimes.note( ms, logicFrame );
+	double *parkSum = thePassLogicTicks > 0 ? theParkTickSum : theParkNoTickSum;
+	for( Int i = 0; i < PARK_COUNT; ++i )
+		parkSum[ i ] += park[ i ];
 #ifdef DEBUG_LOGGING
 	// the sun's depth pass of this picture alone: an extra picture noted its share of the pass already
 	theShadowPassTimes.note( TheShadowMapMS - theShadowNotedMS, logicFrame );
@@ -2167,6 +2427,15 @@ static UnsignedInt theObjectPeakFrame = 0;
 static double theObjectSum = 0.0;
 static Int theObjectTicks = 0;
 
+void GameEngine_noteSerialTick( Real tickMS, Real flushMS )
+{
+	if( !theFrameTimesStarted )
+		return;
+	++theSerialTicks;
+	theSerialTickSum += tickMS;
+	theSerialFlushSum += flushMS;
+}
+
 void GameEngine_noteLogicTime( Real ms, UnsignedInt logicFrame )
 {
 	if( !theFrameTimesStarted )
@@ -2196,6 +2465,10 @@ static void startFrameTimeStats( void )
 	theObjectPeakFrame = 0;
 	theObjectSum = 0.0;
 	theObjectTicks = 0;
+	for( Int i = 0; i < PARK_COUNT; ++i )
+		theParkTickSum[ i ] = theParkNoTickSum[ i ] = 0.0;
+	theSerialTicks = 0;
+	theSerialTickSum = theSerialFlushSum = 0.0;
 	theFrameTimesStarted = TRUE;
 #ifdef DEBUG_LOGGING
 	memset( &theParticleCost, 0, sizeof(theParticleCost) );
@@ -2236,6 +2509,30 @@ static void reportFrameTimeStats( void )
 	DEBUG_LOG(("HEADLESS PASSES OVERLAPPED: %d | %.2f/%.2f/%.2f/%.2f ms mean/p50/p99/p99.9, every pass with the tick beside the render\n",
 						 theOverlapped.count(), PASS_SPLIT( theOverlapped )));
 	#undef PASS_SPLIT
+	// phase 7.0: the sync above, part by part, means over the same pictures; "other" is what no part names
+	for( Int withTick = 1; withTick >= 0; --withTick )
+	{
+		const FrameTimeHistogram &sync = withTick ? theTickSync : theRenderSync;
+		const double *sum = withTick ? theParkTickSum : theParkNoTickSum;
+		if( sync.count() <= 0 )
+			continue;
+		Real part[ PARK_COUNT ];
+		Real named = 0.0f;
+		for( Int i = 0; i < PARK_COUNT; ++i )
+		{
+			part[ i ] = (Real)( sum[ i ] / sync.count() );
+			named += part[ i ];
+		}
+		DEBUG_LOG(("HEADLESS PARK %s: %d | radar %.2f audio %.2f input %.2f gui %.2f drawables %.2f drawreads %.2f display %.2f messages %.2f view %.2f particles %.2f reads %.2f flush %.2f ui %.2f other %.2f | sync %.2f ms mean\n",
+							 withTick ? "TICK" : "NOTICK", sync.count(),
+							 part[ PARK_RADAR ], part[ PARK_AUDIO ], part[ PARK_INPUT ], part[ PARK_GUI ],
+							 part[ PARK_DRAWABLES ], part[ PARK_DRAWREADS ], part[ PARK_DISPLAY ], part[ PARK_MESSAGES ],
+							 part[ PARK_VIEW ], part[ PARK_PARTICLES ], part[ PARK_READS ], part[ PARK_FLUSH ], part[ PARK_UI ],
+							 sync.meanMS() - named, sync.meanMS()));
+	}
+	if( theSerialTicks > 0 )
+		DEBUG_LOG(("HEADLESS SERIAL TICKS: %d | tick %.2f flush %.2f ms mean, the tick as the logic thread timed it and the flush after it, both in the pass's logic time\n",
+							 theSerialTicks, (Real)( theSerialTickSum / theSerialTicks ), (Real)( theSerialFlushSum / theSerialTicks )));
 	if (TheGlobalData)
 	{
 		const char *lodName = "off";
@@ -2742,8 +3039,11 @@ static void updateHeadlessRun( void )
 
 	/* Except that a run with a control socket open is not unattended at all - somebody is driving
 		 it from the other end, and tearing the process down the moment a match is decided takes the
-		 socket with it.  Whoever is driving says when it ends, by sending "quit". */
-	if (TheGlobalData->m_controlPort > 0)
+		 socket with it.  Whoever is driving says when it ends, by sending "quit".  A -maxframes on the
+		 same command line is an end the driver asked for, so that one still fires (a seated -control
+		 run given -maxframes 1020 played on to frame 71641); a decision still does not. */
+	const Bool controlled = TheGlobalData->m_controlPort > 0;
+	if (controlled && TheGlobalData->m_maxGameFrames <= 0)
 		return;
 
 	/* -directorrecord films one match.  A replay that runs out, or a match that ends some other way
@@ -2751,9 +3051,16 @@ static void updateHeadlessRun( void )
 		 finishes the movie. */
 	static Bool directorRecordSawMatch = FALSE;
 	const Bool scouting = !TheGlobalData->m_directorScoutFile.isEmpty();
-	if ((TheGlobalData->m_directorRecord || scouting) && !TheGameEngine->getQuitting())
+	if (!controlled && (TheGlobalData->m_directorRecord || scouting) && !TheGameEngine->getQuitting())
 	{
 		const Bool inMatch = TheGameLogic->isInGame() && !TheGameLogic->isInShellGame();
+		// -directorreplays ends past its last replay, or as soon as its match went another way than the film's
+		if (inMatch && TheObserverCamera.isReplaying() && TheObserverCamera.replaysFinished( TheGameLogic->getFrame() ))
+		{
+			DEBUG_LOG(("-directorreplays: done on frame %u, quitting\n", TheGameLogic->getFrame()));
+			TheGameEngine->setQuitting( TRUE );
+			return;
+		}
 		if (inMatch)
 		{
 			directorRecordSawMatch = TRUE;
@@ -2853,7 +3160,7 @@ static void updateHeadlessRun( void )
 	if (maxGameFrames > 0)
 		maxGameFrames += frameLimitOvershoot();		// a test's overshoot: 0 for every real run
 
-	const char *why = GameEngine_headlessRunResult( frame, TheVictoryConditions->getEndFrame(),
+	const char *why = GameEngine_headlessRunResult( frame, controlled ? 0 : TheVictoryConditions->getEndFrame(),
 																									maxGameFrames );
 	if (why == NULL)
 		return;
@@ -2998,7 +3305,7 @@ static void updateHeadlessRun( void )
 	/* The score screen's graphs as numbers, for whatever reads a match afterwards (the Bot Cup's
 		 overlays): every sample, every player's build order and every event, one line each, the
 		 player being the list index the PLAYER lines use.  The display name runs to the line's end. */
-	static const char *const MATCH_EVENT_WORDS[ MATCH_EVENT_TYPE_COUNT ] = { "built", "fired", "power", "rank" };
+	static const char *const MATCH_EVENT_WORDS[ MATCH_EVENT_TYPE_COUNT ] = { "built", "fired", "power", "rank", "defeated" };
 	for( Int i = 0; i < MAX_PLAYER_COUNT; ++i )
 	{
 		if (!TheMatchHistory.wasSampled( i ))
@@ -3008,6 +3315,11 @@ static void updateHeadlessRun( void )
 								 TheMatchHistory.getValue( sample, i, MATCH_SERIES_EARNED ), TheMatchHistory.getValue( sample, i, MATCH_SERIES_BANK ),
 								 TheMatchHistory.getValue( sample, i, MATCH_SERIES_ARMY ), TheMatchHistory.getValue( sample, i, MATCH_SERIES_BUILDINGS ),
 								 TheMatchHistory.getValue( sample, i, MATCH_SERIES_POWER ), TheMatchHistory.getValue( sample, i, MATCH_SERIES_LOST )));
+		// the money series on a line of their own, so the SAMPLE line's readers keep their columns
+		for( Int sample = 0; sample < TheMatchHistory.getSampleCount(); ++sample )
+			DEBUG_LOG(("HEADLESS HISTORY WORTH %d %u %d %d %d\n", i, TheMatchHistory.getSampleFrame( sample ),
+								 TheMatchHistory.getValue( sample, i, MATCH_SERIES_ARMY_VALUE ), TheMatchHistory.getValue( sample, i, MATCH_SERIES_VALUE_DESTROYED ),
+								 TheMatchHistory.getValue( sample, i, MATCH_SERIES_VALUE_LOST )));
 		const std::vector< MatchBuild > &builds = TheMatchHistory.getBuilds( i );
 		for( size_t build = 0; build < builds.size(); ++build )
 		{
@@ -3092,6 +3404,10 @@ void GameEngine::planLogicPass( LogicPassPlan &plan )
 		 ran a tick a pass anyway; paced on the wall clock, jumping to minute 24 took 24 minutes. */
 	fastMode = fastMode || TheGlobalData->m_noDraw > TheGameLogic->getFrame();
 
+	/* -directorreplays: the whole match a logic frame a pass, undrawn but for the replays and the lead
+		 drawn before each, as fast as the machine goes. */
+	fastMode = fastMode || TheObserverCamera.isReplaying();
+
 	/* -turbo: the same for a run that draws, unless a network owns the clock.  A -wav recording does
 		 not: its mix moves with the logic frames, not the wall clock (updateSoundCapture).  The five seconds before a -screenshot run at the real rate.  Taken straight out of
 		 fast-forward, a shot differed from its own repeat on 5.6% of the pixels; settled first, on
@@ -3156,6 +3472,16 @@ void GameEngine::planLogicPass( LogicPassPlan &plan )
 		mayCatchUp = (m_maxFPS > 0);
 	}
 
+	/* -control's step holds an offline match in lockstep: no clock, the frames a step asks for run back
+		 to back and nothing runs between steps.  Never a network game; step refuses one. */
+	if (ControlServer_isLockstep() && !networkPaced)
+	{
+		s_logicAccumMs = 0.0f;
+		fastMode = TRUE;
+		logicFrameDue = ControlServer_stepFramesOwed() > 0;
+		mayCatchUp = TRUE;
+	}
+
 	if (!logicMayRun)
 	{
 		// A paused game, or one waiting on the network, is not falling behind - it is stopped.
@@ -3182,8 +3508,9 @@ void GameEngine::planLogicPass( LogicPassPlan &plan )
 	 draw would move the frame the picture is numbered by while it is drawn. */
 Bool GameEngine::planOverlappedTick( void )
 {
+	// a -control step runs its frames back to back after the draw, in planLogicPass's lockstep branch
 	if (!TheGameLogic->isInGame() || TheGameLogic->isInShellGame()
-			|| TheGameLogic->isLoadingMap() || isVideoPass())
+			|| TheGameLogic->isLoadingMap() || isVideoPass() || ControlServer_isLockstep())
 		return FALSE;
 #ifdef DEBUG_CRC
 	// VERIFY_CRC's two CRCs stand round the client update, and a tick beside its draw would be inside them
@@ -3276,6 +3603,7 @@ void GameEngine::update( void )
 			TheRadar->UPDATE();
 #ifdef DEBUG_LOGGING
 			tRadarEnd = Clock_Ticks();
+			GameEngine_noteParkMS( PARK_RADAR, engineElapsedMS( tClientStart, tRadarEnd ) );
 #endif
 
 			/// @todo Move audio init, update, etc, into GameClient update
@@ -3283,6 +3611,7 @@ void GameEngine::update( void )
 			TheAudio->UPDATE();
 #ifdef DEBUG_LOGGING
 			tAudioEnd = Clock_Ticks();
+			GameEngine_noteParkMS( PARK_AUDIO, engineElapsedMS( tRadarEnd, tAudioEnd ) );
 #endif
 			TheGameClient->UPDATE();
 			if (TheGlobalData->m_drawDelayMS > 0)
@@ -3386,6 +3715,18 @@ void GameEngine::update( void )
 				// -maxframes' frame ends the burst, its CRC logged as it finishes (noteFrameLimit)
 				if (noteFrameLimit() && frameLimitOvershoot() == 0)
 					break;
+
+				/* -control's step: its frames back to back, no picture between them, until it has had them
+					 all.  A long one hands the pass back now and then, so the window keeps answering Windows. */
+				if (ControlServer_isLockstep() && !networkPaced)
+				{
+					const Real LOCKSTEP_BURST_MS = 250.0f;
+					tCatchupNow = Clock_Ticks();
+					if (ControlServer_stepFramesOwed() <= 0 || !TheGameLogic->isInGame()
+							|| engineElapsedMS( tCatchupStart, tCatchupNow ) > LOCKSTEP_BURST_MS)
+						break;
+					continue;
+				}
 
 				if (!mayCatchUp)
 					break;
@@ -3595,8 +3936,10 @@ extern HWND ApplicationHWnd;
 
 /* The picture cap (GitHub #149, #153): the rate a pass may present at, 0 for none.  An uncapped
 	 picture held a card at 100% and 86 C, and the main menu, which draws next to nothing, ran it
-	 hottest.  The shell holds 60 whatever the player picked; a match holds the FrameRateLimit row.
-	 Never under the logic's own rate, so a pass a tick is always there to be had; the pacer runs
+	 hottest.  A match holds the FrameRateLimit row, and so does the shell once the player picks a
+	 limit; Off leaves the shell at 60, the one place where Off still caps (a v4.1.0 player read the
+	 old shell's fixed 60 as a lock the menu could not change).  Never under the logic's own rate, so
+	 a pass a tick is always there to be had; the pacer runs
 	 the ticks on the wall clock and catches up in a pass, and a wait outside it moves none of them.
 	 None at all for -noFPSLimit and for a pass that ran a logic frame a pass (-headless, -turbo, a
 	 replay's fast-forward, -video): those want every pass they can get. */
@@ -3607,11 +3950,8 @@ static Int renderCapFramesPerSecond( Int logicFps )
 	if (TheGlobalData->m_noFrameRateCap || TheGlobalData->m_headless || TheGlobalData->m_turbo || s_passWasFast)
 		return 0;
 	Int fps = frameRateLimitForLevel( TheGlobalData->m_frameRateLimit );
-	if (!TheGameLogic->isInGame() || TheGameLogic->isInShellGame())
-	{
-		if (fps == 0 || fps > SHELL_FRAME_RATE_CAP)
-			fps = SHELL_FRAME_RATE_CAP;
-	}
+	if (fps == 0 && (!TheGameLogic->isInGame() || TheGameLogic->isInShellGame()))
+		fps = SHELL_FRAME_RATE_CAP;
 	if (fps > 0 && fps < logicFps)
 		fps = logicFps;
 	return fps;
@@ -3767,8 +4107,10 @@ void GameEngine::execute( void )
 				}
 				catch (...)
 				{
+					// before anything below throws again and pushes the thrower out of the ring
+					logRecentThrows();
 					// try to save info off
-					try 
+					try
 					{
 						if (TheRecorder && TheRecorder->getMode() == RECORDERMODETYPE_RECORD && TheRecorder->isMultiplayer())
 							TheRecorder->cleanUpReplayFile();

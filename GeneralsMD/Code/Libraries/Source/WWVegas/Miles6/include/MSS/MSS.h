@@ -276,13 +276,16 @@ S32       AILCALL AIL_ex_start_capture(const char *pathname);
 void      AILCALL AIL_ex_stop_capture(void);
 
 /* The logic clock's mix, for -wav.  AIL_ex_offline_mix, called before AIL_startup, opens no audio
-   device: the mix moves only when AIL_ex_mix_to_frame asks it to, logicFrame * rate / 60 frames from
-   the start, so a capture holds exactly the sound of the logic frames it spans however fast or slow
-   the run went.  Nothing is heard meanwhile.  AIL_ex_capture_length reports what the last finished
+   device: the mix moves only when AIL_ex_mix_to_frame asks it to, logicFrame * rate / framesPerSecond
+   frames from the start, so a capture holds exactly the sound of the logic frames it spans however
+   fast or slow the run went.  framesPerSecond is what AIL_ex_set_mix_frame_rate last set, 60 until
+   it is called; the game passes its logic rate.  Nothing is heard meanwhile.
+   AIL_ex_capture_length reports what the last finished
    capture wrote, in frames at its rate; the XAudio2 backend does not count and says zero.
    ZH_WAV_XAUDIO2 in the environment leaves the run on XAudio2 instead, recording its master in real
    time (miles_dispatch.cpp). */
 void      AILCALL AIL_ex_offline_mix(void);
+void      AILCALL AIL_ex_set_mix_frame_rate(S32 framesPerSecond);
 void      AILCALL AIL_ex_mix_to_frame(S32 logicFrame);
 void      AILCALL AIL_ex_capture_length(S32 *frames, S32 *rate);
 
@@ -327,6 +330,16 @@ void      AILCALL AIL_ex_set_limiter(S32 on);
  * its own length and ends, a stream likewise, until an endpoint comes. */
 void      AILCALL AIL_ex_set_output_device(const char *id);
 S32       AILCALL AIL_ex_enumerate_output_devices(S32 index, char *id, S32 id_bytes, U16 *name, S32 name_chars);
+
+#if defined(_WIN32)
+/* Not Miles, and miles_xaudio2.cpp's alone (not in mss_backend_names.h: the miniaudio backend has no
+ * copy to collide with).  Whether an XAudio2 engine faulted while it was being made, the game's or a
+ * movie's.  Wine's xaudio2_9.dll does that on a prefix with no endpoint that opens, and may keep its
+ * own lock as it goes, so the next XAudio2Create anywhere in the process could hang where it faulted
+ * before: once this says 1, nothing makes another engine.  The movie player sets it too. */
+S32       AILCALL AIL_ex_xaudio_faulted(void);
+void      AILCALL AIL_ex_set_xaudio_faulted(void);
+#endif
 
 /* ---- file format helpers ---------------------------------------------- */
 S32       AILCALL AIL_WAV_info(const void *data, AILSOUNDINFO *info);
@@ -379,13 +392,17 @@ static inline F32 AIL_ex_one_pole_coefficient(F32 cutoff, F32 rate)
 
 /* The pitch ratio of a source moving at (vx, vy, vz), (dx, dy, dz) from the listener.  The listener
    counts as standing still: it is the camera, and a scroll would bend every sound on the map at once.
-   The speed towards the listener is held to half the speed of sound either way, a ratio of 2/3 to 2. */
+   The speed towards the listener is held to half the speed of sound either way, a ratio of 2/3 to 2.
+   A NaN anywhere (a position or velocity gone bad) is no doppler: every comparison with a NaN is false,
+   so a clamp written as `x > limit` lets it straight through, and XAudio2's mixer faulted on one. */
 static inline F32 AIL_ex_doppler_ratio(F32 dx, F32 dy, F32 dz, F32 vx, F32 vy, F32 vz, F32 speed_of_sound)
 {
 	const F32 distance = sqrtf(dx * dx + dy * dy + dz * dz);
-	if (speed_of_sound <= 0.0f || distance < 0.0001f)
+	if (!(speed_of_sound > 0.0f) || !(distance >= 0.0001f))
 		return 1.0f;
 	F32 approach = -(vx * dx + vy * dy + vz * dz) / distance;
+	if (approach != approach)
+		return 1.0f;
 	const F32 limit = 0.5f * speed_of_sound;
 	if (approach > limit) approach = limit;
 	if (approach < -limit) approach = -limit;

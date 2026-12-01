@@ -271,6 +271,7 @@ public:
 	virtual StateReturnType onEnter();
 	virtual void onExit( StateExitType status );
 	virtual StateReturnType update();
+	virtual void xferIdle( Xfer *xfer, XferVersion version );	///< m_adjustDestinations, which onEnter reads before it sets it, and m_pathGoalPosition
 
 protected:
 
@@ -298,7 +299,10 @@ protected:
 	virtual void loadPostProcess();
 
 private:
-	enum { MIN_REPATH_TIME = 10 * LOGICFRAMES_PER_RETAIL_FRAME };									///< minimum # of frames must elapse before re-pathing
+	/// minimum # of frames must elapse before re-pathing.  A budget, kept in ticks at every
+	/// GAME_SPEED_PERCENT: each repath is a request on the pathfinder's queue, whose work per tick is fixed
+	/// in ticks, and in game time at 150 it would mean half again as many requests a wall second.
+	enum { MIN_REPATH_TIME = 10 * LOGICFRAMES_PER_RETAIL_FRAME };
 protected:
 	Coord3D							m_goalPosition;											///< the goal position to move to
 	PathfindLayerEnum		m_goalLayer;										///< The layer we are moving towards.
@@ -405,22 +409,25 @@ class AIMoveAndTightenState : public AIInternalMoveToState
 {
 	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(AIMoveAndTightenState, "AIMoveAndTightenState")		
 public:
-	AIMoveAndTightenState( StateMachine *machine ) : AIInternalMoveToState( machine, "AIMoveAndTightenState" ) 
+	AIMoveAndTightenState( StateMachine *machine ) : AIInternalMoveToState( machine, "AIMoveAndTightenState" )
 	{
 		m_checkForPath = false;
 		m_okToRepathTimes = 0;
+		m_stuckDist = 0.0f;
 	}
-	AIMoveAndTightenState( StateMachine *machine, const char *name ) : AIInternalMoveToState( machine, name ) 
+	AIMoveAndTightenState( StateMachine *machine, const char *name ) : AIInternalMoveToState( machine, name )
 	{
 		m_checkForPath = false;
 		m_okToRepathTimes = 0;
+		m_stuckDist = 0.0f;
 	}
 	virtual StateReturnType onEnter();
 	virtual StateReturnType update();
 protected:
 	virtual Bool computePath();												///< compute the path
-	Int m_okToRepathTimes; 
+	Int m_okToRepathTimes;
 	Bool m_checkForPath;
+	Real m_stuckDist;			///< distance to the goal the last time a player's tighten was held up (0 = not yet)
 protected:
 	// snapshot interface
 	virtual void crc( Xfer *xfer );
@@ -461,14 +468,15 @@ public:
 		m_isAttackingObject(attackingObject),
 		m_isInitialApproach(true),
 		m_isForceAttacking(forceAttacking)
-	{ 
-		// we're setting m_isInitialApproach to true in the constructor because we want the first pass 
+	{
+		// we're setting m_isInitialApproach to true in the constructor because we want the first pass
 		// through this state to allow a unit to attack incidental targets (if it is turreted)
 	}
 	virtual Bool isAttack() const { return TRUE; }
 	virtual StateReturnType onEnter();
 	virtual void onExit( StateExitType status );
 	virtual StateReturnType update();
+	virtual void xferIdle( Xfer *xfer, XferVersion version );	///< and m_isInitialApproach, which onExit clears and onEnter never sets
 protected:
 	virtual Bool computePath();												///< compute the path
 
@@ -480,6 +488,8 @@ protected:
 
 private:
 
+	// A budget, kept in ticks at every GAME_SPEED_PERCENT, like AIInternalMoveToState's MIN_REPATH_TIME:
+	// each recompute is a path request, and at 150 the victim moves half again as far between two of them.
 	enum { MIN_RECOMPUTE_TIME = 10 * LOGICFRAMES_PER_RETAIL_FRAME };
 
 	StateReturnType updateInternal( void );
@@ -510,14 +520,15 @@ public:
 		m_isForceAttacking(forceAttacking),
 		m_approachTimestamp(0),
 		m_stopIfInRange(false)
-	{ 
-		// we're setting m_isInitialApproach to true in the constructor because we want the first pass 
+	{
+		// we're setting m_isInitialApproach to true in the constructor because we want the first pass
 		// through this state to allow a unit to attack incidental targets (if it is turreted)
 	}
 	virtual Bool isAttack() const { return TRUE; }
 	virtual StateReturnType onEnter();
 	virtual void onExit( StateExitType status );
 	virtual StateReturnType update();
+	virtual void xferIdle( Xfer *xfer, XferVersion version );	///< and m_isInitialApproach, which onExit clears and onEnter never sets
 protected:
 	virtual Bool computePath();												///< compute the path
 
@@ -529,6 +540,7 @@ protected:
 
 private:
 
+	// A budget in ticks, as in AIAttackApproachTargetState.
 	enum { MIN_RECOMPUTE_TIME = 10 * LOGICFRAMES_PER_RETAIL_FRAME };
 
 	StateReturnType updateInternal( void );
@@ -585,7 +597,9 @@ public:
 	//virtual ~AIAttackMoveToState();
 
 	virtual Bool isAttack() const { return m_attackMoveMachine ? m_attackMoveMachine->isInAttackState() : FALSE; }
-	Bool scansThisFrame( UnsignedInt now ) const { return m_attackMoveMachine->isInIdleState() && now >= m_frameToScanOn; }
+	// the clock first: it sits in this state, the sub-machine's state is two reads further on
+	Bool scansThisFrame( UnsignedInt now ) const { return now >= m_frameToScanOn && m_attackMoveMachine->isInIdleState() && !firesOnTheMove(); }
+	Bool firesOnTheMove() const;	///< FIRES_ON_THE_MOVE and a turret holds the current weapon: drive on, the turret shoots
 	virtual StateReturnType onEnter();
 	virtual void onExit( StateExitType status );
 	virtual StateReturnType update();
@@ -607,6 +621,10 @@ protected:
 	void startEngaging( Object *victim, Bool allowChase );	///< stop here and hand the victim to the attack sub-machine
 	void stopEngaging( void );									///< the fight is over; put back what startEngaging changed
 	Bool hasLeftTheLeash( void );								///< has the victim dragged us too far off the attack move?
+	Bool ridersLeftNothingToFight( void );			///< put riders who fire out of us on the victim; TRUE when nobody can hurt it
+	Bool isUntouchable( const Object *obj ) const;	///< one of m_untouchableIDs?
+	void markUntouchable( ObjectID id );				///< remember id, dropping the oldest when full
+	void clearUntouchables( void );
 	Object *findRetaliationTarget( void );			///< whoever is shooting us right now, if we can shoot back
 	Bool canHitFromHere( const Object *victim );	///< can we shoot it without moving an inch?
 	Bool mayEngageYet( void );									///< has the required progress toward the goal been made?
@@ -616,8 +634,11 @@ protected:
 	StateMachine *m_attackMoveMachine;
 	UnsignedInt		m_frameToSleepUntil;
 	Int						m_retryCount;
+	Real					m_retryDist;					///< how far off the goal a player's order last stopped short (0 = not yet)
 	Coord3D				m_engageOrigin;				///< where we stood when we picked the current victim
 	ObjectID			m_victimID;						///< who we picked
+	enum { ATTACK_MOVE_UNTOUCHABLE_SLOTS = 4 };
+	ObjectID			m_untouchableIDs[ATTACK_MOVE_UNTOUCHABLE_SLOTS];	///< victims nobody aboard could hurt from where we stood, newest first; not taken again this order
 	UnsignedInt		m_engageStartFrame;		///< when we picked it
 	UnsignedInt		m_frameToScanOn;			///< next frame we may look for a target
 	UnsignedInt		m_frameToApproachOn;	///< until this frame we only take targets we can already shoot
@@ -946,7 +967,7 @@ protected:
 	virtual void xfer( Xfer *xfer );
 	virtual void loadPostProcess();
 private:
-	Coord3D computeAttackRunGoal( Object *source, const Weapon *weapon, const Coord3D &targetPos, Real relAngle, Real aimDelta );
+	Coord3D computeAttackRunGoal( Object *source, const Weapon *weapon, const Coord3D &targetPos, Real relAngle, Real &aimDelta );
 
 	const Bool m_isAttackingObject;
 	Bool m_canTurnInPlace;
@@ -1151,6 +1172,15 @@ public:
 	virtual void onExit( StateExitType status );
 };
 EMPTY_DTOR(AIEnterState)
+
+/** The attack state (and the enter state, for the states that have one) a guard state builds in its
+	* onEnter and runs inside its own update, saved whole: AIGuard, AIGuardRetaliate and AITNGuard, xfer
+	* version 2 of their inner, outer and attack-aggressor states.  A load used to build them again by
+	* calling onEnter, which entered the attack afresh: the approach asked the path queue for a path the
+	* saved game was not waiting for, and the chase leash started over.  The attack state is made with
+	* the arguments its onEnter gives it (attackingObject TRUE, forceAttacking FALSE). */
+void AIGuard_xferSubStates( Xfer *xfer, StateMachine *machine, AttackExitConditionsInterface *exitConditions,
+	Bool follow, AIAttackState *&attackState, AIEnterState **enterState );
 
 //-----------------------------------------------------------------------------------------------------------
 class AIExitState : public State

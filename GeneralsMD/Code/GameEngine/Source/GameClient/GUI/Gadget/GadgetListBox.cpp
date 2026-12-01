@@ -276,9 +276,13 @@ static void adjustDisplay( GameWindow *window, Int adjustment,
 			sData->maxVal = 0;
 		}
 		
+		// a destroyed listbox's slider has already given up its thumb (v4.3.2 report 4639)
 		child = list->slider->winGetChild();
-		child->winGetSize( &sliderChildSize.x, &sliderChildSize.y );
-		sData->numTicks = (float)((sliderSize.y - sliderChildSize.y) / (float)sData->maxVal);
+		if( child )
+		{
+			child->winGetSize( &sliderChildSize.x, &sliderChildSize.y );
+			sData->numTicks = (float)((sliderSize.y - sliderChildSize.y) / (float)sData->maxVal);
+		}
 
 		if( updateSlider )
 			TheWindowManager->winSendSystemMsg( list->slider, 
@@ -592,7 +596,7 @@ WindowMsgHandledType GadgetListBoxInput( GameWindow *window, UnsignedInt msg,
 				case KEY_DOWN:
 				{
 
-					if( BitTest( mData2, KEY_STATE_DOWN ) )
+					if( BitTest( mData2, KEY_STATE_DOWN ) && list->endPos > 0 )	// an empty list has no row 0
 					{
 
 						if( list->selectPos == -1 )
@@ -643,9 +647,9 @@ WindowMsgHandledType GadgetListBoxInput( GameWindow *window, UnsignedInt msg,
 				case KEY_UP:
 				{
 
-					if( BitTest( mData2, KEY_STATE_DOWN ) )
+					if( BitTest( mData2, KEY_STATE_DOWN ) && list->endPos > 0 )	// an empty list has no row 0
 					{
-	
+
 						if( list->selectPos == -1 )
 						{
 							list->selectPos = 0;
@@ -691,7 +695,12 @@ WindowMsgHandledType GadgetListBoxInput( GameWindow *window, UnsignedInt msg,
 				case KEY_TAB:
 
 					if( BitTest( mData2, KEY_STATE_DOWN ) )
-						TheWindowManager->winNextTab(window);
+					{
+						if( mData1 == KEY_TAB && BitTest( mData2, KEY_STATE_SHIFT ) )	// Shift+Tab goes back
+							TheWindowManager->winPrevTab(window);
+						else
+							TheWindowManager->winNextTab(window);
+					}
 					break;
 
 				// --------------------------------------------------------------------
@@ -1293,8 +1302,12 @@ WindowMsgHandledType GadgetListBoxSystem( GameWindow *window, UnsignedInt msg,
 			pos = (ICoord2D *)mData1;
 			TextAndColor *tAndC = (TextAndColor *)mData2;
 
-			if(pos->x >= list->columns || pos->y >= list->listLength || 
-					list->listData[pos->y].cell[pos->x].cellType != LISTBOX_TEXT)
+			// rows from endPos to listLength are allocated but empty, cell NULL: an arrow key on an
+			// empty list selects row 0 and its owner asks for that row's text (v4.0.0 report 4002)
+			if(pos->x < 0 || pos->x >= list->columns || pos->y < 0 || pos->y >= list->endPos ||
+					!list->listData[pos->y].cell ||
+					list->listData[pos->y].cell[pos->x].cellType != LISTBOX_TEXT ||
+					!list->listData[pos->y].cell[pos->x].data)
 			{
 				tAndC->string = UnicodeString::TheEmptyString;
 				tAndC->color = 0;				
@@ -2523,8 +2536,14 @@ void GadgetListBoxSetListLength( GameWindow *listbox, Int newLength )
     if(listboxData->insertPos > newLength)
 			listboxData->insertPos = newLength;
 
-    listboxData->endPos = newLength;
-		//copy only the data that we'll be needing.		
+		/* EA set endPos to the new length here whatever it was, so a list emptied and then shortened (the
+			 skirmish room's presets: Reset, then a length of 62 under the layout's 64) claimed 62 rows it
+			 did not have, and every row added after counted on top of them: 93 rows in a 62-row array.  The
+			 wheel and computeTotalHeight then read past the array's end, garbage that scrolled the list or
+			 not as the memory behind it happened to hold.  endPos only ever comes down to the new length. */
+		if( listboxData->endPos > newLength )
+			listboxData->endPos = newLength;
+		//copy only the data that we'll be needing.
 		memcpy(newData,listboxData->listData,newLength * sizeof( ListEntryRow ) );
 	}
 

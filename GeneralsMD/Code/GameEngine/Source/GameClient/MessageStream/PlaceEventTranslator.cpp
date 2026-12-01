@@ -39,11 +39,15 @@
 
 #include "GameClient/CommandXlat.h"
 #include "GameClient/ControlBar.h"
+#include "GameClient/ControlBarSidebar.h"
 #include "GameClient/Drawable.h"
 #include "GameClient/Eva.h"
 #include "GameClient/Mouse.h"
 #include "GameClient/PlaceEventTranslator.h"
 
+#include "GameClient/DirectStrikeHud.h"
+#include "GameClient/DirectStrikeEndScreen.h"
+#include "GameClient/MatchClock.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Object.h"
 
@@ -134,7 +138,13 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 			m_cellClickTaken = FALSE;
 			return DESTROY_MESSAGE;
 		}
-		if( type == GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP || type == GameMessage::MSG_RAW_MOUSE_LEFT_DRAG )
+		if( type == GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP )
+		{
+			// a Direct Strike plot unit picked up by the press goes down where the button is let go
+			DirectStrikeHud_release( &msg->getArgument( 0 )->pixel );
+			return DESTROY_MESSAGE;
+		}
+		if( type == GameMessage::MSG_RAW_MOUSE_LEFT_DRAG )
 			return DESTROY_MESSAGE;
 	}
 	if( m_cellRightClickTaken )
@@ -156,7 +166,9 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 		case GameMessage::MSG_RAW_MOUSE_RIGHT_DOUBLE_CLICK:
 		{
 			m_cellRightClickTaken = FALSE;
-			if( TheInGameUI->handleSpectatorRackClick( &msg->getArgument(0)->pixel, FALSE )
+			if( DirectStrikeEndScreen_press( &msg->getArgument(0)->pixel, TRUE )
+					|| DirectStrikeHud_press( &msg->getArgument(0)->pixel, TRUE )
+					|| MatchClock_press( &msg->getArgument(0)->pixel )
 					|| TheInGameUI->handleHudCellClick( &msg->getArgument(0)->pixel, TRUE ) )
 			{
 				m_cellRightClickTaken = TRUE;
@@ -174,8 +186,12 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 		//
 		case GameMessage::MSG_RAW_MOUSE_WHEEL:
 		{
-			// over the spectator's rack the wheel turns the stat dial and never zooms
-			if( TheInGameUI->handleSpectatorRackWheel( &msg->getArgument( 0 )->pixel, msg->getArgument( 1 )->real ) )
+			// over the airlift panel it picks a unit's count and never zooms; a window under the pointer,
+			// the menus and the chat among them, took the wheel before it got here
+			if( TheInGameUI->handleAirliftWheel( &msg->getArgument( 0 )->pixel, msg->getArgument( 1 )->real ) )
+				return DESTROY_MESSAGE;
+			// over the observer board it steps the picked stat and never zooms
+			if( TheInGameUI->handleConsoleWheel( &msg->getArgument( 0 )->pixel, msg->getArgument( 1 )->real ) )
 				return DESTROY_MESSAGE;
 			if( TheInGameUI->getPendingPlaceType() && TheInGameUI->isPlacementAnchored() &&
 					TheInGameUI->placesRow() )
@@ -207,7 +223,9 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 			// the production and superweapon cells lie over the world, not in a window: take a press on
 			// one before placement, and long before selection makes a move order of it.  Ctrl cancels
 			m_cellClickTaken = FALSE;
-			if( TheInGameUI->handleSpectatorRackClick( &msg->getArgument(0)->pixel, TRUE )
+			if( DirectStrikeEndScreen_press( &msg->getArgument(0)->pixel, FALSE )
+					|| DirectStrikeHud_press( &msg->getArgument(0)->pixel, FALSE )
+					|| MatchClock_press( &msg->getArgument(0)->pixel )
 					|| TheInGameUI->handleHudCellClick( &msg->getArgument(0)->pixel, TheKeyboard->isCtrl() ) )
 			{
 				m_cellClickTaken = TRUE;
@@ -519,6 +537,12 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 							placeMsg->appendLocationArgument( worldEnd );
 
 						}  // end if
+
+						// a structure put on the cursor from the sidebar with a builder chip picked goes to
+						// that builder, selected or not (the logic checks it is the player's and can)
+						const ObjectID namedBuilder = Sidebar_placementBuilder();
+						if( namedBuilder != INVALID_ID )
+							placeMsg->appendObjectIDArgument( namedBuilder );
 
 						//
 						// The order is on its way; the structure will not be on the ground for another

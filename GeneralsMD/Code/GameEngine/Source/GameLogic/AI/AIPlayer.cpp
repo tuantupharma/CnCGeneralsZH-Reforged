@@ -37,6 +37,8 @@
 #include "Common/GlobalData.h"
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
+#include "GameLogic/DirectStrikeDirector.h"
+#include "GameLogic/ApocalypseDirector.h"
 #include "Common/PlayerTemplate.h"
 #include "Common/SpecialPower.h"
 #include "Common/Team.h" 
@@ -71,6 +73,8 @@
 #include "GameLogic/TerrainLogic.h"
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/AutoDepositUpdate.h"	// what an income upgrade adds, for the upgrade buyer
+#include "GameLogic/AIIdentity.h"	// the general's own moves, at the decision points below
+#include "GameLogic/Module/PropagandaTowerBehavior.h"	// the heal auras a hurt unit is sent to
 #include "GameLogic/Module/DozerAIUpdate.h"
 #include "GameLogic/Module/UpdateModule.h"
 #include "GameLogic/ScriptEngine.h"
@@ -78,11 +82,13 @@
 #include "GameLogic/Module/RebuildHoleBehavior.h"
 #include "GameLogic/Module/SupplyTruckAIUpdate.h"
 #include "GameLogic/Module/SupplyWarehouseDockUpdate.h"
+#include "GameLogic/Locomotor.h"
 #include "GameLogic/PartitionManager.h"
 #include "Common/ActionManager.h"				// canCaptureBuilding, for the tech buildings
 #include "GameLogic/Module/SpecialPowerModule.h"	// ... and the module that does it
 #include "GameLogic/Module/SpecialAbilityUpdate.h"	// ending a raider's bomb run
 #include "GameLogic/Module/StealthUpdate.h"	// a unit that goes invisible from the factory
+#include "GameLogic/Module/StealthDetectorUpdate.h"	// ... and whether an enemy's detector is switched on
 #include "GameLogic/Module/VeterancyGainCreate.h"	// ... or veteran, the doctrine's edge
 #include "GameLogic/ExperienceTracker.h"				// ... and whether one did anything before it died
 #include "GameLogic/Module/CollideModule.h"	// ... and the collide that takes a vehicle by touching it
@@ -93,7 +99,12 @@
 #include "GameLogic/Module/CleanupHazardUpdate.h"	// an Ambulance out cleaning is left to it
 #include "GameLogic/Module/ParticleUplinkCannonUpdate.h"	// driving the beam
 #include "GameLogic/Module/PhysicsUpdate.h"		// which way a unit is walking, at the edge of a defence's reach
+#include "GameLogic/Module/FireWeaponUpdate.h"	// how far a fire or a radiation field burns, for the map's hazards
+#include "GameLogic/Module/SlowDeathBehavior.h"	// a planted charge's blast is its last death weapon ...
+#include "GameLogic/Module/LifetimeUpdate.h"		// ... and its fuse the life it is given
+#include "GameLogic/Module/NeutronBlastBehavior.h"	// a neutron shell kills by its blast's kind, not its damage
 #include <map>
+#include <string>
 #include "Platform/MsvcFloatCasts.h"
 
 #ifdef _INTERNAL
@@ -105,6 +116,17 @@
 #define SUPPLY_CENTER_CLOSE_DIST (20*PATHFIND_CELL_SIZE_F)
 
 #define USE_DOZER 1
+
+/** The computer's move order to a unit that may be busy, given as a one-point path.  aiMoveToPosition from the
+	* computer to a unit that is not idle is only a temporary move laid over what it is doing
+	* (privateMoveToPosition), and the attack, guard or hunt under it carries on: a routed Raptor flew straight at
+	* its target through the gun it was sent round, and every healer Helix order in a 9000-frame match landed over
+	* its guard or attack (2026-11-17).  A path clears the machine, as a player's order does. */
+static void aiOrderMove( AIUpdateInterface *ai, const Coord3D *pos )
+{
+	std::vector<Coord3D> leg( 1, *pos );
+	ai->aiFollowPath( &leg, NULL, CMD_FROM_AI );
+}
 
 /** Does 'observerNdx' know this thing is there?
 	*
@@ -382,10 +404,44 @@ struct AITemplatePairHash
 	}
 };
 static std::unordered_map<AITemplatePair, Real, AITemplatePairHash> theFramesToKillCache;
+static std::unordered_map<AITemplatePair, Real, AITemplatePairHash> theAutoFramesToKillCache;	///< ... with the button-only weapons left out
 // the two questions under it that walk a template's module list by name, kept the same way: the first
 // team choice of a match fills all three at once, and that one choice was the 90ms frame
 static std::map<const ThingTemplate *, Real> theMaxHealthCache;
 static std::map<const ThingTemplate *, Bool> theDetectsStealthCache;
+
+/// AIAbilityKind (AIPlayer.h) by name, for the log
+static const char *const theAIAbilityKindName[ AIABILITY_KIND_COUNT ] = { "laser", "shot", "area", "walk-up", "toggle", "suicide", "detonate", "hack" };
+
+/** One template's buttons under one command set.  Kept by template ID, one entry for each set its units
+	* have been seen with: two Helixes on different upgrade sets used to take turns throwing the other's
+	* answer away, and one match read them again 291,000 times.  Filled on the logic thread only, and only
+	* ever indexed or compared.  Found by the set's name, the object's own string: looking the set up first
+	* walked every command set in the game by string compare on each call, 6.1% of an Apocalypse night tick.
+	* Two names never share a set but a missing one, and a missing set has no buttons under either name. */
+struct AIAbilityClass
+{
+	std::string name;
+	std::vector<AIAbilityButton> buttons;
+};
+static std::vector< std::vector<AIAbilityClass> > theAbilityClasses;
+
+/** A unit in the middle of one of its buttons: a special walking up or under way, or a weapon locked for a
+	* shot that is not its first slot (the lock the button and the laser lock take, which lasts the clip). */
+static Bool aiAbilityWeaponHeld( const Object *obj )
+{
+	if( obj->getCurWeaponLockStatus() == LOCKED_TEMPORARILY && obj->getCurWeaponSlot() != PRIMARY_WEAPON )
+		return TRUE;
+	if( !obj->hasAnySpecialPower() )
+		return FALSE;
+	for( BehaviorModule **m = obj->getBehaviorModules(); *m; ++m )
+	{
+		SpecialPowerUpdateInterface *spu = (*m)->getSpecialPowerUpdateInterface();
+		if( spu && spu->isSpecialAbility() && spu->isActive() )
+			return TRUE;
+	}
+	return FALSE;
+}
 
 AIPlayer::AIPlayer( Player *p ) :
 m_player(p),
@@ -410,16 +466,23 @@ m_scoutTimer(1),
 m_retreatTimer(1),
 m_expandTimer(1),
 m_skillLevel(AISKILL_BRUTAL),
+m_rating(AI_RATING_HARD),
 m_role(AIROLE_AGGRESSIVE)
 {
 	m_knownGunsFrame = 0;
 	m_lookFrame = 0;
 	m_lookTurnFrame = 0;
+	m_tacticsTurnFrame = 0;
 	m_lookDefencesFrame = 0;
 	for (Int scoutSlot = 0; scoutSlot < MAX_AI_SCOUTS; ++scoutSlot) {
 		m_scoutID[scoutSlot] = INVALID_ID;
 		m_scoutTargetFor[scoutSlot] = -1;	// nothing looked at yet; the score picks the first target
+		m_scoutExtraAt[scoutSlot].zero();
+		m_scoutExtraFrame[scoutSlot] = 0;
 	}
+	m_attention = 0.0f;
+	m_attentionRefused = 0;
+	m_attentionLogFrame = 0;
 	for (Int startNdx = 0; startNdx < MAX_PLAYER_COUNT; ++startNdx) {
 		m_scoutSeenFrame[startNdx] = 0;		// 0 == never seen, which outranks every real age below
 		m_startChecked[startNdx] = FALSE;
@@ -430,6 +493,7 @@ m_role(AIROLE_AGGRESSIVE)
 	}
 	m_startIntelFrame = 0;
 	m_capturerID = INVALID_ID;
+	m_capturer2ID = INVALID_ID;
 	m_ferryID = INVALID_ID;
 	for( Int chinook = 0; chinook < MAX_GUNSHIP_CHINOOKS; ++chinook )
 		m_gunshipChinook[ chinook ] = INVALID_ID;
@@ -446,6 +510,7 @@ m_role(AIROLE_AGGRESSIVE)
 	}
 	m_shuttleFront.zero();
 	m_shuttleFrontFrame = 0;
+	m_flankMarches.clear();
 	m_lastWaveSlots = 0;
 	m_lentChinook = INVALID_ID;
 	for( Int helix = 0; helix < MAX_DUTY_HELIXES; ++helix )
@@ -490,6 +555,8 @@ m_role(AIROLE_AGGRESSIVE)
 	m_personaFromRandom = FALSE;
 	m_rushSent = FALSE;
 	m_techDone = FALSE;
+	m_identity = NULL;
+	m_identityStarted = FALSE;
 	m_raidFrame = 0;
 	for( Int r = 0; r < MAX_PERSONA_RAIDERS; ++r )
 		m_raider[ r ] = INVALID_ID;
@@ -518,6 +585,7 @@ m_role(AIROLE_AGGRESSIVE)
 	m_logDocksTotal = -1;
 	m_logMoneyFrame = 0;
 	m_logCaptureTarget = INVALID_ID;
+	m_logForeignWaitFrame = 0;
 	m_hijackerID = INVALID_ID;
 	m_hijackTimer = 1;
 
@@ -528,7 +596,10 @@ m_role(AIROLE_AGGRESSIVE)
 		m_heldSuffix[ held ] = 0;
 	}
 	m_heldSince = 0;
+	m_gunHoldSince = 0;
 	m_strikeNoticeFrame = 0;
+	m_foeMix = AITHREAT_GROUND_MIX;
+	m_foeMixFrame = 0;
 	m_pressure = AIPRESSURE_NORMAL;
 	m_knownEnemyPower = 0.0f;
 	m_pressureEnemy = -1;
@@ -571,7 +642,7 @@ m_role(AIROLE_AGGRESSIVE)
 	m_baseCenterSet = false;
 	m_placementRing = 0;
 	m_difficulty = TheScriptEngine->getGlobalDifficulty(); 
-	m_skillLevel = skillLevelForDifficulty( m_difficulty );
+	setAISkillLevel( skillLevelForDifficulty( m_difficulty ) );
 	// m_role is rolled in AISkirmishPlayer's constructor: a script-driven opponent must not draw
 	// from the logic random stream where retail did not.
 
@@ -627,6 +698,8 @@ m_role(AIROLE_AGGRESSIVE)
 AIPlayer::~AIPlayer()
 {
 	clearTeamsInQueue();
+	delete m_identity;
+	m_identity = NULL;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -707,6 +780,29 @@ void AIPlayer::onStructureProduced( Object *factory, Object *bldg )
 	}
 }
 
+/** The trucks a center wants past Hard, as a share of the side's count.  Retail gives every side one count
+	* for Easy, Medium and Hard (two trucks, five GLA workers), so the curve through them is flat and an Insane
+	* seat beside two $30,000 piles ran the trucks a Hard one did (IAmWiwiwi, 2026-11-29).  Read only above
+	* Hard, where it passes 1: Brutal 1.1, Vicious 1.2, Savage 1.4, Insane 1.6; Easy's 0.75 sets the slope
+	* and is never used. */
+static const AIRungReal GATHERER_SCALE = { { 0.75f, 0.875f, 1.0f }, AIKNOB_OPEN };
+
+/** A pile worth more than this beside a center counts as two for the trucks, and takes a second center,
+	* above Hard. */
+static const Int RICH_PILE_CASH = 15000;
+
+static Real gathererScale( Real rating )
+{
+	return rating > AI_RATING_HARD ? aiRatingLerp( rating, GATHERER_SCALE ) : 1.0f;
+}
+
+static Int pileCash( const Object *warehouse )
+{
+	static const NameKeyType key_warehouseUpdate = NAMEKEY("SupplyWarehouseDockUpdate");
+	SupplyWarehouseDockUpdate *dock = (SupplyWarehouseDockUpdate*)warehouse->findUpdateModule( key_warehouseUpdate );
+	return dock ? dock->getBoxesStored() * TheGlobalData->m_baseValuePerSupplyBox : 0;
+}
+
 // ------------------------------------------------------------------------------------------------
 /** See if the building is a supply center, and see how many supply trucks we want. */
 // ------------------------------------------------------------------------------------------------
@@ -721,7 +817,15 @@ void AIPlayer::checkForSupplyCenter( BuildListInfo *info, Object *bldg )
 		info->setSupplyBuilding(true);
 		Int desiredGatherers = 0;
 		const AISideInfo *resInfo = TheAI->getAiData()->findSideInfo( m_player );
-		if (resInfo) {
+		if (resInfo && runsOwnAI()) {
+			// the side's Easy and Hard counts are the anchors of one curve read at the seat's rating
+			const AIRungInt gatherers = { { resInfo->m_easy, resInfo->m_normal, resInfo->m_hard }, AIKNOB_OPEN };
+			desiredGatherers = aiRatingLerp( m_rating, gatherers );
+			// past Hard the count with its freebie grows by the rating's share: USA 3 trucks at Hard, 5 at Insane
+			const Real scale = gathererScale( m_rating );
+			if( scale > 1.0f )
+				desiredGatherers = REAL_TO_INT_FLOOR( (Real)( desiredGatherers + 1 ) * scale + 0.5f ) - 1;
+		} else if (resInfo) {
 			GameDifficulty difficulty = m_difficulty;
 			if (difficulty == DIFFICULTY_EASY) {
 				desiredGatherers = resInfo->m_easy;
@@ -741,6 +845,9 @@ void AIPlayer::checkForSupplyCenter( BuildListInfo *info, Object *bldg )
 		//
 		if( runsOwnAI() && getSkillProfile()->m_adaptiveHarvesters )
 		{
+			// above Hard a rich pile counts as two, and the cap grows with the trucks' share
+			const Real scale = gathererScale( m_rating );
+			const Int cap = scale > 1.0f ? REAL_TO_INT_FLOOR( 2.0f * scale + 0.5f ) : 2;
 			Int warehouses = 0;
 			PartitionFilterAcceptByKindOf supplyOnly( MAKE_KINDOF_MASK( KINDOF_SUPPLY_SOURCE ), KINDOFMASK_NONE );
 			PartitionFilterAlive filterAlive;
@@ -751,11 +858,15 @@ void AIPlayer::checkForSupplyCenter( BuildListInfo *info, Object *bldg )
 					bldg->getPosition(), TheAI->getAiData()->m_supplyCenterSafeRadius, FROM_CENTER_2D, filters );
 			hold.hold( nearby );
 			for( Object *w = nearby->first(); w; w = nearby->next() )
+			{
 				++warehouses;
+				if( scale > 1.0f && pileCash( w ) >= RICH_PILE_CASH )
+					++warehouses;
+			}
 
 			Int extra = warehouses - 1;
 			if( extra < 0 ) extra = 0;
-			if( extra > 2 ) extra = 2;
+			if( extra > cap ) extra = cap;
 			desiredGatherers += extra;
 		}
 
@@ -794,6 +905,7 @@ static Bool hasSuppliesNear( Player *player, const Object *supplyCenter, Real re
 static const TransportContainModuleData *transportContainOf( const ThingTemplate *tmpl );
 static Bool isAmbulanceTemplate( const ThingTemplate *tmpl );
 static Bool passengersFireFrom( const ThingTemplate *tmpl );
+static const ThingTemplate *ownTemplate( const Player *player, const ThingTemplate *thing );
 static Bool isHelicopter( const Object *obj );
 
 struct IdleTruckSearch
@@ -915,6 +1027,8 @@ void AIPlayer::queueSupplyTruck( void )
 				}
 				// Ok, it has supplies available near it.
 				checkForSupplyCenter(info, supplyCenter);
+				// a flying gatherer is not sent back to a center under a known anti-air gun; it finds a safe one itself
+				const Bool underAirGuns = supplyCenterUnderAirGuns( supplyCenter );
 				Int curGatherers = 0;
 				// See how many harvesters we have servicing this supply src.
 				// Scan my units.
@@ -936,7 +1050,7 @@ void AIPlayer::queueSupplyTruck( void )
 								ObjectID dock = supplyTruckAI->getPreferredDockID();
 								if (dock == supplyCenter->getID()) {
 									curGatherers++;
-									if (!supplyTruckAI->isCurrentlyFerryingSupplies()) {
+									if (!supplyTruckAI->isCurrentlyFerryingSupplies() && !(underAirGuns && obj->isKindOf(KINDOF_AIRCRAFT))) {
 										// Note - although this is the ai, we are sending in CMD_FROM_PLAYER.
 										// This causes the dock object to stick in the docking interface.
 										// The supply truck ai issues dock commands, and they become confused.
@@ -1003,9 +1117,13 @@ void AIPlayer::queueSupplyTruck( void )
 				 and no center buys while a gatherer of another stands idle beside boxes it cannot get at. */
 			Object *center = TheGameLogic->findObjectByID(info->getObjectID());
 			Bool truckWaiting = FALSE;
+			// a center under a known anti-air gun gets no flying gatherer, idle or bought: a Hard USA bought 19
+			// Chinooks by frame 7,200 for one a Stinger Site reached, and lost 17 of them unloading there
+			Bool underAirGuns = FALSE;
 			if (center && !center->isKindOf(KINDOF_REBUILD_HOLE)) {
+				underAirGuns = supplyCenterUnderAirGuns(center);
 				Object *idleTruck = findIdleTruck(m_player, this, center, &truckWaiting);
-				if (idleTruck) {
+				if (idleTruck && !(underAirGuns && idleTruck->isKindOf(KINDOF_AIRCRAFT))) {
 					DEBUG_LOG(("AI GATHERER frame %d player %d sends idle '%s' %d to center %d at (%.0f,%.0f), %d of %d there\n",
 						TheGameLogic->getFrame(), m_player->getPlayerIndex(), idleTruck->getTemplate()->getName().str(), idleTruck->getID(),
 						center->getID(), center->getPosition()->x, center->getPosition()->y, max(info->getCurrentGatherers(), 0) + 1, desiredGatherers));
@@ -1020,7 +1138,22 @@ void AIPlayer::queueSupplyTruck( void )
 			if (truckWaiting) {
 				continue;
 			}
-			if (totalHarvesters >= desiredGatherers*3) {
+			// Three times this center's count was the whole player's ceiling, and an Insane seat with a
+			// dozen working centers stopped buying at nine trucks.  Above Hard it is what every center
+			// beside boxes wants, added up, and never less than before.
+			Int ceiling = desiredGatherers*3;
+			if (runsOwnAI() && gathererScale(m_rating) > 1.0f) {
+				Int working = 0;
+				for (BuildListInfo *other = m_player->getBuildList(); other; other = other->getNext()) {
+					if (!other->isSupplyBuilding()) continue;
+					const Object *otherCenter = TheGameLogic->findObjectByID(other->getObjectID());
+					if (otherCenter && !otherCenter->isKindOf(KINDOF_REBUILD_HOLE) &&
+							hasSuppliesNear(m_player, otherCenter, SUPPLY_CENTER_CLOSE_DIST))
+						working += other->getDesiredGatherers();
+				}
+				if (working > ceiling) ceiling = working;
+			}
+			if (totalHarvesters >= ceiling) {
 				continue; // we got lotsa gatherers.
 			}
 			Bool canBuildUnits = m_player->getCanBuildUnits();
@@ -1032,11 +1165,14 @@ void AIPlayer::queueSupplyTruck( void )
 				// bought its 1,200 Combat Chinook as a gatherer here at frame 8,636 of a Medium match
 				Bool isSupplyTruck = tTemplate->isKindOf(KINDOF_HARVESTER) && !passengersFireFrom(tTemplate);
 				if (isSupplyTruck) {
-					Object *factory = findFactory(tTemplate, false);
-					if (factory) {
+					// a China seat reaches TurkiyeVehicleSupplyTruck through reskin equivalence; the order
+					// carries the side's own truck, whose price and prerequisites the factory really uses
+					const ThingTemplate *own = ownTemplate(m_player, tTemplate);
+					Object *factory = findFactory(own, false);
+					if (factory && !(underAirGuns && own->isKindOf(KINDOF_AIRCRAFT))) {
 						// we can build one.
 						WorkOrder *order = newInstance(WorkOrder);
-						order->m_thing = tTemplate;
+						order->m_thing = own;
 						order->m_factoryID = INVALID_ID;
 						order->m_numRequired = 1;
 						order->m_required = true;
@@ -1055,7 +1191,7 @@ void AIPlayer::queueSupplyTruck( void )
 						teamName.concat(factory->getTemplate()->getName());
 						TheScriptEngine->AppendDebugMessage(teamName, false);
 						DEBUG_LOG(("AI GATHERER frame %d player %d buys '%s' for center %d, %d of %d there, %d harvesters in all, %d in the bank\n",
-							TheGameLogic->getFrame(), m_player->getPlayerIndex(), tTemplate->getName().str(), info->getObjectID(),
+							TheGameLogic->getFrame(), m_player->getPlayerIndex(), own->getName().str(), info->getObjectID(),
 							info->getCurrentGatherers(), desiredGatherers, totalHarvesters, m_player->getMoney()->countMoney()));
 						m_teamDelay = 0;
 						if (info->getCurrentGatherers()==-1) {
@@ -1172,6 +1308,11 @@ static const Int BUILD_EXPANSIONS_PER_FRAME = 512 / LOGICFRAMES_PER_RETAIL_FRAME
 	* over ten Brutal matches on Twilight Flame the drop zones asked for fell from 87 to 13 and the
 	* Scud Storms from 46 to 6, with the money in the bank and no room to put them. */
 static const Real BASE_EDGE_REACH = 2.0f;
+/** ... and how far past that a superweapon may go once nothing inside it fits (buildAsap), behind the base
+	* only: 3.5 base radii, and its rings stretched alike. */
+static const Real SUPERWEAPON_REACH_SCALE = 1.75f;
+/** The banks over its target past which an extra factory may take that stretched edge too (queueExtraFactory). */
+static const Int FACTORY_STRETCH_BANKS = 3;
 
 /** What a computer buys for itself and can only keep at home: the buildings that pay out on a timer,
 	* the superweapons and the tech building they wait on.  The search for room used to walk outward
@@ -1705,8 +1846,12 @@ Bool AIPlayer::reachableFromBase( const Coord3D *pos )
 	* builder takes a priority entry whatever its rebuild count says.  An entry of the map's own plan
 	* waits out the rebuild delay and lets the rest of the list go first. */
 // ------------------------------------------------------------------------------------------------
-static void giveUpOnSpot( BuildListInfo *info )
+static void giveUpOnSpot( BuildListInfo *info, const char *why )
 {
+	// silent until 2026-11-21: a China turtle-bench seat's supply centre request at (129,143) went at frame 806
+	// and again at 4912 and it never earned a credit; this line says which spot went and why
+	DEBUG_LOG(( "AI GIVEUP frame %d '%s' at (%.0f,%.0f), %s, %s\n", TheGameLogic->getFrame(), info->getTemplateName().str(),
+		info->getLocation()->x, info->getLocation()->y, why, info->isPriorityBuild() ? "request blanked" : "plan entry waits" ));
 	if( info->isPriorityBuild() )
 		info->setTemplateName( AsciiString::TheEmptyString );
 	else
@@ -1842,7 +1987,7 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 {
 	// A site given up here lately is left alone until its wait runs out.
 	if (runsOwnAI() && spotCooling(info->getLocation())) {
-		giveUpOnSpot(info);
+		giveUpOnSpot(info, "site cooling after a cancel");
 		return NULL;
 	}
 	// Find a dozer.
@@ -1856,6 +2001,14 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 		dozer = findNearestDozer(info->getLocation());
 	}
 	if (dozer==NULL) {
+		return NULL;
+	}
+	/* A dozer that cannot put this up (another side's, or the prerequisite is gone) is turned down by
+		 buildObjectNow below, the way EA's was, and the pass goes on to the next entry.  Asked here, before
+		 the frame's placement is claimed: after it, that failure held the claim every frame and every later
+		 entry waited behind it for good.  A mission player that is handed China's dozers and GLA's workers
+		 with one build list (12kill's Sneak Attack) built nothing all match. */
+	if (!TheBuildAssistant->isPossibleToMakeUnit(dozer, bldgPlan)) {
 		return NULL;
 	}
 	// Check available funds, and with a Hard AI whether the money is saved for something better.
@@ -1890,13 +2043,45 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 		return NULL;
 	}
 	Real angle = info->getAngle();
- 	if( TheBuildAssistant->isLocationLegalToBuild( &pos, bldgPlan, angle,
+ 	const LegalBuildCode enemyCheck = TheBuildAssistant->isLocationLegalToBuild( &pos, bldgPlan, angle,
 																								 BuildAssistant::NO_ENEMY_OBJECT_OVERLAP,
-																								 dozer, m_player ) != LBC_OK ) {
+																								 dozer, m_player );
+	// isLocationLegalToBuild runs the supply border and the map edge tests under every option set, so a spot that
+	// was only too near its own pile or off the playable ground failed this enemy test too and was given up before
+	// the search below could move it.  A China turtle-bench seat lost its only supply centre request that way
+	// twice a match and never earned ("legal build code 6 on the enemy test" at (129,143)); an America one lost
+	// its power plant and War Factory, whose plan spots lay off the map ("legal build code 1" at (-89,1072) and
+	// (-86,906)).  Only an object in the way gives the spot up here (isLocationClearOfObjects answers
+	// LBC_GENERIC_FAILURE for one when no feedback is asked, LBC_OBJECTS_IN_THE_WAY when it is), or Pro Rules'
+	// clearance from an enemy building; the terrain, map edge and supply border codes go on to the search.
+	const Bool enemyInTheWay = enemyCheck == LBC_OBJECTS_IN_THE_WAY || enemyCheck == LBC_GENERIC_FAILURE ||
+		enemyCheck == LBC_TOO_CLOSE_TO_ENEMY;
+ 	if( enemyInTheWay ) {
 		// If there's enemy units or structures, don't build/rebuild.
 		TheTerrainVisual->removeAllBibs();	// isLocationLegalToBuild adds bib feedback, turn it off.  jba.
-		giveUpOnSpot(info);
+		DEBUG_LOG(( "AI GIVEUP frame %d '%s': legal build code %d on the enemy test\n", TheGameLogic->getFrame(),
+			bldgPlan->getName().str(), (Int)enemyCheck ));
+		giveUpOnSpot(info, "an enemy on the site");
 		return NULL;
+	}
+	if( enemyCheck != LBC_OK )
+		TheTerrainVisual->removeAllBibs();	// the supply border test drew its bib
+	// A plan spot off the playable ground (the build list moved with a start near the map's edge) gives the search
+	// below no ground to walk from: it starts at the nearest point inside the edge, its footprint clear of it.
+	if( enemyCheck == LBC_RESTRICTED_TERRAIN && runsOwnAI() )
+	{
+		Region3D bounds;
+		TheTerrainLogic->getMaximumPathfindExtent( &bounds );
+		const Real margin = bldgPlan->getTemplateGeometryInfo().getBoundingCircleRadius() + 2 * PATHFIND_CELL_SIZE_F;
+		const Coord3D before = pos;
+		pos.x = clamp( bounds.lo.x + margin, pos.x, bounds.hi.x - margin );
+		pos.y = clamp( bounds.lo.y + margin, pos.y, bounds.hi.y - margin );
+		if( pos.x != before.x || pos.y != before.y )
+		{
+			pos.z = TheTerrainLogic->getGroundHeight( pos.x, pos.y );
+			DEBUG_LOG(( "AI BUILD frame %d '%s' plan spot (%.0f,%.0f) lies off the map: searching from (%.0f,%.0f)\n",
+				TheGameLogic->getFrame(), bldgPlan->getName().str(), before.x, before.y, pos.x, pos.y ));
+		}
 	}
 
 	// validate the the position to build at is valid
@@ -1985,6 +2170,8 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 				if (home && sqr(newPos.x - m_baseCenter.x) + sqr(newPos.y - m_baseCenter.y) > sqr(BASE_EDGE_REACH*m_baseRadius)) continue;
 				// a flood from a spot that is itself cut off from the base stays on that ground
 				if (runsOwnAI() && !reachableFromBase(&newPos)) continue;
+				// and a spot pushed out of a crowded base stays off an ally's ground
+				if (runsOwnAI() && inAllyCorner(&newPos, &pos)) continue;
 				++probes;
 				valid = TheBuildAssistant->isLocationLegalToBuild( &newPos, bldgPlan, angle,
 																						 BuildAssistant::CLEAR_PATH |
@@ -1995,6 +2182,7 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 				if (valid) break;
 			}
 			const Bool searchUnfinished = !valid && m_buildSearchNext < (Int)m_buildSearchCells.size();
+			const Int cellsWalked = (Int)m_buildSearchCells.size();
 			if (!searchUnfinished) {
 				m_buildSearchCells.clear();		// found, or every reachable cell tried: the next search starts over
 			}
@@ -2003,7 +2191,9 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 				if (searchUnfinished) {
 					m_buildDelay = 1;		// try again next frame; doBaseBuilding leaves any value >= 1 alone
 				} else {
-					giveUpOnSpot(info);
+					DEBUG_LOG(( "AI GIVEUP frame %d '%s': the dozer's search walked %d cells, home %d, none legal and safe\n",
+						TheGameLogic->getFrame(), bldgPlan->getName().str(), cellsWalked, (Int)home ));
+					giveUpOnSpot(info, "no spot in the dozer's search");
 				}
 				return NULL;
 			}
@@ -2436,6 +2626,24 @@ Bool AIPlayer::isLocationSafe(const Coord3D *pos, const ThingTemplate *tthing )
 	filters[numFilters++] = &filterInsignificant;
 	filters[numFilters++] = &filterHarvesters;
 	filters[numFilters++] = &filterDozer;
+	// An enemy building that cannot shoot is no danger to a dozer. A turtle's power plants round his outer
+	// ring, 350 to 400 from a China's base, made its plan spots and every ring spot facing him unsafe for the
+	// whole match: 13 of the 44 defences it wanted, no War Factory, 100,000 in the bank at the push.  Only
+	// inside its own base's edge: a dock in the enemy's base stays unsafe for a supply center.  An Apocalypse
+	// seat plays as it did.
+	KindOfMaskType armedStructure = MAKE_KINDOF_MASK(KINDOF_FS_BASE_DEFENSE);
+	armedStructure.set(KINDOF_TECH_BASE_DEFENSE);
+	PartitionFilterRejectByKindOf filterHarmless(MAKE_KINDOF_MASK(KINDOF_STRUCTURE), armedStructure);
+	if (runsOwnAI() && m_baseCenterSet && !(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) &&
+			sqr(pos->x - m_baseCenter.x) + sqr(pos->y - m_baseCenter.y) <= sqr(BASE_EDGE_REACH * m_baseRadius))
+		filters[numFilters++] = &filterHarmless;
+	// Nor is a marker: an America's Spy Satellite, aimed at a China's start from frame 1 and every 30 seconds after,
+	// left its INERT ping there and made the China's own plan spots unsafe while it showed (seed 306, 2026-11-24).
+	// Apocalypse and Direct Strike seats keep counting it, as they did.
+	PartitionFilterRejectByKindOf filterInert(MAKE_KINDOF_MASK(KINDOF_INERT), KINDOFMASK_NONE);
+	if (runsOwnAI() && !(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) &&
+			!(TheDirectStrikeDirector != NULL && TheDirectStrikeDirector->isActive()))
+		filters[numFilters++] = &filterInert;
 	filters[numFilters] = NULL;
 
 	Object *enemy = ThePartitionManager->getClosestObject(  pos, radius, FROM_BOUNDINGSPHERE_2D, filters );
@@ -2506,6 +2714,10 @@ void AIPlayer::onUnitProduced( Object *factory, Object *unit )
 				// for doCapture's five-second look, the scout or a bunker had it first and the capture started over
 				if (dutyOrder && ai && m_capturerID == INVALID_ID && unit->findSpecialPowerModuleInterface( SPECIAL_INFANTRY_CAPTURE_BUILDING )) {
 					m_capturerID = unit->getID();
+					ai->setIsRecruitable( FALSE );
+				} else if (dutyOrder && ai && m_capturer2ID == INVALID_ID && m_rating >= AI_RATING_INSANE &&
+						unit->findSpecialPowerModuleInterface( SPECIAL_INFANTRY_CAPTURE_BUILDING )) {
+					m_capturer2ID = unit->getID();
 					ai->setIsRecruitable( FALSE );
 				}
 				if (ai) {
@@ -2687,7 +2899,7 @@ static void summarizeStrike( const Coord3D *at, Int playerNdx, Real radius, Int 
 Int AIPlayer::superweaponScore( Coord3D *center, Int playerNdx, Real radius, Bool targetMilitaryUnits )
 {
 	const Int value = getPlayerSuperweaponValue( center, playerNdx, radius, targetMilitaryUnits, knowledgeObserver(),
-																							 strikeEconomyWeight(), strikeThreatWeight() );
+																							 strikeEconomyWeight(), strikeThreatWeight(), strikeSuperweaponWeight() );
 	if( value <= 0 || !runsOwnAI() )
 		return value;
 
@@ -2722,6 +2934,17 @@ Real AIPlayer::strikeThreatWeight( void )
 	return runsOwnAI() ? getSkillProfile()->m_strikeThreatWeight : 0.0f;
 }
 
+/** What an enemy superweapon this AI knows of adds to a strike's score, in its own prices.  EA counted it
+	* at a tenth of its price, and the fork's economy weight left it out, so against a player sitting on a
+	* Scud Storm the AI's strikes went to his power plants and his army, never to the silo.  Rising with
+	* the rating: Easy weighs it at half its price, Hard at twice, and the levels above Hard more again. */
+static const AIRungReal SUPERWEAPON_STRIKE_WEIGHT = { { 0.5f, 1.0f, 2.0f }, AIKNOB_OPEN };
+
+Real AIPlayer::strikeSuperweaponWeight( void )
+{
+	return runsOwnAI() ? aiRatingLerp( m_rating, SUPERWEAPON_STRIKE_WEIGHT ) : 0.0f;
+}
+
 //----------------------------------------------------------------------------------------------------------
 /** Remember a spot the next shot should leave alone.
  *
@@ -2734,6 +2957,20 @@ void AIPlayer::noteSuperweaponAim( const Coord3D *pos )
 	m_strikeAim[ m_strikeNext ] = *pos;
 	m_strikeFrame[ m_strikeNext ] = TheGameLogic->getFrame();
 	m_strikeNext = (m_strikeNext + 1) % MAX_REMEMBERED_STRIKES;
+}
+
+static void collectKnownDefences( const Player *player, std::vector<KnownDefence> *defences );
+
+/** Whether a known defence's guns reach anywhere within radius of a drop spot. */
+static Bool dropCovered( const std::vector<KnownDefence> &guns, const Coord3D *at, Real radius )
+{
+	for( size_t g = 0; g < guns.size(); ++g )
+	{
+		const Coord3D *gun = guns[ g ].m_object->getPosition();
+		if( sqr( gun->x - at->x ) + sqr( gun->y - at->y ) <= sqr( guns[ g ].m_reach + radius ) )
+			return TRUE;
+	}
+	return FALSE;
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -2804,6 +3041,15 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 		targetMilitaryUnits = FALSE;
 	}
 
+	// a power that drops soldiers drops them where no defence this AI knows of reaches the drop: aimed by price
+	// alone, the Air Force's paradrops fell among China's Gattling Cannons round its Internet Center, and 214
+	// paratroopers died to defences in 16 Hard matches, 147 of them standing where they had landed
+	std::vector<KnownDefence> dropGuns;
+	const SpecialPowerType powerKind = power->getSpecialPowerType();
+	if( runsOwnAI() && killZoneWeight() > 0.0f && (powerKind == SPECIAL_PARADROP_AMERICA || powerKind == INFA_SPECIAL_PARADROP_AMERICA ||
+			powerKind == SPECIAL_TANK_PARADROP || powerKind == SPECIAL_AMBUSH) )
+		collectKnownDefences( m_player, &dropGuns );
+
 	//Randomize which way we iterate the grid. We don't always want to start in the bottom left corner incase
 	//of a bad calculation, it'll would always end up there.
 	switch( GameLogicRandomValue( 1, 4 ) )
@@ -2841,6 +3087,8 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 			pos.x = bounds.lo.x + ( bounds.width() * xIndex ) / xCount;
 			pos.y = bounds.lo.y + ( bounds.height() * yIndex ) / yCount;
 			pos.z = 0;
+			if( dropCovered( dropGuns, &pos, weaponRadius ) )
+				continue;
 			Int curCash = superweaponScore( &pos, playerNdx, 2*weaponRadius, targetMilitaryUnits );
 			if ( curCash > cash)
 			{
@@ -2885,6 +3133,8 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 
 					Coord3D pos = *pObj->getPosition();
 					pos.z = 0;
+					if( dropCovered( dropGuns, &pos, weaponRadius ) )
+						continue;
 					Int curCash = superweaponScore( &pos, playerNdx, 2*weaponRadius, targetMilitaryUnits );
 					if( curCash > cash )
 					{
@@ -2896,19 +3146,25 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 		}
 	}
 
+	// every spot under a known gun: the soldiers wait for the next ready power
+	if( !dropGuns.empty() && cash < 0 )
+		return FALSE;
+
 	//Fine tune that position by looking at a even smaller radius.
 	Coord3D veryBestPos;
 	xCount = 11;
 	yCount = 11;
 	cash = -1;
 	Int count = 0;
-	for( x = 0; x < xCount; x++ ) 
+	for( x = 0; x < xCount; x++ )
 	{
-		for( y = 0; y < yCount; y++ ) 
+		for( y = 0; y < yCount; y++ )
 		{
 			pos.x = bestPos.x + (x-5)*(weaponRadius/10);
 			pos.y = bestPos.y + (y-5)*(weaponRadius/10);	// was (x-5): only the diagonal was scanned
 			pos.z = 0;
+			if( dropCovered( dropGuns, &pos, weaponRadius ) )
+				continue;
 			Int curCash = superweaponScore( &pos, playerNdx, weaponRadius, targetMilitaryUnits );
 			if ( curCash > cash) 
 			{
@@ -2924,6 +3180,8 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 			}
 		}
 	}
+	if( !dropGuns.empty() && cash < 0 )
+		return FALSE;
 	if (count>1) {
 		veryBestPos.x /= count;
 		veryBestPos.y /= count;
@@ -2931,7 +3189,8 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 	veryBestPos.z = TheTerrainLogic->getGroundHeight(veryBestPos.x, veryBestPos.y);
 	*retPos = veryBestPos;
 
-  success = ( cash > -1 );
+	// the mean of the even spots can fall between them, under a gun
+  success = ( cash > -1 ) && !dropCovered( dropGuns, &veryBestPos, weaponRadius );
 
 	if( success )
 	{
@@ -2974,7 +3233,7 @@ static Bool isStrategicTarget( const Object *obj )
  * in its combat power.  Both 0 is EA's score.
  */
 Int AIPlayer::getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real radius, Bool includeMilitaryUnits, Int observerNdx,
-																				Real economyWeight, Real threatWeight )
+																				Real economyWeight, Real threatWeight, Real superweaponWeight )
 {
 	if (radius < 4*PATHFIND_CELL_SIZE_F) 
 	{
@@ -3049,6 +3308,9 @@ Int AIPlayer::getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real rad
 					{
 						if( !includeMilitaryUnits )
 							value = value * 5.0f; //Superweapons are prime targets for sneak attacks.
+						else if( superweaponWeight > 0.0f )
+							value = value * superweaponWeight;	// the skirmish AI's rung: one strike seldom kills it, but every
+																									// strike and every wave on it is a launch the player does not get
 						else
 							value = value / 10; // Superweapons cannot be killed by any superweapon, so we don't want to target them as highly. jba.
 					}
@@ -3352,12 +3614,16 @@ Bool AIPlayer::isPossibleToBuildTeam( TeamPrototype *proto, Bool requireIdleFact
 	{
 		return true;
 	}
-	if (!requireIdleFactory) 
+	if (!requireIdleFactory)
 	{
 		// Doesn't require an idle factory, so we're ok.
 		return true;
 	}
-	return false;
+	// Past the bank target a team waits in a factory's queue like any other buy.  The signature units
+	// (trainDoctrine) queue a rich factory several deep and it is never idle again: a Hard GLA against a
+	// turtle built one team in thirty minutes, sent no wave, and ended on 250,000 with 485 units idle at
+	// home.  A team's orders recruit what already stands idle (queueUnits) before anything is trained.
+	return (Int)m_player->getMoney()->countMoney() >= bankTarget();
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3697,7 +3963,7 @@ static Real templateMaxHealth( const ThingTemplate *tmpl )
 	std::map<const ThingTemplate *, Real>::const_iterator known = theMaxHealthCache.find( tmpl );
 	if( known != theMaxHealthCache.end() )
 		return known->second;
-	const Real health = tmpl->calcMaxHealth();
+	const Real health = tmpl->calcMaxHealth( TRUE );
 	theMaxHealthCache[ tmpl ] = health;
 	return health;
 }
@@ -3796,21 +4062,37 @@ void aiShotTiming( const WeaponTemplate *weapon, const WeaponBonus &bonus, AISho
 }
 
 //-------------------------------------------------------------------------------------------------
-/** Frames one unit template needs to kill another, with the best weapon it carries against it. */
+/** Frames one unit template needs to kill another, with the best weapon it carries against it.  The target's
+	* health is the caller's, so a job on a worker can ask without touching templateMaxHealth's cache. */
 //-------------------------------------------------------------------------------------------------
-static Real computeTemplateFramesToKill( const ThingTemplate *attacker, const ThingTemplate *target )
+static Real computeSetFramesToKill( const WeaponTemplateSet *set, const ThingTemplate *target, Real health, Bool manual = TRUE );
+
+/** A slot only a button fires: its AutoChooseSources leave the AI out (Jarmen Kell's snipe, the rocket pods,
+	* the Missile Defender's laser missiles). */
+static Bool isManualSlot( const WeaponTemplateSet *set, Int slot )
+{
+	return set != NULL && (set->getNthCommandSourceMask( (WeaponSlotType)slot ) & (1 << CMD_FROM_AI)) == 0;
+}
+
+static Real computeTemplateFramesToKill( const ThingTemplate *attacker, const ThingTemplate *target, Real health, Bool manual )
 {
 	if( attacker->getWeaponTemplateSets().empty() )
 		return AI_CANNOT_KILL;			// a dozer, a supply truck: the data gives it nothing to shoot with
+	return computeSetFramesToKill( attacker->findWeaponTemplateSet( WeaponSetFlags() ), target, health, manual );
+}
 
-	const Real health = templateMaxHealth( target );
-	const WeaponTemplateSet *set = attacker->findWeaponTemplateSet( WeaponSetFlags() );
+/** ... with one of its weapon sets, the one an upgrade or a veterancy switched it to.  manual FALSE leaves out
+	* the slots only a button fires, for a seat whose units never press one. */
+static Real computeSetFramesToKill( const WeaponTemplateSet *set, const ThingTemplate *target, Real health, Bool manual )
+{
 	Real best = AI_CANNOT_KILL;
+	if( set == NULL )
+		return best;
 	for( Int slot = 0; slot < WEAPONSLOT_COUNT; ++slot )
 	{
 		const WeaponTemplate *weapon = set->getNth( (WeaponSlotType)slot );
 		AIShotPattern shots;
-		if( weapon == NULL || !shotPatternAgainst( weapon, target, health, &shots ) )
+		if( weapon == NULL || (!manual && isManualSlot( set, slot )) || !shotPatternAgainst( weapon, target, health, &shots ) )
 			continue;
 
 		const Real frames = aiFramesToKill( health, shots );
@@ -3820,22 +4102,187 @@ static Real computeTemplateFramesToKill( const ThingTemplate *attacker, const Th
 	return best;
 }
 
-static Real templateFramesToKill( const ThingTemplate *attacker, const ThingTemplate *target )
+/** manual: count the weapons only a button fires.  A seat whose units press no buttons asks with FALSE about its
+	* own units (aiCreditsManual), so -aiknobsoff abilities moves what it builds as well as what it presses. */
+static Real templateFramesToKill( const ThingTemplate *attacker, const ThingTemplate *target, Bool manual = TRUE )
 {
+	std::unordered_map<AITemplatePair, Real, AITemplatePairHash> &cache = manual ? theFramesToKillCache : theAutoFramesToKillCache;
 	const AITemplatePair key( attacker, target );
-	std::unordered_map<AITemplatePair, Real, AITemplatePairHash>::const_iterator known = theFramesToKillCache.find( key );
-	if( known != theFramesToKillCache.end() )
+	std::unordered_map<AITemplatePair, Real, AITemplatePairHash>::const_iterator known = cache.find( key );
+	if( known != cache.end() )
 		return known->second;
-	const Real frames = computeTemplateFramesToKill( attacker, target );
-	theFramesToKillCache[ key ] = frames;
+	const Real frames = computeTemplateFramesToKill( attacker, target, templateMaxHealth( target ), manual );
+	cache[ key ] = frames;
 	return frames;
+}
+
+/** Whether a player's matchups count its own units' button-only weapons: a human's and a script AI's do, a
+	* skirmish seat's while its rung presses buttons. */
+static Bool aiCreditsManual( const Player *owner )
+{
+	const AIPlayer *ai = owner ? owner->getAIPlayer() : NULL;
+	return ai == NULL || ai->unitAbilitiesRung() > 0;
+}
+
+/** B4's threat by target class.  What an armed template does to a vehicle, a man and an aircraft is the
+	* matchup sums' own answer: d_c, the target health it takes away a frame, averaged over every unit of that
+	* class the sides in the match can buy, each kind counted once.  K turns that back into the build-cost
+	* figures the rest of the AI weighs in (the friendly layer, a gun's own power), once a match: the match's
+	* units' cost over their mean ground d_c, read off their default weapon sets.  Kept by template ID and weapon
+	* set, filled on the loading screen for every set of every armed template there is, and only ever read in a
+	* match, by the seats' stamping side by side. */
+struct AIClassRate
+{
+	Bool known;
+	Int defaultSet;						///< the set findWeaponTemplateSet gives no flags, -1 for none
+	std::vector<Real> rate;		///< K x d_c, AITHREAT_COUNT for each of the template's weapon sets in its order
+};
+static std::vector<AIClassRate> theClassRates;
+
+static AIThreatClass threatClassOf( const ThingTemplate *tmpl )
+{
+	if( tmpl->isKindOf( KINDOF_AIRCRAFT ) )
+		return AITHREAT_AIR;
+	return tmpl->isKindOf( KINDOF_INFANTRY ) ? AITHREAT_INFANTRY : AITHREAT_VEHICLE;
+}
+
+/** d_c of one weapon set against the match's units by class, their healths beside them. */
+static void computeClassRate( const WeaponTemplateSet *set, const std::vector<const ThingTemplate *> *targets,
+															const std::vector<Real> *healths, Real *rate )
+{
+	for( Int c = 0; c < AITHREAT_COUNT; ++c )
+	{
+		Real sum = 0.0f;
+		for( size_t t = 0; t < targets[ c ].size(); ++t )
+		{
+			const Real frames = computeSetFramesToKill( set, targets[ c ][ t ], healths[ c ][ t ] );
+			if( frames > 0.0f )
+				sum += healths[ c ][ t ] / frames;
+		}
+		rate[ c ] = targets[ c ].empty() ? 0.0f : sum / INT_TO_REAL( (Int)targets[ c ].size() );
+	}
+}
+
+/** A stamped figure in whole quarters, at least one when there is anything: every sum on the map stays exact,
+	* so the order seats and rounds add in never moves a cell. */
+static Real quarterOf( Real value )
+{
+	if( value <= 0.0f )
+		return 0.0f;
+	const Real quarters = (Real)floor( value * 4.0f + 0.5f ) * 0.25f;
+	return quarters < 0.25f ? 0.25f : quarters;
+}
+
+/** What a unit on the field threatens each target class with, by the weapon set it carries now (an upgrade's
+	* or a rank's), its rank counted the way aiCombatPower counts it.  ThreatValue plays no part. */
+static void aiClassPower( const Object *obj, Real *power )
+{
+	for( Int c = 0; c < AITHREAT_COUNT; ++c )
+		power[ c ] = 0.0f;
+	const ThingTemplate *tmpl = obj ? obj->getTemplate() : NULL;
+	if( tmpl == NULL || !tmpl->isKindOf( KINDOF_CAN_ATTACK ) )
+		return;
+	const UnsignedInt id = tmpl->getTemplateID();
+	// every set of every template there is was filled when the match loaded; nothing is worked out here, since
+	// this runs on the seats' workers and the weapon and armour lookups under it keep lazy caches.  The set is
+	// the object's own pointer into its template's sets, never a findWeaponTemplateSet
+	if( id >= theClassRates.size() || !theClassRates[ id ].known )
+		return;
+	const AIClassRate &entry = theClassRates[ id ];
+	const WeaponTemplateSetVector &sets = tmpl->getWeaponTemplateSets();
+	const WeaponTemplateSet *current = obj->getCurWeaponTemplateSet();
+	Int set = entry.defaultSet;
+	for( size_t s = 0; s < sets.size(); ++s )
+	{
+		if( &sets[ s ] == current )
+		{
+			set = (Int)s;
+			break;
+		}
+	}
+	if( set < 0 || (size_t)( set + 1 ) * AITHREAT_COUNT > entry.rate.size() )
+		return;
+	const Real rank = AIRank_valueScale( (Int)obj->getVeterancyLevel() );
+	for( Int c = 0; c < AITHREAT_COUNT; ++c )
+		power[ c ] = quarterOf( entry.rate[ set * AITHREAT_COUNT + c ] * rank );
+}
+
+/* The friendly layer holds the same three rates per class as the enemy's (applyShape), so the tactics' hurt
+	 pull-out weighs like against like.  It kept the build cost when the enemy one went over to these rates, and a
+	 cost in the hundreds against a rate near one never read as outgunned: no hurt unit was pulled out at all. */
+
+static void prepareClassRates( const std::vector<const ThingTemplate *> &units )
+{
+	// R_c, the match's units by class, as the field has them (the override map.ini left)
+	std::vector<const ThingTemplate *> targets[ AITHREAT_COUNT ];
+	std::vector<Real> healths[ AITHREAT_COUNT ];
+	for( size_t u = 0; u < units.size(); ++u )
+	{
+		const ThingTemplate *unit = (const ThingTemplate *)units[ u ]->getFinalOverride();
+		const AIThreatClass c = threatClassOf( unit );
+		targets[ c ].push_back( unit );
+		healths[ c ].push_back( unit->calcMaxHealth( TRUE ) );
+	}
+
+	UnsignedInt highest = 0;
+	for( const ThingTemplate *tmpl = TheThingFactory->firstTemplate(); tmpl; tmpl = tmpl->friend_getNextTemplate() )
+		highest = max<UnsignedInt>( highest, tmpl->getTemplateID() );
+	AIClassRate unknown;
+	unknown.known = FALSE;
+	unknown.defaultSet = -1;
+	theClassRates.assign( highest + 1, unknown );
+	Int setCount = 0;
+	for( const ThingTemplate *tmpl = TheThingFactory->firstTemplate(); tmpl; tmpl = tmpl->friend_getNextTemplate() )
+	{
+		const ThingTemplate *field = (const ThingTemplate *)tmpl->getFinalOverride();
+		if( !field->isKindOf( KINDOF_CAN_ATTACK ) )
+			continue;
+		AIClassRate &entry = theClassRates[ tmpl->getTemplateID() ];
+		entry.known = TRUE;
+		const WeaponTemplateSetVector &sets = field->getWeaponTemplateSets();
+		const WeaponTemplateSet *plain = sets.empty() ? NULL : field->findWeaponTemplateSet( WeaponSetFlags() );
+		entry.rate.assign( sets.size() * AITHREAT_COUNT, 0.0f );
+		for( size_t s = 0; s < sets.size(); ++s )
+		{
+			if( &sets[ s ] == plain )
+				entry.defaultSet = (Int)s;
+			computeClassRate( &sets[ s ], targets, healths, &entry.rate[ s * AITHREAT_COUNT ] );
+		}
+		setCount += (Int)sets.size();
+	}
+
+	// K, in template order: what the match's armed units cost over what their default sets take off the ground
+	// a frame
+	Real cost = 0.0f, rate = 0.0f;
+	for( size_t u = 0; u < units.size(); ++u )
+	{
+		const AIClassRate &entry = theClassRates[ units[ u ]->getTemplateID() ];
+		if( !entry.known || entry.defaultSet < 0 )
+			continue;
+		const Real *plain = &entry.rate[ entry.defaultSet * AITHREAT_COUNT ];
+		const Real ground = 0.5f * ( plain[ AITHREAT_VEHICLE ] + plain[ AITHREAT_INFANTRY ] );
+		if( ground <= 0.0f )
+			continue;
+		cost += INT_TO_REAL( ( (const ThingTemplate *)units[ u ]->getFinalOverride() )->friend_getBuildCost() );
+		rate += ground;
+	}
+	const Real scale = rate > 0.0f ? cost / rate : 0.0f;
+	for( size_t i = 0; i < theClassRates.size(); ++i )
+		for( size_t k = 0; k < theClassRates[ i ].rate.size(); ++k )
+			theClassRates[ i ].rate[ k ] *= scale;
+	DEBUG_LOG(( "AI CLASS RATES K %.3f over %d units, %d weapon sets, targets %d vehicles %d infantry %d aircraft\n", scale, (Int)units.size(), setCount,
+		(Int)targets[ AITHREAT_VEHICLE ].size(), (Int)targets[ AITHREAT_INFANTRY ].size(), (Int)targets[ AITHREAT_AIR ].size() ));
 }
 
 /*static*/ void AIPlayer::prepareMatchupTables( void )
 {
 	theFramesToKillCache.clear();
+	theAutoFramesToKillCache.clear();
+	theAbilityClasses.clear();
 	theMaxHealthCache.clear();
 	theDetectsStealthCache.clear();
+	// the next match's templates are another set, and a table left from this one would answer for them
+	theClassRates.clear();
 
 	Bool skirmishAI = FALSE;
 	std::vector<AsciiString> sides;
@@ -3878,8 +4325,12 @@ static Real templateFramesToKill( const ThingTemplate *attacker, const ThingTemp
 	{
 		templateDetectsStealth( units[ a ] );
 		for( size_t t = 0; t < units.size(); ++t )
+		{
 			templateFramesToKill( units[ a ], units[ t ] );
+			templateFramesToKill( units[ a ], units[ t ], FALSE );
+		}
 	}
+	prepareClassRates( units );
 #ifdef DEBUG_LOGGING
 	const Int64 end = Clock_Ticks();
 	DEBUG_LOG(( "AI MATCHUP PREFILL %d units, %d pairs, %.1fms\n", (Int)units.size(),
@@ -3911,7 +4362,7 @@ static void addToVisibleArmy( std::vector<AIVisibleEnemy> *army, const ThingTemp
 //-------------------------------------------------------------------------------------------------
 /** How one army trades against another, unit against unit and money for money (aiArmyAdvantage). */
 //-------------------------------------------------------------------------------------------------
-static Real armyAdvantage( const std::vector<AIVisibleEnemy> &mine, const std::vector<AIVisibleEnemy> &theirs )
+static Real armyAdvantage( const std::vector<AIVisibleEnemy> &mine, const std::vector<AIVisibleEnemy> &theirs, Bool mineManual = TRUE )
 {
 	if( mine.empty() || theirs.empty() )
 		return 1.0f;
@@ -3922,7 +4373,7 @@ static Real armyAdvantage( const std::vector<AIVisibleEnemy> &mine, const std::v
 		theirValue.push_back( theirs[ j ].m_weight );
 	for( size_t i = 0; i < mine.size(); ++i )
 		for( size_t j = 0; j < theirs.size(); ++j )
-			score.push_back( aiMatchupScore( templateFramesToKill( mine[ i ].m_template, theirs[ j ].m_template ),
+			score.push_back( aiMatchupScore( templateFramesToKill( mine[ i ].m_template, theirs[ j ].m_template, mineManual ),
 				templateFramesToKill( theirs[ j ].m_template, mine[ i ].m_template ), mine[ i ].m_cost, theirs[ j ].m_cost ) );
 	return aiArmyAdvantage( &myValue[ 0 ], (Int)myValue.size(), &theirValue[ 0 ], (Int)theirValue.size(), &score[ 0 ] );
 }
@@ -3945,8 +4396,9 @@ static void addToArmy( std::vector<AIVisibleEnemy> *army, const Object *obj )
 /** Write down every enemy unit in sight, and cross off the ones it has looked for and not found.  Only
 	* what observerKnowsAbout allows, so the ledger is what a player would know from his own screen. */
 //-------------------------------------------------------------------------------------------------
-void AIPlayer::rememberEnemies( void )
+void AIPlayer::scanEnemies( void )
 {
+	m_seenScan.clear();
 	const Int me = m_player->getPlayerIndex();
 	const UnsignedInt now = TheGameLogic->getFrame();
 	if( !runsOwnAI() || (now + computeUpdatePhase( me, LEDGER_RATE )) % LEDGER_RATE != 0 )
@@ -3971,16 +4423,38 @@ void AIPlayer::rememberEnemies( void )
 							obj->isKindOf( KINDOF_PROJECTILE ) || !obj->isKindOf( KINDOF_CAN_ATTACK ) ||
 							!observerKnowsAbout( obj, me ) || aiCombatPower( obj ) <= 0.0f )
 						continue;
-					SeenEnemy &row = m_seenEnemies[ obj->getID() ];
-					row.tmpl = obj->getTemplate();
-					row.owner = p->getPlayerIndex();
-					row.seen = now;
-					row.pos = *obj->getPosition();
-					row.stealth = obj->getStatusBits().test( OBJECT_STATUS_CAN_STEALTH );
+					m_seenScan.push_back( std::make_pair( obj, p->getPlayerIndex() ) );
 				}
 			}
 		}
 	}
+}
+
+/*static*/ void AIPlayer::scanJob( Int index, void *context )
+{
+	( (AIPlayer **)context )[ index ]->scanEnemies();
+}
+
+void AIPlayer::rememberEnemies( Bool scanned )
+{
+	const Int me = m_player->getPlayerIndex();
+	const UnsignedInt now = TheGameLogic->getFrame();
+	if( !runsOwnAI() || (now + computeUpdatePhase( me, LEDGER_RATE )) % LEDGER_RATE != 0 )
+		return;
+	if( !scanned )
+		scanEnemies();
+
+	for( size_t s = 0; s < m_seenScan.size(); ++s )
+	{
+		const Object *obj = m_seenScan[ s ].first;
+		SeenEnemy &row = m_seenEnemies[ obj->getID() ];
+		row.tmpl = obj->getTemplate();
+		row.owner = m_seenScan[ s ].second;
+		row.seen = now;
+		row.pos = *obj->getPosition();
+		row.stealth = obj->getStatusBits().test( OBJECT_STATUS_CAN_STEALTH );
+	}
+	m_seenScan.clear();
 
 	for( std::map<ObjectID, SeenEnemy>::iterator it = m_seenEnemies.begin(); it != m_seenEnemies.end(); )
 	{
@@ -4039,7 +4513,7 @@ void AIPlayer::logEngage( const char *cause, const std::vector<Object *> &units 
 		theirPower += k->m_weight;
 	DEBUG_LOG(("AI ENGAGE frame %d player %d %s: %d units, %.0f power against %.0f remembered, cost %.2f matchup %.2f\n",
 		TheGameLogic->getFrame(), m_player->getPlayerIndex(), cause, (Int)units.size(), power, theirPower,
-		theirPower > 0.0f ? power / theirPower : 99.0f, armyAdvantage( mine, theirs )));
+		theirPower > 0.0f ? power / theirPower : 99.0f, armyAdvantage( mine, theirs, aiCreditsManual( m_player ) )));
 }
 
 /** How the doctrine's trust in a signature unit moves: times DECAY for each one lost without a trade, never
@@ -4055,6 +4529,8 @@ static const Real DOCTRINE_TRUST_ACTIVE = 0.5f;
 	* at most one of them stands within 300 of it: the unit that went in on its own, as against the last
 	* survivor of a lost fight, which dies alone whatever the AI did. */
 //-------------------------------------------------------------------------------------------------
+static Real groundAttackRange( const Object *obj );
+
 void AIPlayer::onUnitLost( const Object *obj )
 {
 	const Team *team = obj->getTeam();
@@ -4063,13 +4539,51 @@ void AIPlayer::onUnitLost( const Object *obj )
 	const Object *killer = last ? TheGameLogic->findObjectByID( last->in.m_sourceID ) : NULL;
 	if( killer && killer->getContainedBy() )
 		killer = killer->getContainedBy();
-	if( runsOwnAI() && !obj->isKindOf( KINDOF_STRUCTURE ) && killer && killer->isKindOf( KINDOF_STRUCTURE ) &&
-			m_player->getRelationship( killer->getTeam() ) == ENEMIES )
-		DEBUG_LOG(("AI DEFLOSS frame %d player %d '%s' worth %.0f to '%s'; team '%s' state %d source %d, %.0f from home\n", TheGameLogic->getFrame(),
-			m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), aiCombatPower( obj ), killer->getTemplate()->getName().str(),
-			team ? team->getName().str() : "", obj->getAI() ? (Int)obj->getAI()->getCurrentStateID() : -1,
-			obj->getAI() ? (Int)obj->getAI()->getLastCommandSource() : -1,
-			(Real)sqrt( sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y ) )));
+	// the kill zone: where it died, unless it blew itself up
+	if( killer != obj )
+		recordLoss( obj );
+	// AI BUILDER lost: the count of builders hunted, at every rung and with the knob off too
+	if( runsOwnAI() && obj->isKindOf( KINDOF_DOZER ) )
+		DEBUG_LOG(("AI BUILDER frame %d player %d lost '%s' %d to '%s', %.0f from home\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
+			obj->getTemplate()->getName().str(), obj->getID(), killer ? killer->getTemplate()->getName().str() : "nothing",
+			m_baseCenterSet ? (Real)sqrt( sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y ) ) : -1.0f));
+	// not a missile shot down: the turtle bench counted 1,039 SCUD missiles among 2,684 units lost to defences
+	// in twelve matches
+	if( runsOwnAI() && !obj->isKindOf( KINDOF_STRUCTURE ) && !obj->isKindOf( KINDOF_PROJECTILE ) && killer &&
+			killer->isKindOf( KINDOF_STRUCTURE ) && m_player->getRelationship( killer->getTeam() ) == ENEMIES )
+	{
+		// where it was going against the gun's reach, what it shot at, and what the tactics had it doing: an
+		// order into the reach is a target pick, one past it a road
+		const AIUpdateInterface *ai = obj->getAI();
+		const Coord3D *goal = ai ? ai->getGoalPosition() : NULL;
+		const Object *victim = ai ? ai->getCurrentVictim() : NULL;
+		const TacticalStep *step = findTacticalStep( obj->getID() );
+		DEBUG_LOG(("AI DEFLOSS frame %d player %d '%s' %d worth %.0f to '%s'; team '%s' state %d source %d, %.0f from home, %s; goal %.0f from it, reach %.0f, at %.0f, victim %s, step %s%s\n", TheGameLogic->getFrame(),
+			m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), obj->getID(), aiCombatPower( obj ), killer->getTemplate()->getName().str(),
+			team ? team->getName().str() : "", ai ? (Int)ai->getCurrentStateID() : -1,
+			ai ? (Int)ai->getLastCommandSource() : -1,
+			(Real)sqrt( sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y ) ),
+			observerKnowsAbout( killer, m_player->getPlayerIndex() ) ? "known" : "unseen",
+			goal ? (Real)sqrt( sqr( goal->x - killer->getPosition()->x ) + sqr( goal->y - killer->getPosition()->y ) ) : -1.0f,
+			groundAttackRange( killer ),
+			(Real)sqrt( sqr( obj->getPosition()->x - killer->getPosition()->x ) + sqr( obj->getPosition()->y - killer->getPosition()->y ) ),
+			victim == NULL ? "none" : victim == killer ? "killer" : victim->isKindOf( KINDOF_STRUCTURE ) ? "building" : "unit",
+			step == NULL ? "none" : step->fallingBack ? "falling" : step->answerFrame != 0 ? "answer" : step->resumeFrame != 0 ? "kite" :
+			step->leaveAloneUntil > TheGameLogic->getFrame() ? "held" : step->savedAttitude != AI_INVALID ? "calm" : "row",
+			step != NULL && step->hurtAt > 0.0f ? " hurt" : ""));
+	}
+	// AI RETREATLOSS: one the retreat pulled out or sent home, killed on the way, and by what
+	const TacticalStep *walked = runsOwnAI() ? findTacticalStep( obj->getID() ) : NULL;
+	if( walked && walked->fallbackFrame != 0 )
+		DEBUG_LOG(("AI RETREATLOSS frame %d player %d '%s' %s %.1f s after leaving (%.0f,%.0f), %.0f from it and %.0f from home, by '%s' %s %s\n",
+			TheGameLogic->getFrame(), m_player->getPlayerIndex(), obj->getTemplate()->getName().str(),
+			walked->fallingBack ? "holding" : "walking home", (TheGameLogic->getFrame() - walked->fallbackFrame) / (Real)LOGICFRAMES_PER_GAME_SECOND,
+			walked->fallbackFrom.x, walked->fallbackFrom.y,
+			(Real)sqrt( sqr( obj->getPosition()->x - walked->fallbackFrom.x ) + sqr( obj->getPosition()->y - walked->fallbackFrom.y ) ),
+			(Real)sqrt( sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y ) ),
+			killer ? killer->getTemplate()->getName().str() : "", killer == NULL ? "nothing" : killer->isKindOf( KINDOF_STRUCTURE ) ? "building" :
+			killer->isKindOf( KINDOF_AIRCRAFT ) ? "aircraft" : killer->isKindOf( KINDOF_PROJECTILE ) ? "shot" : "ground",
+			killer && observerKnowsAbout( killer, m_player->getPlayerIndex() ) ? "known" : "unseen"));
 	// what killed a duty Ambulance, from how far, and whether this AI knew of it
 	if( runsOwnAI() && isDutyAmbulance( obj ) )
 		DEBUG_LOG(("AI AMBULANCE frame %d player %d %d killed by '%s' %.0f away, %s, %s\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
@@ -4141,7 +4655,7 @@ struct AIMatchupRows
 				return kinds ? &scores[ u * kinds ] : NULL;
 		units.push_back( tmpl );
 		for( std::vector<AIVisibleEnemy>::const_iterator enemy = army->begin(); enemy != army->end(); ++enemy )
-			scores.push_back( aiMatchupScore( templateFramesToKill( tmpl, enemy->m_template ),
+			scores.push_back( aiMatchupScore( templateFramesToKill( tmpl, enemy->m_template, aiCreditsManual( owner ) ),
 				templateFramesToKill( enemy->m_template, tmpl ), myCost, enemy->m_cost ) );
 		return kinds ? &scores[ ( units.size() - 1 ) * kinds ] : NULL;
 	}
@@ -4177,7 +4691,7 @@ static AITeamCapability teamCapability( const TeamPrototype *proto, const Player
 		size_t k = 0;
 		for( std::vector<AIVisibleEnemy>::const_iterator enemy = army.begin(); enemy != army.end(); ++enemy, ++k )
 		{
-			const Real score = scores ? scores[ k ] : aiMatchupScore( templateFramesToKill( tmpl, enemy->m_template ),
+			const Real score = scores ? scores[ k ] : aiMatchupScore( templateFramesToKill( tmpl, enemy->m_template, aiCreditsManual( owner ) ),
 																				 templateFramesToKill( enemy->m_template, tmpl ), myCost, enemy->m_cost );
 			answered += fielded * enemy->m_weight * score;
 			weighed += fielded * enemy->m_weight;
@@ -4227,23 +4741,24 @@ enum { SHARE_VEHICLE, SHARE_INFANTRY, SHARE_AIR, SHARE_STEALTH, SHARE_AIR_ANALOG
 /** The share of its kind among the units it has built that an Air, Infantry, Armor or Sneaky AI wants,
 	* by rung, before the scripts' teams short of that kind are built again.  A team under half its cost
 	* of the kind is short of it: an infantry team riding a Humvee is still infantry. */
-static const Real PERSONA_SHARE_TARGET[ SHARE_KINDS ][ AISKILL_COUNT ] = {
-	{ 0.50f, 0.65f, 0.75f }, { 0.60f, 0.65f, 0.70f }, { 0.35f, 0.50f, 0.60f }, { 0.30f, 0.40f, 0.50f }, { 0.35f, 0.50f, 0.60f } };
+static const AIRungReal PERSONA_SHARE_TARGET[ SHARE_KINDS ] = {
+	{ { 0.50f, 0.65f, 0.75f }, AIKNOB_SHARE }, { { 0.60f, 0.65f, 0.70f }, AIKNOB_SHARE }, { { 0.35f, 0.50f, 0.60f }, AIKNOB_SHARE },
+	{ { 0.30f, 0.40f, 0.50f }, AIKNOB_SHARE }, { { 0.35f, 0.50f, 0.60f }, AIKNOB_SHARE } };
 static const Real PERSONA_TEAM_KIND_SHARE = 0.5f;
 /** The bank, by rung, past which nothing is skipped: Hard's hoard, and Easy's floor where it has none. */
-static const Int PERSONA_SKIP_BANK[ AISKILL_COUNT ] = { 3000, 4000, 4000 };
+static const AIRungInt PERSONA_SKIP_BANK = { { 3000, 4000, 4000 }, AIKNOB_OPEN };
 
 /** The doctrine (ensureDoctrine), by rung: the share of the money spent on the army that goes on the
 	* side's signature units before the scripts' teams short of them are built again, and the share of a
 	* team's cost in them that is not short.  An Air Force General spent 13% on aircraft off the scripts. */
-static const Real DOCTRINE_SHARE_TARGET[ AISKILL_COUNT ] = { 0.25f, 0.35f, 0.45f };
+static const AIRungReal DOCTRINE_SHARE_TARGET = { { 0.25f, 0.35f, 0.45f }, AIKNOB_SHARE };
 static const Real DOCTRINE_TEAM_SHARE = 0.34f;
 /** What a team all of signature units adds to its score, in production priority. */
 static const Real DOCTRINE_TEAM_SPAN = 20.0f;
 /** The share of the bank past its target the signature units may draw on a spend pass, by rung, on top
 	* of the rung's surplus (doSpending, trainDoctrine).  None on Easy, whose hoard is its handicap: 5% of
 	* it raised an Easy army from 8-27,000 to 90,000 in fifteen minutes. */
-static const Real DOCTRINE_DRAIN[ AISKILL_COUNT ] = { 0.0f, 0.15f, 0.30f };
+static const AIRungReal DOCTRINE_DRAIN = { { 0.0f, 0.15f, 0.30f }, AIKNOB_SHARE };
 
 static Bool isAirAnalogue( const ThingTemplate *tmpl );
 
@@ -4580,8 +5095,8 @@ Bool AIPlayer::selectTeamToBuild( void )
 	Real favouredShare = 0.0f;
 	// ... while the bank is under PERSONA_SKIP_BANK: past it what it skips is money left lying, and an
 	// Infantry AI spent two thirds of what a Normal one did on the same seat
-	const Bool skipOthers = favoured >= 0 && (Int)m_player->getMoney()->countMoney() <= PERSONA_SKIP_BANK[ m_skillLevel ] &&
-		( favouredShare = builtKindShare( m_player, favoured ) ) < PERSONA_SHARE_TARGET[ favoured ][ m_skillLevel ];
+	const Bool skipOthers = favoured >= 0 && (Int)m_player->getMoney()->countMoney() <= aiRatingLerp( m_rating, PERSONA_SKIP_BANK ) &&
+		( favouredShare = builtKindShare( m_player, favoured ) ) < aiRatingLerp( m_rating, PERSONA_SHARE_TARGET[ favoured ] );
 	Int skipped = 0;
 
 	// the side's doctrine (ensureDoctrine): a team rich in its signature units scores up, and while
@@ -4597,8 +5112,8 @@ Bool AIPlayer::selectTeamToBuild( void )
 		airFloor = doctrineAirFloor();
 	}
 	const Bool doctrineSkip = skirmish && !m_doctrine.empty() && !kindPersona &&
-		(Int)m_player->getMoney()->countMoney() <= PERSONA_SKIP_BANK[ m_skillLevel ] &&
-		doctrineShare() < DOCTRINE_SHARE_TARGET[ m_skillLevel ] && doctrineMakeable( remembered, airFloor );
+		(Int)m_player->getMoney()->countMoney() <= aiRatingLerp( m_rating, PERSONA_SKIP_BANK ) &&
+		doctrineShare() < aiRatingLerp( m_rating, DOCTRINE_SHARE_TARGET ) && doctrineMakeable( remembered, airFloor );
 	Int doctrineSkipped = 0;
 
 	Player::PlayerTeamList candidateList;
@@ -4645,6 +5160,8 @@ Bool AIPlayer::selectTeamToBuild( void )
 		}
 		if( !dominant.empty() && !isDefenceTeam && teamCapability( *t, m_player, dominant ).m_answer < HARD_COUNTERED )
 			score -= COUNTER_SPAN;
+		if( identityOn() )
+			score = m_identity->teamScore( *t, score );
 
 		if( !haveBest || score > bestScore )
 		{
@@ -5311,10 +5828,25 @@ Object *AIPlayer::findSupplyCenter(Int minimumCash, Bool holdableOnly)
 				PartitionFilterOnMap filterMapStatus;
 				PartitionFilter *filters[] = { &f1, &f2, &filterMapStatus, 0 };
 
+				// Above Hard a pile worth more than RICH_PILE_CASH takes a second center of ours, never a third:
+				// one center's trucks queue at the dock of a $30,000 pile for most of a match.  It is weighed as
+				// twice as far off, so a fresh pile at the same walk is opened first.
+				Bool doubled = FALSE;
 				Object *supplyCenter = ThePartitionManager->getClosestObject(&center, radius, FROM_BOUNDINGSPHERE_2D, filters);
 				if (supplyCenter) {
-					// We already have a supply center.
-					continue;
+					if (!(holdableOnly && ownAI && m_rating > AI_RATING_HARD && dock.cash >= RICH_PILE_CASH)) {
+						// We already have a supply center.
+						continue;
+					}
+					Int centers = 0;
+					ObjectIterator *ours = ThePartitionManager->iterateObjectsInRange(&center, radius, FROM_BOUNDINGSPHERE_2D, filters);
+					MemoryPoolObjectHolder holdOurs(ours);
+					for (Object *c = ours->first(); c; c = ours->next())
+						++centers;
+					if (centers >= 2) {
+						continue;
+					}
+					doubled = TRUE;
 				}
 				// Another side's pile: its supply center works it, or its base stands round it.  Only
 				// our own center was looked for (an ally's too, for a supportive AI), so a dock inside
@@ -5359,7 +5891,7 @@ Object *AIPlayer::findSupplyCenter(Int minimumCash, Bool holdableOnly)
 						continue;
 					}
 				}
-				dock.distSqr = distSqr;
+				dock.distSqr = doubled ? 4.0f * distSqr : distSqr;
 				dock.verdict = 1;
 			}
 			if (dock.verdict == 0) continue;
@@ -5883,8 +6415,10 @@ void AIPlayer::queueUnits( void )
 			if (order->isWaitingToBuild())
 			{
 
-				// start the creation of a new unit
-				startTraining( order, team->m_priorityBuild, team->m_team->getName());
+				// start the creation of a new unit; past the bank target in a busy factory's queue too, as
+				// isPossibleToBuildTeam lets the team start: a rich GLA's Arms Dealer stayed queued with the
+				// signature units, and 43 SCUD Launchers its teams were given were never trained
+				startTraining( order, team->m_priorityBuild || (Int)m_player->getMoney()->countMoney() >= bankTarget(), team->m_team->getName());
 			}
 			else
 			{
@@ -5904,7 +6438,7 @@ void AIPlayer::queueUnits( void )
  */
 Int AIPlayer::computeStructureDelay( void )
 {
-	return aiHoardAdjustedDelay( computeBuildDelay( TheAI->getAiData()->m_structureSeconds,
+	return aiScaledBuildDelay( aiHoardAdjustedDelay( computeBuildDelay( TheAI->getAiData()->m_structureSeconds,
 													  m_player->getMoney()->countMoney(),
 													  TheAI->getAiData()->m_resourcesPoor,
 													  TheAI->getAiData()->m_resourcesWealthy,
@@ -5912,7 +6446,8 @@ Int AIPlayer::computeStructureDelay( void )
 													  TheAI->getAiData()->m_structuresWealthyMod,
 													  getBuildRateScale() ),
 															 m_player->getMoney()->countMoney(),
-															 hoardThreshold() );
+															 hoardThreshold() ),
+														 buildDelayScale() );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -5934,6 +6469,17 @@ Int AIPlayer::knowledgeObserver( void )
 Int AIPlayer::hoardThreshold( void )
 {
 	return runsOwnAI() ? getSkillProfile()->m_cashHoardThreshold : 0;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/**
+ * What a skirmish AI's rating does to its finished build delays: 1 on Hard, so Hard builds at EA's pace
+ * bent by wealth, a script's construction speed and the hoard, slower below it and faster above.  A
+ * Challenge or mission opponent keeps the pace its script was written for.
+ */
+Real AIPlayer::buildDelayScale( void )
+{
+	return runsOwnAI() ? getSkillProfile()->m_buildDelayScale : 1.0f;
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -5985,7 +6531,7 @@ Int AIPlayer::computeBuildDelay( Real seconds, Int money, Int poorAt, Int wealth
  */
 Int AIPlayer::computeTeamDelay( void )
 {
-	return aiHoardAdjustedDelay( computeBuildDelay( (Real)m_teamSeconds,
+	return aiScaledBuildDelay( aiHoardAdjustedDelay( computeBuildDelay( (Real)m_teamSeconds,
 													  m_player->getMoney()->countMoney(),
 													  TheAI->getAiData()->m_resourcesPoor,
 													  TheAI->getAiData()->m_resourcesWealthy,
@@ -5993,7 +6539,8 @@ Int AIPlayer::computeTeamDelay( void )
 													  TheAI->getAiData()->m_teamWealthyMod,
 													  getBuildRateScale() ),
 															 m_player->getMoney()->countMoney(),
-															 hoardThreshold() );
+															 hoardThreshold() ),
+														 buildDelayScale() );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -6390,6 +6937,9 @@ void AIPlayer::doUpgradesAndSkills( void )
 		Int i;
 		for (i=0; i<skillset->m_numSkills; i++) {
 			ScienceType science = skillset->m_skills[i];
+			// the general's own pick may go first (AIIdentity::sciencePick)
+			if (identityOn())
+				science = m_identity->sciencePick(science);
 
 			//
 			// Saving up (B5).  EA walked the whole set and bought the first thing it could afford,
@@ -6460,9 +7010,9 @@ static void aiPhaseEnd( Int phase )
 
 /* "tactics" is three quarters of the AI at 32 seats, so it is split the way base is: the influence stamping,
 	 answering fire, the units' own look, the row sweep, the edge of the guns and the aircraft.  Never nested. */
-enum { TAC_INFL, TAC_FIRE, TAC_UNITS, TAC_ROWS, TAC_HOLD, TAC_DODGE, TAC_DROP, TAC_SHUTTLE, TAC_HELIX, TAC_STEER, TAC_OTHER, TAC_SUB_COUNT };
+enum { TAC_INFL, TAC_FIRE, TAC_UNITS, TAC_ROWS, TAC_HOLD, TAC_DODGE, TAC_DROP, TAC_SHUTTLE, TAC_HELIX, TAC_STEER, TAC_ABIL, TAC_OTHER, TAC_SUB_COUNT };
 static const char *theAITacSubName[ TAC_SUB_COUNT ] =
-	{ "infl", "fire", "units", "rows", "hold", "dodge", "drop", "shuttle", "helix", "steer", "other" };
+	{ "infl", "fire", "units", "rows", "hold", "dodge", "drop", "shuttle", "helix", "steer", "abil", "other" };
 static Real theAITacSubMS[ TAC_SUB_COUNT ];
 static Int64 theAITacSubStart;
 static void aiTacBegin( void )
@@ -6547,20 +7097,33 @@ void AIPlayer::update( void )
 	// its base, its attacks and its superweapon by the map script, which is the whole of its difficulty:
 	// run on top of that, Kwai's $30000 stood three nuclear silos a minute into the match.  So is a
 	// skirmish seat on a map that scripts it: an Art of Defense GLA left its wave paths for a base.
-	if( runsOwnAI() )
+	// A Direct Strike seat has no base and its units are the director's wave copies, which it alone drives.
+	if( runsOwnAI() && !TheDirectStrikeDirector->isActive() )
 	{
+		if( !m_identityStarted )
+		{
+			ensureIdentity();
+			m_identityStarted = TRUE;
+			if( identityOn() )
+				m_identity->onStart();										// Its general's own moves for this match.
+		}
+		refillAttention();															// This frame's share of the unit looks the micro may spend.
 		AI_PHASE( AIP_SCOUT,   doScouting() );					// Keep one unit looking at the map.
 		AI_PHASE( AIP_RETREAT, doRetreats() );					// Break off the fights we are losing.
 		AI_PHASE( AIP_EXPAND,  doExpansion() );					// Go and take the money that is lying around.
 		AI_PHASE( AIP_EXPAND,  doSecondBase() );				// ... and a base away from home, so one stroke does not finish it.
 		AI_PHASE( AIP_CAPTURE, doCapture() );						// ... and the money that is standing around.
 		AI_PHASE( AIP_CAPTURE, doHijack() );						// Take the enemy's tanks rather than shoot them.
+		AI_PHASE( AIP_CAPTURE, doForeignTech() );				// ... and a dozer or Command Center taken, that side's whole tree.
 		AI_PHASE( AIP_ECONOMY, doEconomy() );						// ... and the money sitting in the bank.
 		AI_PHASE( AIP_ECONOMY, doSpending() );					// Upgrades for the army, and whatever is over the bank target.
 		AI_PHASE( AIP_POWER,   doPower() );							// Keep the lights on, and out of reach.
+		AI_PHASE( AIP_ECONOMY, doBuilders() );					// Builders out of fire and guarded, a floor of them, repairs, a backup Command Center.
 		AI_PHASE( AIP_ECONOMY, doSuperweapons() );			// The big guns, as soon as they can be bought.
 		AI_PHASE( AIP_TACTICS, AI_TAC( TAC_OTHER, doParticleBeams() ) );	// ... and the Particle Cannon's beam driven across his base.
 		AI_PHASE( AIP_ECONOMY, doReadySpecialPowers() );	// The powers no script knows to fire, as soon as they are ready.
+		if( identityOn() )
+			AI_PHASE( AIP_ECONOMY, m_identity->onTick() );	// The general's own standing orders.
 		if( m_lookFrame != TheGameLogic->getFrame() + 1 )
 			AI_PHASE( AIP_WAVE,  rememberEnemies() );			// Write down the enemy army in sight (lookAllSeats did, beside the other seats).
 		AI_PHASE( AIP_WAVE,    answerArmy() );					// Train the answer to the part of it nothing answers.
@@ -6573,7 +7136,9 @@ void AIPlayer::update( void )
 		AI_PHASE( AIP_TACTICS, AI_TAC( TAC_SHUTTLE, doShuttles() ) );	// Fly the wave's ground units up its road.
 		AI_PHASE( AIP_TACTICS, AI_TAC( TAC_HELIX, doHelixes() ) );		// Helix upgrades by the enemy army, healers, bomb raids.
 		AI_PHASE( AIP_TACTICS, AI_TAC( TAC_STEER, steerAircraft() ) );	// No strike flown through the enemy's anti-air.
+		AI_PHASE( AIP_TACTICS, AI_TAC( TAC_STEER, huntSuperweapon() ) );	// ... but every plane it can spare at his superweapon.
 		AI_PHASE( AIP_TACTICS, AI_TAC( TAC_OTHER, doAmbulances() ) );	// Ambulances behind the army, for the hurt and the hazards.
+		AI_PHASE( AIP_TACTICS, AI_TAC( TAC_ABIL, doAbilities() ) );		// The units' own buttons, last, on the turn the tactics looked at.
 	}
 
 #ifdef DEBUG_LOGGING
@@ -6600,6 +7165,7 @@ void AIPlayer::newMap( void )
 	m_knownGunsFrame = 0;
 	m_lookFrame = 0;
 	m_lookTurnFrame = 0;
+	m_tacticsTurnFrame = 0;
 	m_lookDefencesFrame = 0;
 	BuildListInfo *info = m_player->getBuildList();
 	// Add any factories placed to the build list.
@@ -6725,6 +7291,33 @@ static Bool hasPendingRequest( Player *player, const AsciiString &name )
 	return FALSE;
 }
 
+/** Broke with a supply center asked for (-aiknobsoff brokecenter): past BROKE_AFTER_SECONDS, earning under
+	* BROKE_INCOME a second and short of that center's price, a seat puts up nothing of its plan but the center and
+	* power.  Ladder seed 410's America (econ, second order) asked for a center at frame 3870 with 4,647 banked,
+	* spent it on the War Factory, power plant and two Patriots its scripts rebuilt, and sat at 44 in the bank on
+	* "request pending" from frame 3930 to 7230 and past, earning 42 a second and falling. */
+static const Real BROKE_INCOME = 60.0f;
+static const UnsignedInt BROKE_AFTER_SECONDS = 180;
+
+Bool AIPlayer::waitsForCenter( const ThingTemplate *plan )
+{
+	if( plan == NULL || !runsOwnAI() || ( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask2 & AIKNOB2_BROKE_CENTER ) != 0 ) )
+		return FALSE;
+	if( plan->isKindOf( KINDOF_FS_SUPPLY_CENTER ) || plan->isKindOf( KINDOF_FS_POWER ) || m_incomePerSecond >= BROKE_INCOME ||
+			TheGameLogic->getFrame() < BROKE_AFTER_SECONDS * LOGICFRAMES_PER_GAME_SECOND )
+		return FALSE;
+	const Int bank = (Int)m_player->getMoney()->countMoney();
+	for( BuildListInfo *info = m_player->getBuildList(); info; info = info->getNext() )
+	{
+		if( !info->isPriorityBuild() || info->getObjectID() != INVALID_ID || !info->isBuildable() )
+			continue;
+		const ThingTemplate *center = TheThingFactory->findTemplate( info->getTemplateName(), FALSE );
+		if( center && center->isKindOf( KINDOF_FS_SUPPLY_CENTER ) && bank < center->calcCostToBuild( m_player ) )
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /** Something of this player's that can shoot stands within reach of a point: a base defense, a
 	* team on guard. */
 static Bool hasGuardNear( Player *player, const Coord3D *pos, Real reach )
@@ -6747,7 +7340,7 @@ static Bool hasGuardNear( Player *player, const Coord3D *pos, Real reach )
 
 /** Supply centers an AI expands to on its own, counting only those beside a pile with boxes left, by
 	* rung: Easy, Medium, Hard. */
-static const Int MAX_WORKING_CENTERS[ AISKILL_COUNT ] = { 3, 4, 6 };
+static const AIRungInt MAX_WORKING_CENTERS = { { 3, 4, 6 }, AIKNOB_OPEN };
 
 struct WorkingCenterCount
 {
@@ -6785,6 +7378,9 @@ static void logExpansionStop( Player *player, const char *gate )
 	* (that branch of it is written for exactly this and had no caller either).
 	*/
 //----------------------------------------------------------------------------------------------------------
+static void findAnyDozer( Object *obj, void *userData );
+static const ThingTemplate *buildableOfKind( Object *builder, GUICommandType commandType, KindOfType kind, Bool moneyLater );
+
 void AIPlayer::doExpansion( void )
 {
 	const AIDifficultyProfile *profile = getSkillProfile();
@@ -6809,8 +7405,9 @@ void AIPlayer::doExpansion( void )
 
 	//
 	// What this faction calls a supply centre: whatever is already flagged as one on the build
-	// list.  Faction-correct without a table, and if the AI has never had one it
-	// has nothing to expand with anyway.
+	// list, else what a dozer of its own can put up.  The build list alone was not enough: on the
+	// turtle bench a China seat's supply entries went blank (frame 930 on) and it stopped expanding
+	// for the whole match on "no supply center template", 0 income, never a War Factory.
 	//
 	AsciiString supplyCenterName;
 	for( BuildListInfo *info = m_player->getBuildList(); info; info = info->getNext() )
@@ -6820,6 +7417,14 @@ void AIPlayer::doExpansion( void )
 			supplyCenterName = info->getTemplateName();
 			break;
 		}
+	}
+	if( supplyCenterName.isEmpty() )
+	{
+		Object *dozer = NULL;
+		m_player->iterateObjects( findAnyDozer, &dozer );
+		const ThingTemplate *center = dozer ? buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, KINDOF_FS_SUPPLY_CENTER, TRUE ) : NULL;
+		if( center != NULL )
+			supplyCenterName = center->getName();
 	}
 	if( supplyCenterName.isEmpty() )
 	{
@@ -6851,10 +7456,10 @@ void AIPlayer::doExpansion( void )
 	working.player = m_player;
 	working.count = 0;
 	m_player->iterateObjects( countWorkingCenter, &working );
-	if( working.count >= MAX_WORKING_CENTERS[ m_skillLevel ] )
+	if( working.count >= aiRatingLerp( m_rating, MAX_WORKING_CENTERS ) )
 	{
 		DEBUG_LOG(("AI EXPAND frame %d player %d stopped by %d working supply centers, cap %d\n", TheGameLogic->getFrame(),
-			m_player->getPlayerIndex(), working.count, MAX_WORKING_CENTERS[ m_skillLevel ]));
+			m_player->getPlayerIndex(), working.count, aiRatingLerp( m_rating, MAX_WORKING_CENTERS )));
 		return;
 	}
 
@@ -7162,10 +7767,10 @@ static const Real TURTLE_FRONT = 0.25f;
 static const Real TURTLE_CHOKE_GUARD = 500.0f;
 /** Chokes fortified, the share of Turtle's own defence allowance it stands, the guns at a choke that
 	* buy the mine upgrade and the demo traps laid in front of the line, by rung. */
-static const Int TURTLE_CHOKES[ AISKILL_COUNT ] = { 1, 2, 3 };
-static const Real TURTLE_DEFENSE_SCALE[ AISKILL_COUNT ] = { 0.4f, 0.7f, 1.0f };
-static const Int TURTLE_MINED_GUNS[ AISKILL_COUNT ] = { 2, 4, 8 };
-static const Int TURTLE_DEMO_TRAPS[ AISKILL_COUNT ] = { 2, 4, 6 };
+static const AIRungInt TURTLE_CHOKES = { { 1, 2, 3 }, AIKNOB_OPEN };
+static const AIRungReal TURTLE_DEFENSE_SCALE = { { 0.4f, 0.7f, 1.0f }, AIKNOB_SHARE };
+static const AIRungInt TURTLE_MINED_GUNS = { { 2, 4, 8 }, AIKNOB_OPEN };
+static const AIRungInt TURTLE_DEMO_TRAPS = { { 2, 4, 6 }, AIKNOB_OPEN };
 /** Where the chokes are looked for, in base radii from the base by the ground, and never past this
 	* share of the road to the enemy.  Two enemies whose chokes lie closer than TURTLE_CHOKE_MERGE share one. */
 static const Real TURTLE_CHOKE_NEAR = 1.0f;
@@ -7305,7 +7910,7 @@ const std::vector<Coord3D> &AIPlayer::turtleChokes( void )
 Int AIPlayer::guardedChokes( void )
 {
 	const Int chokes = (Int)turtleChokes().size();
-	return chokes < TURTLE_CHOKES[ m_skillLevel ] ? chokes : TURTLE_CHOKES[ m_skillLevel ];
+	return chokes < aiRatingLerp( m_rating, TURTLE_CHOKES ) ? chokes : aiRatingLerp( m_rating, TURTLE_CHOKES );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -7329,6 +7934,10 @@ Real AIPlayer::nearestChokeDistance( const Coord3D *pos )
 //----------------------------------------------------------------------------------------------------------
 Bool AIPlayer::placeDefense( const ThingTemplate *defense )
 {
+	// the general's own placement first (AIIdentity::placeDefence); buildAIBaseDefenseStructure asks it too,
+	// for what this one could not place
+	if( identityOn() && m_identity->placeDefence( defense, FALSE ) )
+		return TRUE;
 	if( m_persona == AIPERSONA_TURTLE && m_baseCenterSet )
 	{
 		const Int guarded = guardedChokes();
@@ -7428,7 +8037,7 @@ void AIPlayer::fortifyChokes( Object *dozer )
 			unminedUpgrade = mines;
 		}
 	}
-	if( unmined && mined < TURTLE_MINED_GUNS[ m_skillLevel ] && buyUpgrade( unmined->getProductionUpdateInterface(), unminedUpgrade ) )
+	if( unmined && mined < aiRatingLerp( m_rating, TURTLE_MINED_GUNS ) && buyUpgrade( unmined->getProductionUpdateInterface(), unminedUpgrade ) )
 		DEBUG_LOG(("AI TURTLE frame %d player %d mines '%s' at (%.0f,%.0f), %.0f from its choke, %d mined before\n",
 			TheGameLogic->getFrame(), m_player->getPlayerIndex(), unmined->getTemplate()->getName().str(), unmined->getPosition()->x,
 			unmined->getPosition()->y, nearestChokeDistance( unmined->getPosition() ), mined));
@@ -7438,7 +8047,7 @@ void AIPlayer::fortifyChokes( Object *dozer )
 		return;
 	std::vector<Coord3D> traps;
 	m_player->iterateObjects( collectDemoTraps, &traps );
-	if( (Int)traps.size() >= TURTLE_DEMO_TRAPS[ m_skillLevel ] )
+	if( (Int)traps.size() >= aiRatingLerp( m_rating, TURTLE_DEMO_TRAPS ) )
 		return;
 
 	// past the choke by the ground, the spots nearest the enemy's road first
@@ -7523,6 +8132,36 @@ static const Int DEFENSE_PLACE_TRIES = 12;
 	* more than this much longer than his shortest one, and a sample on it counts this much more. */
 static const Real ROUTE_SLACK = 1.15f;
 static const Real ROUTE_BONUS = 1.0f;
+
+/** Ground nearer an enemy's start than the middle of this base is his side of the map, and nothing of a
+	* base goes up there.  Rings and reaches scaled by the base's radius put a base's guns and factories one
+	* and a half radii out, which on a 96-cell map with the starts 500 apart is inside the enemy's base: an
+	* Air Force General put a Patriot 155 from the other America's command center at frame 713, and a China
+	* a Gattling Cannon 270 from it, and every Chinook the America sent to its docks died under them (earned
+	* 1,800 all match on seed 306, 2,400 on 309).  The enemy's own guns then made every spot round his base
+	* unsafe for him.  The middle line alone was not enough there: a Patriot on the America's side, 238 from
+	* the Air Force General's first supply center spot, kept that spot unsafe and the seat earned nothing, so
+	* nothing goes up within twice the safe radius of an enemy's start either, or within ENEMY_START_KEEP_OUT
+	* of the way to it where the starts stand closer than that: a generated map that put the two command
+	* centers 30 apart left no ground at all under the plain radius.  That second test changes nothing where
+	* the starts stand 625 or more apart.  A seat in Apocalypse or Direct Strike builds as it did. */
+static const Real ENEMY_START_KEEP_OUT = 0.8f;
+static Bool onEnemySide( const Coord3D *pos, const Coord3D *base, const Coord3D *threats, Int threatCount )
+{
+	if( (TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) ||
+			(TheDirectStrikeDirector != NULL && TheDirectStrikeDirector->isActive()) )
+		return FALSE;
+	const Real ownSqr = sqr( pos->x - base->x ) + sqr( pos->y - base->y );
+	const Real keepOutSqr = sqr( 2.0f * TheAI->getAiData()->m_supplyCenterSafeRadius );
+	for( Int t = 0; t < threatCount; ++t )
+	{
+		const Real theirsSqr = sqr( pos->x - threats[ t ].x ) + sqr( pos->y - threats[ t ].y );
+		const Real apartSqr = sqr( base->x - threats[ t ].x ) + sqr( base->y - threats[ t ].y );
+		if( theirsSqr < ownSqr || theirsSqr < min( keepOutSqr, sqr( ENEMY_START_KEEP_OUT ) * apartSqr ) )
+			return TRUE;
+	}
+	return FALSE;
+}
 
 //----------------------------------------------------------------------------------------------------------
 /** A defence goes where its guns see the most of the ground an enemy comes over.  A spot on a ring
@@ -7619,6 +8258,9 @@ Bool AIPlayer::placeDefenseAround( const ThingTemplate *defense, const Coord3D *
 				continue;
 			// the Turtle's line stands on our side of its pass
 			if( choke && groundAt( fromBase, &spot[ s ] ) > chokeGround + frontGround )
+				continue;
+			// and every other gun on our side of the map
+			if( !choke && onEnemySide( &spot[ s ], &m_baseCenter, threats, threatCount ) )
 				continue;
 			// the rest failed on the clearance kept round another building, ours or anybody's
 			PartitionFilterAcceptByKindOf structuresOnly( MAKE_KINDOF_MASK( KINDOF_STRUCTURE ), KINDOFMASK_NONE );
@@ -7775,15 +8417,19 @@ static const Int PRODUCTION_KINDS = 3;
 static const KindOfType PRODUCTION_KIND[ PRODUCTION_KINDS ] = { KINDOF_FS_WARFACTORY, KINDOF_FS_BARRACKS, KINDOF_FS_AIRFIELD };
 
 /** How deep a spending personality queues its surplus behind what a factory already builds, by rung. */
-static const Int PERSONA_SURPLUS_DEPTH[ AISKILL_COUNT ] = { 2, 2, 3 };
+static const AIRungInt PERSONA_SURPLUS_DEPTH = { { 2, 2, 3 }, AIKNOB_OPEN };
+/** How deep any personality queues its surplus once the bank passes RICH_SURPLUS_BANKS targets, by rung:
+	* one on Easy and Medium, two on Hard, and one more for every 500 of rating past it. */
+static const AIRungInt RICH_SURPLUS_DEPTH = { { 1, 1, 2 }, AIKNOB_OPEN };
+static const Int RICH_SURPLUS_BANKS = 2;
 /** How many factories of its favoured kind a personality with a unit taste stands without waiting for
 	* a backlog, by rung. */
-static const Int PERSONA_FAVOURED_FACTORIES[ AISKILL_COUNT ] = { 2, 3, 4 };
+static const AIRungInt PERSONA_FAVOURED_FACTORIES = { { 2, 3, 4 }, AIKNOB_OPEN };
 /** How many vehicles a Raider sortie takes, by rung (AIPlayer::doPersonaRaids); it keeps twice that
 	* many of its cheapest vehicle, the quickest it can buy (trainFavoured). */
-static const Int RAID_PARTY[ AISKILL_COUNT ] = { 2, 3, 4 };
+static const AIRungInt RAID_PARTY = { { 2, 3, 4 }, AIKNOB_OPEN };
 /** When the first sortie goes; the raiders are bought from a minute before. */
-static const Int RAID_START_SECONDS[ AISKILL_COUNT ] = { 300, 240, 180 };
+static const AIRungInt RAID_START_SECONDS = { { 300, 240, 180 }, AIKNOB_OPEN };
 
 /** The PRODUCTION_KIND a personality's taste favours, -1 for none: aircraft the airfield, infantry and
 	* stealth the barracks, vehicles the war factory. */
@@ -7972,12 +8618,59 @@ static void putToHacking( Object *obj, void *userData )
 	ai->aiHackInternet( CMD_FROM_AI );
 }
 
-/** The first dozer this player owns, busy or not. */
+/** Another side's dozer in the hands of a computer player that plays its tech tree on its own
+	* (doForeignTech).  The jobs that plan off a dozer's buttons leave it alone: the first of these a
+	* power or a second base asked of put the other side's plant on the build list.  So do the dozer
+	* searches (findDozer, findNearestDozer) and the dozer count, so nothing but doForeignTech tasks it. */
+static Bool isOwnersForeignDozer( const Object *obj )
+{
+	const Player *owner = obj->getControllingPlayer();
+	const AIPlayer *ai = owner ? owner->getAIPlayer() : NULL;
+	return ai != NULL && ai->foreignTechRung() > 0 && ai->isForeignTemplate( obj->getTemplate() );
+}
+
+/** The first dozer this player owns, busy or not, of its own side. */
 static void findAnyDozer( Object *obj, void *userData )
 {
 	Object **dozer = (Object **)userData;
-	if( *dozer == NULL && obj->isKindOf( KINDOF_DOZER ) && !obj->isEffectivelyDead() )
+	if( *dozer == NULL && obj->isKindOf( KINDOF_DOZER ) && !obj->isEffectivelyDead() && !isOwnersForeignDozer( obj ) )
 		*dozer = obj;
+}
+
+/** The Command Center on a dozer's own buttons, whoever owns it now: what that dozer is worth taken. */
+static const ThingTemplate *commandCenterOnButtons( const Object *dozer )
+{
+	const CommandSet *commandSet = TheCommandStore->findCommandSet( dozer->getCommandSetString() );
+	for( Int i = 0; commandSet && i < MAX_COMMANDS_PER_SET; ++i )
+	{
+		const CommandButton *button = commandSet->getCommandButton( i );
+		if( button && button->getCommandType() == GUI_COMMAND_DOZER_CONSTRUCT && button->getThingTemplate() &&
+				button->getThingTemplate()->isKindOf( KINDOF_COMMANDCENTER ) )
+			return button->getThingTemplate();
+	}
+	return NULL;
+}
+
+/** What a foreign dozer is worth to a hunt: the Command Center it can put up for us, in that one's price.
+	* ponytail: the price alone, not the base and army that come after it. */
+static Real foreignDozerPrize( const Object *dozer, const Player *taker )
+{
+	const ThingTemplate *center = commandCenterOnButtons( dozer );
+	return center ? INT_TO_REAL( center->calcCostToBuild( taker ) ) : 0.0f;
+}
+
+/** A Command Center the hunt weighs this many times its worth: Black Lotus or the capturer takes that
+	* side's whole tree with it, not one building. */
+static const Real FOREIGN_CENTER_CAPTURE_SCALE = 2.0f;
+
+/** The walk over which a capture's worth halves (AIForeign_captureScore). */
+static const Real FOREIGN_CAPTURE_HALF_AT = 500.0f;
+
+/** A capture's score: what the building is worth over the walk, worth halved every scale of distance, as
+	* the hero's job scores its buildings.  Pure, for the test. */
+Real AIForeign_captureScore( Real worth, Real distance, Real halfAt )
+{
+	return halfAt > 0.0f ? worth / (1.0f + distance / halfAt) : worth;
 }
 
 struct DozerTally
@@ -7989,7 +8682,7 @@ struct DozerTally
 static void tallyDozer( Object *obj, void *userData )
 {
 	DozerTally *tally = (DozerTally *)userData;
-	if( !obj->isKindOf( KINDOF_DOZER ) || obj->isEffectivelyDead() || obj->getAI() == NULL )
+	if( !obj->isKindOf( KINDOF_DOZER ) || obj->isEffectivelyDead() || obj->getAI() == NULL || isOwnersForeignDozer( obj ) )
 		return;
 	++tally->dozers;
 	DozerAIInterface *dozerAI = obj->getAI()->getDozerAIInterface();
@@ -8011,14 +8704,22 @@ static Bool priorityBuildPending( Player *player, const ThingTemplate *tmpl )
 	return FALSE;
 }
 
-/** A plant of this player's is already going up.  One halfway built is the answer to the outage
-	* arriving, and queueing a second one is a war factory this player will not be able to buy. */
-static void findPowerUnderConstruction( Object *obj, void *userData )
+/** A plant's output as the shortfall counts it.  One whose template gives none still answers the whole
+	* outage on its own, as every plant going up did before. */
+static Int plantOutput( const ThingTemplate *tmpl )
 {
-	Bool *building = (Bool *)userData;
+	const Int output = tmpl->getEnergyProduction();
+	return output > 0 ? output : 100000;
+}
+
+/** What the plants of this player's already going up will add.  One halfway built is the answer to a
+	* small outage arriving, and queueing a second one for it is a war factory this player will not be
+	* able to buy; a raid that took three plants needs three. */
+static void addPowerUnderConstruction( Object *obj, void *userData )
+{
 	if( obj->isKindOf( KINDOF_FS_POWER ) && !obj->isKindOf( KINDOF_CASH_GENERATOR )
-			&& obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) )
-		*building = TRUE;
+			&& obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) && !obj->isEffectivelyDead() )
+		*(Int *)userData += plantOutput( obj->getTemplate() );
 }
 
 /** What the army and the base are made of, standing or going up. */
@@ -8052,7 +8753,7 @@ static BaseTally tallyBase( Player *player )
 
 /** The base defences that shoot up an Air AI stands before its aircraft outrank them, by rung: with
 	* every dollar on airfields and jets a Hard USA Air stood none, and its Patriots sat on the list. */
-static const Int AIR_AA_DEFENSES[ AISKILL_COUNT ] = { 1, 2, 3 };
+static const AIRungInt AIR_AA_DEFENSES = { { 1, 2, 3 }, AIKNOB_OPEN };
 /** ... and what lifts one of those over a jet (55 + the row's 20 + the liked 10) from the row's 45 - 15. */
 static const Int AIR_AA_DEFENSE_SCORE = 60;
 
@@ -8071,7 +8772,7 @@ static Bool shootsUp( const ThingTemplate *tmpl )
 Int AIPlayer::personaBuildingScore( const ThingTemplate *tmpl ) const
 {
 	if( m_persona == AIPERSONA_AIR && tmpl->isKindOf( KINDOF_FS_BASE_DEFENSE ) && shootsUp( tmpl ) &&
-			tallyBase( m_player ).defenses < AIR_AA_DEFENSES[ m_skillLevel ] )
+			tallyBase( m_player ).defenses < aiRatingLerp( m_rating, AIR_AA_DEFENSES ) )
 		return AIR_AA_DEFENSE_SCORE;
 	return favouredFactoryScore( tmpl );
 }
@@ -8079,7 +8780,7 @@ Int AIPlayer::personaBuildingScore( const ThingTemplate *tmpl ) const
 /** Money units that earn in the open: what a player owns before an internet center stands, and what
 	it keeps beside the centers it has, by rung: Easy, Medium, Hard.  Four on every rung, and only Hard
 	ever bought any, so a China AI earned from three or four hackers all match. */
-static const Int MONEY_UNITS_IN_THE_OPEN[ AISKILL_COUNT ] = { 2, 4, 6 };
+static const AIRungInt MONEY_UNITS_IN_THE_OPEN = { { 2, 4, 6 }, AIKNOB_OPEN };
 
 /** Fighting units for every money unit past that.  The hackers share the barracks queue with the
 	infantry, and a Hard Tank General with no ratio spent two thirds of 20,000 frames on them. */
@@ -8116,7 +8817,7 @@ Int AIPlayer::moneyUnitRoom( void ) const
 {
 	MoneyUnitTally money = { 0, 0 };
 	m_player->iterateObjects( tallyMoneyUnit, &money );
-	const Int open = MONEY_UNITS_IN_THE_OPEN[ m_skillLevel ];
+	const Int open = aiRatingLerp( m_rating, MONEY_UNITS_IN_THE_OPEN );
 	const Int byArmy = max( open, tallyBase( m_player ).army / ARMY_PER_MONEY_UNIT );
 	return min( byArmy, money.seats + open ) - money.owned;
 }
@@ -8218,9 +8919,12 @@ void AIPlayer::doPower( void )
 		DEBUG_LOG(("AI POWER frame %d player %d dark, %d of %d, %d in the bank\n", TheGameLogic->getFrame(),
 			m_player->getPlayerIndex(), energy->getProduction(), energy->getConsumption(), m_player->getMoney()->countMoney()));
 
-	Bool building = FALSE;
-	m_player->iterateObjects( findPowerUnderConstruction, &building );
-	if( building )
+	// the plants already going up count for what they will give: a base a raid left 35 short went on
+	// building one plant at a time, and an Insane China sat dark for 465 of a match's seconds
+	const Int needed = energy->getConsumption() + POWER_RESERVE - energy->getProduction();
+	Int coming = 0;
+	m_player->iterateObjects( addPowerUnderConstruction, &coming );
+	if( coming >= needed )
 		return;
 
 	Object *dozer = NULL;
@@ -8228,9 +8932,10 @@ void AIPlayer::doPower( void )
 	if( dozer == NULL )
 		return;
 
-	// with the purchase queue the plant is asked for before the bank can pay, and the queue saves for it
+	// with the purchase queue the plant is asked for before the bank can pay, and the queue saves for it;
+	// one asked for and not yet started counts as coming too
 	const ThingTemplate *tmpl = buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, KINDOF_FS_POWER, purchaseQueueOn() );
-	if( tmpl == NULL || tmpl->isKindOf( KINDOF_CASH_GENERATOR ) || priorityBuildPending( m_player, tmpl ) )
+	if( tmpl == NULL || tmpl->isKindOf( KINDOF_CASH_GENERATOR ) || ( priorityBuildPending( m_player, tmpl ) && coming + plantOutput( tmpl ) >= needed ) )
 		return;
 
 	Coord3D spot = m_baseCenter;
@@ -8241,6 +8946,11 @@ void AIPlayer::doPower( void )
 		spot.y -= dir.y * m_baseRadius * POWER_SETBACK;
 	}
 
+	// In the dark the base waits on the dozer's walk, so the plant goes up near the back spot inside the
+	// base's edge first: walking outward, the plants of an Insane China went up 1,150 to 1,360 from a base
+	// of radius 385, its dozer 1,180 to 1,500 on the road to each.
+	if( !energy->hasSufficientPower() && placeNear( tmpl, &spot, 0.0f, FALSE, NULL, TRUE ) )
+		return;
 	// the back of a grown base fills up.  the spot behind the base walks outward with it; a miss there
 	// still tries the inner rings of the base itself, and that try does not move the outward walk
 	if( !placeNear( tmpl, &spot, 0.0f, TRUE ) )
@@ -8264,30 +8974,27 @@ static const Int SECOND_BASE_DEFENSES = 2;
 	* factories' worth, so the defence is paid for first. */
 static const Int SECOND_BASE_UNDER_FIRE_BANK = 10000;
 
+static Bool aiAbilityByID( const Object *a, const Object *b );
+
 struct OutpostSearch
 {
 	Coord3D home;
 	Real farSqr;
-	Coord3D *at;
-	Int max;
-	Int count;
+	Bool centers;		// a Command Center far from home is a base of its own too
+	std::vector<Object *> found;
 };
 
 static void findOutpost( Object *obj, void *userData )
 {
 	OutpostSearch *search = (OutpostSearch *)userData;
-	if( search->count >= search->max || obj->isEffectivelyDead() || !obj->isKindOf( KINDOF_STRUCTURE ) )
+	if( obj->isEffectivelyDead() || !obj->isKindOf( KINDOF_STRUCTURE ) )
 		return;
-	Bool factory = FALSE;
+	Bool factory = search->centers && obj->isKindOf( KINDOF_COMMANDCENTER );
 	for( Int k = 0; k < PRODUCTION_KINDS; ++k )
 		factory = factory || obj->isKindOf( PRODUCTION_KIND[ k ] );
 	const Coord3D *pos = obj->getPosition();
-	if( !factory || sqr( pos->x - search->home.x ) + sqr( pos->y - search->home.y ) < search->farSqr )
-		return;
-	for( Int i = 0; i < search->count; ++i )
-		if( sqr( pos->x - search->at[ i ].x ) + sqr( pos->y - search->at[ i ].y ) < sqr( SECOND_BASE_RADIUS ) )
-			return;
-	search->at[ search->count++ ] = *pos;
+	if( factory && sqr( pos->x - search->home.x ) + sqr( pos->y - search->home.y ) >= search->farSqr )
+		search->found.push_back( obj );
 }
 
 Int AIPlayer::findOutposts( Coord3D *at, Int max )
@@ -8295,12 +9002,48 @@ Int AIPlayer::findOutposts( Coord3D *at, Int max )
 	OutpostSearch search;
 	search.home = m_baseCenter;
 	search.farSqr = sqr( OUTPOST_REACH * m_baseRadius );
-	search.at = at;
-	search.max = max;
-	search.count = 0;
-	if( m_baseCenterSet )
-		m_player->iterateObjects( findOutpost, &search );
-	return search.count;
+	search.centers = secondBaseCenters();
+	if( !m_baseCenterSet )
+		return 0;
+	m_player->iterateObjects( findOutpost, &search );
+	// The team list puts a captured building at its front in a running game and not in a loaded save, and the
+	// first building of a site names the site.  The Command Center count takes captured ones in, so it goes
+	// by ObjectID; -aiknobsoff secondbase keeps the list order it always had.
+	if( search.centers )
+		std::sort( search.found.begin(), search.found.end(), aiAbilityByID );
+	Int count = 0;
+	for( size_t f = 0; f < search.found.size() && count < max; ++f )
+	{
+		const Coord3D *pos = search.found[ f ]->getPosition();
+		Bool known = FALSE;
+		for( Int i = 0; i < count && !known; ++i )
+			known = sqr( pos->x - at[ i ].x ) + sqr( pos->y - at[ i ].y ) < sqr( SECOND_BASE_RADIUS );
+		if( !known )
+			at[ count++ ] = *pos;
+	}
+	return count;
+}
+
+/** The lowest ObjectID dozer of this player's own side, alive.  findAnyDozer takes the first in the team list,
+	* which a capture reorders, and below ForeignTech it does not skip a stolen dozer of another side. */
+struct OwnSideDozerSearch
+{
+	const AIPlayer *ai;
+	Object *dozer;
+};
+
+static void findLowestOwnSideDozer( Object *obj, void *userData )
+{
+	OwnSideDozerSearch *search = (OwnSideDozerSearch *)userData;
+	if( !obj->isKindOf( KINDOF_DOZER ) || obj->isEffectivelyDead() || search->ai->isForeignTemplate( obj->getTemplate() ) )
+		return;
+	if( search->dozer == NULL || obj->getID() < search->dozer->getID() )
+		search->dozer = obj;
+}
+
+Bool AIPlayer::secondBaseCenters( void ) const
+{
+	return !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_SECOND_BASE ) != 0 );
 }
 
 /** No player started on this start position.  Which ones are empty is in the lobby for everyone to read,
@@ -8323,6 +9066,34 @@ Bool AIPlayer::onEmptyStart( const Coord3D *pos ) const
 		Coord3D there;
 		if( startAt( startNdx, &there ) && nobodyStartedOn( startNdx ) &&
 				sqr( there.x - pos->x ) + sqr( there.y - pos->y ) < sqr( 2.0f * SECOND_BASE_RADIUS ) )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/** TR_Nero, 2026-11-23: a Hard ally filled his corner with Tomahawks, airfields and factories, and the next
+	* game a China ally put every factory and barracks there.  The outward walk of placeNear goes as far as the
+	* ground does and its safety test only looks for enemies, so a grown base spilled onto the nearest flat
+	* ground, an ally's start.  A spot nearer a living ally's start position than to this base's center, and
+	* than to the point the search starts from (a far supply pile, an empty start), is his.  Starts are in
+	* the lobby for everyone to read, and the walk is in player list order, so every machine refuses alike. */
+Bool AIPlayer::inAllyCorner( const Coord3D *pos, const Coord3D *from ) const
+{
+	if( !m_baseCenterSet )
+		return FALSE;
+	Real ownSqr = sqr( pos->x - m_baseCenter.x ) + sqr( pos->y - m_baseCenter.y );
+	const Real fromSqr = sqr( pos->x - from->x ) + sqr( pos->y - from->y );
+	if( fromSqr < ownSqr )
+		ownSqr = fromSqr;
+	for( Int i = 0; i < ThePlayerList->getPlayerCount(); ++i )
+	{
+		Player *ally = ThePlayerList->getNthPlayer( i );
+		Coord3D there;
+		if( ally == m_player || !ally->isPlayableSide() || !ally->hasAnyObjects() ||
+				m_player->getRelationship( ally->getDefaultTeam() ) != ALLIES || ally->getRelationship( m_player->getDefaultTeam() ) != ALLIES ||
+				!startAt( ally->getMpStartIndex(), &there ) )
+			continue;
+		if( sqr( pos->x - there.x ) + sqr( pos->y - there.y ) < ownSqr )
 			return TRUE;
 	}
 	return FALSE;
@@ -8393,8 +9164,12 @@ Bool AIPlayer::queueAtOutpost( const ThingTemplate *tmpl, const Coord3D *at, Rea
 	* of them.  With no empty start there is no second base.  Then, one building a look, every base away
 	* from home gets a power plant behind it, a gun in front, a supply centre at its dock and a second gun.
 	*
-	* Nothing is remembered: a base away from home is any factory of this player's standing or going up
-	* past OUTPOST_REACH base radii, so a savegame carries it with the objects and a factory the economy
+	* Since 2026-11-17 that base is a Command Center, founded as soon as home has no room left for one, on
+	* every rung and at any minute of the match (foundSecondBase); -aiknobsoff secondbase keeps the factory
+	* on the rung's timer.
+	*
+	* Nothing is remembered: a base away from home is any factory, or Command Center, of this player's
+	* standing or going up past OUTPOST_REACH base radii, so a savegame carries it with the objects and a factory the economy
 	* put beside a far expansion grows into a base the same way.  Which starts are empty is in the lobby
 	* for everyone to read; an enemy may have built on one since, so isLocationSafe still has the last
 	* word, as with every expansion. */
@@ -8403,7 +9178,10 @@ void AIPlayer::doSecondBase( void )
 {
 	const AIDifficultyProfile *profile = getSkillProfile();
 	const UnsignedInt now = TheGameLogic->getFrame();
-	if( profile->m_secondBaseSeconds <= 0.0f || now < (UnsignedInt)( profile->m_secondBaseSeconds * LOGICFRAMES_PER_GAME_SECOND ) )
+	if( profile->m_secondBaseSeconds <= 0.0f )		// a rung of 0 never goes out
+		return;
+	// a full home is the only wait for a Command Center out there; the rung's clock is the factory's alone
+	if( !secondBaseCenters() && now < (UnsignedInt)( profile->m_secondBaseSeconds * LOGICFRAMES_PER_GAME_SECOND ) )
 		return;
 	if( ( now + computeUpdatePhase( m_player->getPlayerIndex(), SECOND_BASE_CHECK_RATE ) ) % SECOND_BASE_CHECK_RATE != 0 )
 		return;
@@ -8414,7 +9192,17 @@ void AIPlayer::doSecondBase( void )
 	if( isBaseUnderAttack() && (Int)m_player->getMoney()->countMoney() < SECOND_BASE_UNDER_FIRE_BANK )
 		return;
 	Object *dozer = NULL;
-	m_player->iterateObjects( findAnyDozer, &dozer );
+	if( secondBaseCenters() )
+	{
+		// the dozer's buttons name the Command Center founded, so it is one of our own side's, the same one after a load
+		OwnSideDozerSearch search;
+		search.ai = this;
+		search.dozer = NULL;
+		m_player->iterateObjects( findLowestOwnSideDozer, &search );
+		dozer = search.dozer;
+	}
+	else
+		m_player->iterateObjects( findAnyDozer, &dozer );
 	if( dozer == NULL )
 		return;
 
@@ -8483,15 +9271,29 @@ void AIPlayer::doSecondBase( void )
 	}
 }
 
-/** The next base away from home: a war factory, or a barracks for a side or general with none, on the
-	* nearest empty start position by the ground, or at the last held expansion.  TRUE when it spent the
-	* look's placement. */
+/** The next base away from home on the nearest empty start position by the ground.  TRUE when it spent
+	* the look's placement.
+	*
+	* 2026-11-17, the owner: the base out there is a Command Center, the one on the dozer's own buttons, and
+	* the AI moves out only once home has run out of room.  Home is full when placeNear finds no legal, safe
+	* spot for that Command Center within BASE_EDGE_REACH base radii of the base center, asked fresh every
+	* look so nothing goes in a savegame.  The money goes through the purchase queue, which saves for it as a
+	* building.  It is our own side's Command Center, so the foreign tech tree, which only sells a captured
+	* one of another side, never touches it.  Under -aiknobsoff secondbase it is a war factory, or a barracks
+	* for a side or general with none, once the bank holds twice its price, as before. */
 Bool AIPlayer::foundSecondBase( Object *dozer, const Coord3D *outposts, Int count )
 {
 	const UnsignedInt now = TheGameLogic->getFrame();
-	const ThingTemplate *factory = buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, KINDOF_FS_WARFACTORY, TRUE );
-	if( factory == NULL )
-		factory = buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, KINDOF_FS_BARRACKS, TRUE );
+	const Bool centers = secondBaseCenters();
+	const ThingTemplate *factory = NULL;
+	if( centers )
+		factory = commandCenterOnButtons( dozer );
+	else
+	{
+		factory = buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, KINDOF_FS_WARFACTORY, TRUE );
+		if( factory == NULL )
+			factory = buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, KINDOF_FS_BARRACKS, TRUE );
+	}
 	if( factory == NULL )
 	{
 		DEBUG_LOG(("AI EXPAND frame %d player %d second base has no factory its dozer %d can build\n", now,
@@ -8505,8 +9307,9 @@ Bool AIPlayer::foundSecondBase( Object *dozer, const Coord3D *outposts, Int coun
 			m_player->getPlayerIndex(), factory->getName().str()));
 		return FALSE;
 	}
-	const Int needs = factory->calcCostToBuild( m_player ) * 2;
-	if( (Int)m_player->getMoney()->countMoney() < needs )
+	const Int cost = factory->calcCostToBuild( m_player );
+	const Int needs = cost * 2;
+	if( !centers && (Int)m_player->getMoney()->countMoney() < needs )
 	{
 		DEBUG_LOG(("AI EXPAND frame %d player %d second base waits for money, %d in the bank, needs %d\n", now,
 			m_player->getPlayerIndex(), m_player->getMoney()->countMoney(), needs));
@@ -8540,11 +9343,34 @@ Bool AIPlayer::foundSecondBase( Object *dozer, const Coord3D *outposts, Int coun
 		return FALSE;
 	}
 
+	if( centers )
+	{
+		// the site before the money: asked with no start to go to, the queue held the base's spending for nothing
+		Coord3D roomAtHome;
+		if( placeNear( factory, &m_baseCenter, 0.0f, FALSE, &roomAtHome, TRUE ) )
+		{
+			DEBUG_LOG(("AI EXPAND frame %d player %d keeps one base, room at home for '%s' at (%.0f,%.0f), %.0f from the base center of radius %.0f\n",
+				now, m_player->getPlayerIndex(), factory->getName().str(), roomAtHome.x, roomAtHome.y,
+				sqrt( sqr( roomAtHome.x - m_baseCenter.x ) + sqr( roomAtHome.y - m_baseCenter.y ) ), m_baseRadius));
+			return FALSE;
+		}
+		// ponytail: the look comes as the queue's 20 s hold runs out, so a buy can slip in on that one frame; ask more often if the base waits on it
+		const Int bank = (Int)m_player->getMoney()->countMoney();
+		if( !purchaseAllowed( factory->getTemplateID(), cost, AIBUY_BASE, TRUE, factory->getName() ) || bank < cost )
+		{
+			DEBUG_LOG(("AI EXPAND frame %d player %d home is full, second base '%s' at start position %d waits for %s, %d in the bank, costs %d\n", now,
+				m_player->getPlayerIndex(), factory->getName().str(), siteStart + 1, bank < cost ? "the bank" : "the purchase queue", bank, cost));
+			return FALSE;
+		}
+	}
+
 	if( !placeNear( factory, &site, 0.0f, FALSE ) )
 	{
 		DEBUG_LOG(("AI EXPAND frame %d player %d second base has no room at (%.0f,%.0f)\n", now, m_player->getPlayerIndex(), site.x, site.y));
 		return TRUE;
 	}
+	if( centers )
+		purchased( factory->getTemplateID(), cost, AIBUY_BASE, factory->getName() );
 	DEBUG_LOG(("AI EXPAND frame %d player %d founds a second base with '%s' at start position %d (%.0f,%.0f), %.0f from home, %d in the bank\n", now,
 		m_player->getPlayerIndex(), factory->getName().str(), siteStart + 1,
 		site.x, site.y, sqrt( sqr( site.x - m_baseCenter.x ) + sqr( site.y - m_baseCenter.y ) ), m_player->getMoney()->countMoney()));
@@ -8559,11 +9385,11 @@ static const KindOfType EARLY_INCOME[ EARLY_INCOME_KINDS ] = { KINDOF_FS_SUPPLY_
 /** From this far into the match a player that owns no drop zone or black market puts one up, and the
 	* building it waits on first, by rung: Easy, Medium, Hard.  Before it only the opening's purchase queue
 	* bought one (buyEarlyIncome), so one lost, or one whose prerequisite never stood, was never bought. */
-static const Real FIRST_INCOME_SECONDS[ AISKILL_COUNT ] = { 600.0f, 360.0f, 180.0f };
+static const AIRungReal FIRST_INCOME_SECONDS = { { 600.0f, 360.0f, 180.0f }, AIKNOB_OPEN };
 
 /** How many of each income building (drop zone, black market, internet center) the hoard pass buys,
 	* by rung: Easy, Medium, Hard.  Only Hard's pass buys them past the first. */
-static const Int INCOME_BUILDINGS[ AISKILL_COUNT ] = { 1, 2, 3 };
+static const AIRungInt INCOME_BUILDINGS = { { 1, 2, 3 }, AIKNOB_OPEN };
 
 /** Early in the match the first drop zone and the first black market do not wait for the hoard: they
 	* are asked for when none stands, and the purchase queue ranks them over the army and saves for them.
@@ -8574,7 +9400,7 @@ void AIPlayer::buyEarlyIncome( void )
 		return;
 	const UnsignedInt now = TheGameLogic->getFrame();
 	const Bool early = purchaseQueueOn() && now < AI_PURCHASE_EARLY_FRAMES;
-	const Bool late = now >= (UnsignedInt)( FIRST_INCOME_SECONDS[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND );
+	const Bool late = now >= (UnsignedInt)( aiRatingLerp( m_rating, FIRST_INCOME_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND );
 	if( !early && !late )
 		return;
 	Object *dozer = NULL;
@@ -8795,12 +9621,12 @@ void AIPlayer::doEconomy( void )
 		owned.standing = 0;
 		owned.onTheWay = 0;
 		m_player->iterateObjects( countTechBuildings, &owned );
-		if( owned.standing + owned.onTheWay >= INCOME_BUILDINGS[ m_skillLevel ] )
+		if( owned.standing + owned.onTheWay >= aiRatingLerp( m_rating, INCOME_BUILDINGS ) )
 			continue;
 		// from half way out to the edge: placeNear keeps these inside the base (staysHome)
 		if( placeNear( tmpl, &m_baseCenter, 0.5f * m_baseRadius, FALSE ) )
 			DEBUG_LOG(("AI INCOME frame %d player %d asks for '%s', has %d of %d\n", TheGameLogic->getFrame(),
-				m_player->getPlayerIndex(), tmpl->getName().str(), owned.standing + owned.onTheWay, INCOME_BUILDINGS[ m_skillLevel ]));
+				m_player->getPlayerIndex(), tmpl->getName().str(), owned.standing + owned.onTheWay, aiRatingLerp( m_rating, INCOME_BUILDINGS )));
 	}
 
 	// another factory is doSpending's, on every rung
@@ -8840,7 +9666,7 @@ void AIPlayer::queueBaseDefenses( Object *dozer )
 	if( m_persona != AIPERSONA_NORMAL )
 		allowance = REAL_TO_INT( INT_TO_REAL( allowance ) * personaWeights().m_defenses );
 	if( m_persona == AIPERSONA_TURTLE )
-		allowance = REAL_TO_INT( INT_TO_REAL( allowance ) * TURTLE_DEFENSE_SCALE[ m_skillLevel ] );
+		allowance = REAL_TO_INT( INT_TO_REAL( allowance ) * aiRatingLerp( m_rating, TURTLE_DEFENSE_SCALE ) );
 	const Int perPass = allowance - tally.defenses >= 3 ? 2 : 1;
 	for( Int k = 0; k < perPass && tally.defenses + k < allowance; ++k )
 	{
@@ -8920,7 +9746,7 @@ void AIPlayer::doTunnels( Object *dozer )
 	if( tunnel == NULL || priorityBuildPending( m_player, tunnel ) )
 		return;
 
-	const Int MAX_SPOTS = 3;
+	const Int MAX_SPOTS = 4;
 	Coord3D spots[ MAX_SPOTS ];
 	Real innerRadius[ MAX_SPOTS ];
 	Int count = 0;
@@ -8979,6 +9805,10 @@ void AIPlayer::doTunnels( Object *dozer )
 		}
 	}
 
+	// the ambush, last: beside his gatherers' road, the raiders' hidden way in (doTunnelAmbush)
+	if( count < MAX_SPOTS && ambushHere() && raidPartySize() >= 2 && ambushSpot( &spots[ count ] ) )
+		innerRadius[ count++ ] = 0.0f;
+
 	for( Int i = 0; i < count; ++i )
 	{
 		if( hasTunnelNear( m_player, &spots[ i ] ) )
@@ -8986,6 +9816,186 @@ void AIPlayer::doTunnels( Object *dozer )
 		placeNear( tunnel, &spots[ i ], innerRadius[ i ], FALSE );
 		return;
 	}
+}
+
+/** The tunnel ambush (-aiknobsoff ambush), GLA's, on top of the raids.  A tunnel beside the road between the known
+	* enemy supply center nearest us and the pile nearest it, AMBUSH_OFFSET off the road's middle to our side (or the
+	* other, when a known gun covers ours), clear of every gun we know by AMBUSH_GUN_MARGIN.  The raiders wait inside
+	* the network, hidden, and come up at it when one of his gatherers is within AMBUSH_STRIKE of it and what we last
+	* saw of his army there in AMBUSH_ARMY_FRESH_SECONDS is worth less than they are. */
+static const Real AMBUSH_OFFSET = 300.0f;
+static const Real AMBUSH_GUN_MARGIN = 100.0f;
+static const Real AMBUSH_PILE_REACH = 600.0f;
+static const Real AMBUSH_SITE_REACH = 700.0f;	///< a tunnel of ours this near a known enemy supply center, away from home, is the ambush
+static const Real AMBUSH_STRIKE = 450.0f;
+static const Real AMBUSH_ARMY_REACH = 900.0f;
+static const UnsignedInt AMBUSH_ARMY_FRESH_SECONDS = 30;
+
+Bool AIPlayer::ambushHere( void )
+{
+	return runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_AMBUSH ) != 0 );
+}
+
+/** The known enemy supply center nearest our base, NULL for none. */
+Object *AIPlayer::ambushSupplyCenter( void )
+{
+	const Int me = m_player->getPlayerIndex();
+	Object *best = NULL;
+	Real bestSqr = 0.0f;
+	for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
+	{
+		if( !obj->isKindOf( KINDOF_FS_SUPPLY_CENTER ) || obj->isEffectivelyDead() || m_player->getRelationship( obj->getTeam() ) != ENEMIES ||
+				!observerKnowsAbout( obj, me ) )
+			continue;
+		const Real distSqr = sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y );
+		if( best == NULL || distSqr < bestSqr )
+		{
+			best = obj;
+			bestSqr = distSqr;
+		}
+	}
+	return best;
+}
+
+Bool AIPlayer::ambushSpot( Coord3D *spot )
+{
+	const Object *center = ambushSupplyCenter();
+	if( center == NULL )
+		return FALSE;
+	const Object *pile = NULL;
+	Real nearestSqr = 0.0f;
+	for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
+	{
+		if( !obj->isKindOf( KINDOF_SUPPLY_SOURCE ) || obj->isEffectivelyDead() )
+			continue;
+		const Real distSqr = sqr( obj->getPosition()->x - center->getPosition()->x ) + sqr( obj->getPosition()->y - center->getPosition()->y );
+		if( distSqr <= sqr( AMBUSH_PILE_REACH ) && ( pile == NULL || distSqr < nearestSqr ) )
+		{
+			pile = obj;
+			nearestSqr = distSqr;
+		}
+	}
+	if( pile == NULL )
+		return FALSE;
+	const Coord3D *a = center->getPosition();
+	const Coord3D *b = pile->getPosition();
+	const Real length = (Real)sqrt( sqr( b->x - a->x ) + sqr( b->y - a->y ) );
+	if( length <= 1.0f )
+		return FALSE;
+	// across the road, our side first
+	Real px = -( b->y - a->y ) / length;
+	Real py = ( b->x - a->x ) / length;
+	const Real mx = 0.5f * ( a->x + b->x );
+	const Real my = 0.5f * ( a->y + b->y );
+	if( sqr( mx - px * AMBUSH_OFFSET - m_baseCenter.x ) + sqr( my - py * AMBUSH_OFFSET - m_baseCenter.y ) <
+			sqr( mx + px * AMBUSH_OFFSET - m_baseCenter.x ) + sqr( my + py * AMBUSH_OFFSET - m_baseCenter.y ) )
+	{
+		px = -px;
+		py = -py;
+	}
+	std::vector<AIKnownGun> guns;
+	collectKnownGuns( &guns );
+	for( Int side = 0; side < 2; ++side )
+	{
+		const Real sign = side == 0 ? 1.0f : -1.0f;
+		const Real x = mx + sign * px * AMBUSH_OFFSET;
+		const Real y = my + sign * py * AMBUSH_OFFSET;
+		Bool covered = FALSE;
+		for( size_t g = 0; g < guns.size() && !covered; ++g )
+			if( sqr( guns[ g ].m_x - x ) + sqr( guns[ g ].m_y - y ) <= sqr( guns[ g ].m_reach + AMBUSH_GUN_MARGIN ) )
+				covered = TRUE;
+		if( covered )
+			continue;
+		spot->x = x;
+		spot->y = y;
+		spot->z = TheTerrainLogic->getGroundHeight( x, y );
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/** A finished tunnel of ours away from home near the known enemy supply center nearest us, NULL for none. */
+Object *AIPlayer::ambushTunnel( void )
+{
+	const Object *center = ambushSupplyCenter();
+	if( center == NULL )
+		return NULL;
+	const std::list<ObjectID> *tunnels = m_player->getTunnelSystem()->getContainerList();
+	for( std::list<ObjectID>::const_iterator it = tunnels->begin(); it != tunnels->end(); ++it )
+	{
+		Object *tunnel = TheGameLogic->findObjectByID( *it );
+		if( tunnel == NULL || tunnel->isEffectivelyDead() || tunnel->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || isAtHome( tunnel->getPosition() ) )
+			continue;
+		if( sqr( tunnel->getPosition()->x - center->getPosition()->x ) + sqr( tunnel->getPosition()->y - center->getPosition()->y ) <= sqr( AMBUSH_SITE_REACH ) )
+			return tunnel;
+	}
+	return NULL;
+}
+
+/** With an ambush tunnel standing, the idle raiders wait inside the network instead of setting out, and come up at
+	* the ambush when a gatherer of his is near it and his army is not.  TRUE when the ambush took the raiders' turn. */
+Bool AIPlayer::doTunnelAmbush( Int keep )
+{
+	Object *mouth = ambushTunnel();
+	if( mouth == NULL )
+		return FALSE;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Int me = m_player->getPlayerIndex();
+	const Coord3D *at = mouth->getPosition();
+	// who waits inside, and what they are worth
+	Real waiting = 0.0f;
+	for( Int r = 0; r < keep; ++r )
+	{
+		const Object *raider = TheGameLogic->findObjectByID( m_raider[ r ] );
+		const Object *holder = raider ? raider->getContainedBy() : NULL;
+		if( holder && holder->getContain() && holder->getContain()->isTunnelContain() )
+			waiting += aiCombatPower( raider );
+	}
+	if( waiting > 0.0f )
+	{
+		// a gatherer of his near the mouth, and his army we last saw there worth less than ours inside
+		Bool prey = FALSE;
+		for( Object *obj = TheGameLogic->getFirstObject(); obj && !prey; obj = obj->getNextObject() )
+			if( ( obj->isKindOf( KINDOF_HARVESTER ) || obj->isKindOf( KINDOF_DOZER ) ) && !obj->isKindOf( KINDOF_AIRCRAFT ) &&
+					!obj->isEffectivelyDead() && m_player->getRelationship( obj->getTeam() ) == ENEMIES && observerKnowsAbout( obj, me ) &&
+					sqr( obj->getPosition()->x - at->x ) + sqr( obj->getPosition()->y - at->y ) <= sqr( AMBUSH_STRIKE ) )
+				prey = TRUE;
+		Real army = 0.0f;
+		for( std::map<ObjectID, SeenEnemy>::const_iterator s = m_seenEnemies.begin(); s != m_seenEnemies.end(); ++s )
+			if( now - s->second.seen < AMBUSH_ARMY_FRESH_SECONDS * LOGICFRAMES_PER_GAME_SECOND &&
+					sqr( s->second.pos.x - at->x ) + sqr( s->second.pos.y - at->y ) <= sqr( AMBUSH_ARMY_REACH ) )
+				army += templateCombatPower( s->second.tmpl, ThePlayerList->getNthPlayer( s->second.owner ) );
+		if( prey && army < waiting )
+		{
+			Int out = 0;
+			for( Int r = 0; r < keep; ++r )
+			{
+				Object *raider = TheGameLogic->findObjectByID( m_raider[ r ] );
+				const Object *holder = raider ? raider->getContainedBy() : NULL;
+				if( holder && holder->getContain() && holder->getContain()->isTunnelContain() && raider->getAI() )
+				{
+					raider->getAI()->aiExit( mouth, CMD_FROM_AI );
+					++out;
+				}
+			}
+			DEBUG_LOG(("AI AMBUSH frame %d player %d springs %d raiders out of tunnel %d at (%.0f,%.0f), %.0f against %.0f seen\n", now, me,
+				out, mouth->getID(), at->x, at->y, waiting, army));
+		}
+	}
+	// the idle ones outside go in by the nearest mouth of ours and wait
+	for( Int r = 0; r < keep; ++r )
+	{
+		Object *raider = TheGameLogic->findObjectByID( m_raider[ r ] );
+		if( raider == NULL || raider->isContained() || raider->getAI() == NULL )
+			continue;
+		const StateID state = raider->getAI()->getCurrentStateID();
+		if( state != AI_IDLE && state != AI_GUARD && state != AI_GUARD_RETALIATE )
+			continue;
+		Object *door = m_player->getTunnelSystem()->findTunnelNear( raider->getPosition(), raider );
+		if( door && TheActionManager->canEnterObject( raider, door, CMD_FROM_AI, CHECK_CAPACITY ) )
+			raider->getAI()->aiEnter( door, CMD_FROM_AI );
+	}
+	return TRUE;
 }
 
 /** One of this player's supply centers stands within reach of a warehouse. */
@@ -9073,6 +10083,12 @@ void AIPlayer::buildAsap( const ThingTemplate *tmpl )
 	}
 	if( placeNear( tmpl, &spot, 0.0f, FALSE ) )
 		return;
+	// A walled-in base has no room for one inside its edge: on the 128-cell turtle bench a Hard GLA asked
+	// 69 to 300 times a match, every ask "has no room for 'GLAScudStorm' within 726 of its base", with
+	// 108,000 in the bank, and never built one.  The superweapon alone may then go out to
+	// SUPERWEAPON_REACH_SCALE times the edge, behind the base and never towards the enemy.
+	if( tmpl->isKindOf( KINDOF_FS_SUPERWEAPON ) && placeNear( tmpl, &spot, 0.0f, FALSE, NULL, FALSE, SUPERWEAPON_REACH_SCALE ) )
+		return;
 
 	/* A superweapon's footprint rarely fits one of placeNear's tries in a grown base, so the request
 		 goes down behind the base anyway and the dozer's flood search looks for the room, no further
@@ -9120,8 +10136,21 @@ static Bool planNamesSuperweapon( Player *player )
 
 /** Easy's and Medium's first superweapon when the scripts cannot build it: America's scripts ask for
 	* the uplink at escalation 180 and 100, a point every ten seconds. */
-static const UnsignedInt SCRIPTLESS_SUPERWEAPON_SECONDS[ AISKILL_COUNT ] = { 1800, 1000, 0 };
-#define SCRIPTLESS_SUPERWEAPON_FRAMES( skill ) ((UnsignedInt)( SCRIPTLESS_SUPERWEAPON_SECONDS[ skill ] * LOGICFRAMES_PER_GAME_SECOND ))
+static const AIRungInt SCRIPTLESS_SUPERWEAPON_SECONDS = { { 1800, 1000, 0 }, AIKNOB_OPEN };
+#define SCRIPTLESS_SUPERWEAPON_FRAMES( rating ) ((UnsignedInt)( aiRatingLerp( rating, SCRIPTLESS_SUPERWEAPON_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ))
+
+/** The share of a spare superweapon's price the bank has to hold before it is asked for, on the Hard row
+	* only (Easy and Medium put up the one).  Hard asks the whole price, as before; past Hard it falls, 0.83 at
+	* Brutal, 0.71 at Vicious, 0.56 at Savage and 0.45 at Insane, and the purchase queue saves for the rest.
+	* The curve stands above 1 under Hard (1.14 at 1550), and the rest of the Hard row keeps the whole price
+	* (aiSuperweaponSpareShare). */
+static const AIRungReal SUPERWEAPON_SPARE_BANK = { { 2.0f, 1.33f, 1.0f }, AIKNOB_OPEN };
+
+Real aiSuperweaponSpareShare( Real rating )
+{
+	const Real share = aiRatingLerp( rating, SUPERWEAPON_SPARE_BANK );
+	return share < 1.0f ? share : 1.0f;
+}
 
 void AIPlayer::doSuperweapons( void )
 {
@@ -9132,7 +10161,7 @@ void AIPlayer::doSuperweapons( void )
 	if( (TheGameLogic->getFrame() + phase) % SUPERWEAPON_CHECK_RATE != 0 )
 		return;
 	if( !getSkillProfile()->m_economyBuildings &&
-			( TheGameLogic->getFrame() < SCRIPTLESS_SUPERWEAPON_FRAMES( m_skillLevel ) || planNamesSuperweapon( m_player ) ) )
+			( TheGameLogic->getFrame() < SCRIPTLESS_SUPERWEAPON_FRAMES( m_rating ) || planNamesSuperweapon( m_player ) ) )
 		return;
 	if( !m_player->getCanBuildBase() || !m_baseCenterSet || !m_player->getEnergy()->hasSufficientPower() )
 		return;		// a dark base's superweapon clock is stopped anyway; the money goes to the plant
@@ -9170,9 +10199,19 @@ void AIPlayer::doSuperweapons( void )
 		return;
 	}
 
-	// buildableOfKind already asked canMakeUnit, which holds the defence ration
-	if( superweapon && !priorityBuildPending( m_player, superweapon ) )
+	// buildableOfKind already asked canMakeUnit, which holds the defence ration.  The first is saved for;
+	// every one after it waits until the bank holds its rating's share of the price (SUPERWEAPON_SPARE_BANK,
+	// all of it on Hard), so the extra copies come out of what the income leaves over and not out of the
+	// army's money (AI_HARD_DEFENSES_PER_SUPERWEAPON lets many through)
+	const Real spareShare = aiSuperweaponSpareShare( m_rating );
+	if( superweapon && !priorityBuildPending( m_player, superweapon ) &&
+			( tally.superweapons < 1 || ( getSkillProfile()->m_economyBuildings &&		// Easy and Medium: the one, as their scripts do
+				INT_TO_REAL( (Int)m_player->getMoney()->countMoney() ) >= spareShare * INT_TO_REAL( superweapon->calcCostToBuild( m_player ) ) ) ) )
+	{
+		DEBUG_LOG(( "AI SWBUY frame %d player %d '%s', %d standing, %d in the bank, share %.2f\n", TheGameLogic->getFrame(),
+			m_player->getPlayerIndex(), superweapon->getName().str(), tally.superweapons, (Int)m_player->getMoney()->countMoney(), spareShare ));
 		buildAsap( superweapon );
+	}
 }
 
 static void findParticleCannons( Object *obj, void *userData )
@@ -9288,10 +10327,11 @@ static Int incomeStrength( Player *player )
 
 //----------------------------------------------------------------------------------------------------------
 /** The owner, 2026-11-02: a computer that starts losing earns more.  Every AI_INCOME_BONUS_FRAMES it weighs
-	* its side, itself and every ally humans included, a player at a time against the strongest enemy side
+	* its side, itself and every ally humans included, whole against the strongest enemy side
 	* still in the match (IncomeSideWorths), and moves the bonus a step toward what
-	* IncomeBonusTarget says that is owed, so the percent climbs and falls by at most AI_INCOME_BONUS_STEP
-	* points at a time.  The score screen still counts the plain amount. */
+	* IncomeBonusTarget says that is owed, up to the rated profile's IncomeBonusMaxPercent, so the percent
+	* climbs and falls by at most a sixth of that ceiling at a time (AI_INCOME_BONUS_STEPS).  The score
+	* screen still counts the plain amount. */
 //----------------------------------------------------------------------------------------------------------
 void AIPlayer::stepIncomeBonus( void )
 {
@@ -9322,10 +10362,11 @@ void AIPlayer::stepIncomeBonus( void )
 	}
 	Int own, strongest;
 	IncomeSideWorths( worth, allies, count, self, &own, &strongest );
-	const Int bonus = IncomeBonusStep( m_incomeBonus, IncomeBonusTarget( own, strongest ) );
+	const Int maxBonus = ratedProfile()->m_incomeBonusMaxPercent;
+	const Int bonus = IncomeBonusStep( m_incomeBonus, IncomeBonusTarget( own, strongest, maxBonus ), maxBonus );
 	if( bonus == m_incomeBonus )
 		return;
-	DEBUG_LOG(( "AI INCOME frame %d player %d side worth %d a player against %d, income %d%% -> %d%%\n",
+	DEBUG_LOG(( "AI INCOME frame %d player %d side worth %d against %d, income %d%% -> %d%%\n",
 		TheGameLogic->getFrame(), m_player->getPlayerIndex(), own, strongest,
 		m_player->incomePercent(), m_player->incomePercent() - m_incomeBonus + bonus ));
 	m_incomeBonus = bonus;
@@ -9479,8 +10520,88 @@ static void collectObjects( Object *obj, void *userData )
 //----------------------------------------------------------------------------------------------------------
 #define SPECIAL_POWER_CHECK_RATE ((Int)(2 * LOGICFRAMES_PER_GAME_SECOND))
 
+/** How long a ready power waits before this rung fires it.  Easy used to fire none of them: fired on the
+	* cooldown the strike powers made Easy the side that bombs you most, and the gate that stopped that also
+	* left it with no powers at all (40 ladder games, not one).  A minute's wait keeps Easy below Medium. */
+static const AIRungReal POWER_WAIT_SECONDS = { { 60.0f, 0.0f, 0.0f }, AIKNOB_OPEN };
+
+/** Powers held for value (-aiknobsoff powerhold): a ready strike waits while the best cell it knows is worth
+	* under this, from Medium up and rising past Hard, at most POWER_HOLD_SECONDS past ready.  Fired on the
+	* cooldown, a strike landed on whatever stood in sight, a lone power plant as often as an army. */
+static const AIRungReal POWER_VALUE_FLOOR = { { 0.0f, 500.0f, 1000.0f }, AIKNOB_OPEN };
+static const UnsignedInt POWER_HOLD_SECONDS = 90;
+/** ... and it takes the knot of enemies its own units away from home are shooting at, when that is worth this
+	* share of the best cell and none of ours stands under it. */
+static const Real POWER_FIGHT_SHARE = 0.5f;
+static const Real POWER_FIGHT_CLEAR = 40.0f;	///< past the strike's radius, the ground kept clear of our own
+/** A reveal power the scripts hold (CIA Intelligence, the spy satellite) fires once nothing of the enemy's has
+	* been seen for this long (-aiknobsoff scouting); the scripts let CIA Intelligence sit ready 117 s on average. */
+static const UnsignedInt REVEAL_STALE_SECONDS = 60;
+
+/** A power that hurts what it lands on, by its type: what the value floor holds. */
+static Bool aiIsStrikePower( SpecialPowerType type )
+{
+	switch( type )
+	{
+		case SPECIAL_DAISY_CUTTER: case AIRF_SPECIAL_DAISY_CUTTER: case SPECIAL_CARPET_BOMB: case AIRF_SPECIAL_CARPET_BOMB:
+		case SPECIAL_CHINA_CARPET_BOMB: case EARLY_SPECIAL_CHINA_CARPET_BOMB: case SPECIAL_NAPALM_STRIKE:
+		case SPECIAL_NEUTRON_MISSILE: case NUKE_SPECIAL_NEUTRON_MISSILE: case SUPW_SPECIAL_NEUTRON_MISSILE:
+		case SPECIAL_ANTHRAX_BOMB: case SPECIAL_SCUD_STORM: case SPECIAL_A10_THUNDERBOLT_STRIKE: case AIRF_SPECIAL_A10_THUNDERBOLT_STRIKE:
+		case SPECIAL_ARTILLERY_BARRAGE: case SPECIAL_PARTICLE_UPLINK_CANNON: case SUPW_SPECIAL_PARTICLE_UPLINK_CANNON:
+		case LAZR_SPECIAL_PARTICLE_UPLINK_CANNON: case SPECIAL_SPECTRE_GUNSHIP: case AIRF_SPECIAL_SPECTRE_GUNSHIP:
+		case SPECIAL_EMP_PULSE: case SUPR_SPECIAL_CRUISE_MISSILE: case SPECIAL_BATTLESHIP_BOMBARDMENT:
+		case SPECIAL_TURKIYE_KARGU_SWARM:
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+/** The middle of what this player's units away from home shoot at of one enemy's, weighed by the shooters, when
+	* none of its own units stands within clear of it. */
+static Bool aiOwnFightAim( const std::vector<Object *> &owned, Int enemyNdx, Real clear, const Coord3D *home, Real homeReach, Coord3D *aim )
+{
+	Real weight = 0.0f;
+	Real x = 0.0f, y = 0.0f;
+	for( size_t o = 0; o < owned.size(); ++o )
+	{
+		const Object *unit = owned[ o ];
+		const AIUpdateInterface *uai = unit->getAI();
+		if( uai == NULL || unit->isEffectivelyDead() || unit->isKindOf( KINDOF_STRUCTURE ) ||
+				sqr( unit->getPosition()->x - home->x ) + sqr( unit->getPosition()->y - home->y ) <= sqr( homeReach ) )
+			continue;
+		const Object *victim = uai->getCurrentVictim();
+		if( victim == NULL || victim->isEffectivelyDead() || victim->getControllingPlayer() == NULL ||
+				victim->getControllingPlayer()->getPlayerIndex() != enemyNdx )
+			continue;
+		const Real w = aiCombatPower( unit );
+		x += victim->getPosition()->x * w;
+		y += victim->getPosition()->y * w;
+		weight += w;
+	}
+	if( weight <= 0.0f )
+		return FALSE;
+	aim->x = x / weight;
+	aim->y = y / weight;
+	aim->z = TheTerrainLogic->getGroundHeight( aim->x, aim->y );
+	for( size_t o = 0; o < owned.size(); ++o )
+	{
+		const Object *unit = owned[ o ];
+		if( !unit->isEffectivelyDead() && !unit->isKindOf( KINDOF_STRUCTURE ) &&
+				sqr( unit->getPosition()->x - aim->x ) + sqr( unit->getPosition()->y - aim->y ) < sqr( clear ) )
+			return FALSE;
+	}
+	return TRUE;
+}
+
 void AIPlayer::doReadySpecialPowers( void )
 {
+	// Only below Medium: the curve alone falls through Medium at 30 seconds. An Apocalypse seat below Medium
+	// fires none, as before the wait, since that mode plays as it did.
+	const Bool belowMedium = !aiRatingReaches( m_rating, AISKILL_MEDIUM );
+	if( belowMedium && TheApocalypseDirector != NULL && TheApocalypseDirector->isActive() )
+		return;
+	const UnsignedInt wait = belowMedium ? (UnsignedInt)( aiRatingLerp( m_rating, POWER_WAIT_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ) : 0;
 	if( !TheGlobalData->m_aiUseGeneralSkill )
 		return;	// AIUseGeneralSkill = no: AI không bắn special power / tia laser tự động
 
@@ -9491,28 +10612,88 @@ void AIPlayer::doReadySpecialPowers( void )
 	if( enemy == NULL )
 		return;
 
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Int enemyNdx = enemy->getPlayerIndex();
+	const Bool hold = powerHoldHere();
+	// a stale ledger on this enemy: nothing of his seen for REVEAL_STALE_SECONDS
+	Bool stale = FALSE;
+	if( scoutingHere() )
+	{
+		UnsignedInt lastSeen = 0;
+		for( std::map<ObjectID, SeenEnemy>::const_iterator s = m_seenEnemies.begin(); s != m_seenEnemies.end(); ++s )
+			if( s->second.owner == enemyNdx && s->second.seen > lastSeen )
+				lastSeen = s->second.seen;
+		stale = now > REVEAL_STALE_SECONDS * LOGICFRAMES_PER_GAME_SECOND && now - lastSeen >= REVEAL_STALE_SECONDS * LOGICFRAMES_PER_GAME_SECOND;
+	}
+
 	std::vector<Object*> owned;
 	m_player->iterateObjects( collectObjects, &owned );
-	for( std::vector<Object*>::iterator it = owned.begin(); it != owned.end(); ++it )
+	for( size_t o = 0; o < owned.size(); ++o )
 	{
-		Object *obj = *it;
+		Object *obj = owned[ o ];
 		if( obj->isEffectivelyDead() || obj->isDisabled() )
 			continue;
 		for( BehaviorModule **m = obj->getBehaviorModules(); *m; ++m )
 		{
 			SpecialPowerModuleInterface *power = (*m)->getSpecialPower();
-			if( power == NULL || !power->getSpecialPowerTemplate()->isFiredByAIWhenReady() || !power->isReady() )
+			if( power == NULL || !power->isReady() || now < power->getReadyFrame() + wait )
+				continue;
+			const SpecialPowerTemplate *tmpl = power->getSpecialPowerTemplate();
+			const SpecialPowerType type = tmpl->getSpecialPowerType();
+			const Bool reveal = !tmpl->isFiredByAIWhenReady() && stale && ( type == SPECIAL_CIA_INTELLIGENCE || type == SPECIAL_SPY_SATELLITE );
+			if( !tmpl->isFiredByAIWhenReady() && !reveal )
 				continue;
 			const ScienceType science = power->getRequiredScience();
 			if( science != SCIENCE_INVALID && !m_player->hasScience( science ) )
 				continue;
 
-			const SpecialPowerTemplate *tmpl = power->getSpecialPowerTemplate();
+			if( reveal && type == SPECIAL_CIA_INTELLIGENCE )
+			{
+				DEBUG_LOG(("AI POWER frame %d player %d fires '%s' on a stale ledger\n", now, m_player->getPlayerIndex(), tmpl->getName().str()));
+				power->doSpecialPower( COMMAND_FIRED_BY_SCRIPT );
+				continue;
+			}
 			const Real radius = max( 50.0f, tmpl->getRadiusCursorRadius( m_player ) );
 			Coord3D target;
-			if( !m_player->computeSuperweaponTarget( tmpl, &target, enemy->getPlayerIndex(), radius ) || target.lengthSqr() <= 0.0f )
+			if( reveal )
+			{
+				// the spy satellite over the middle of what we know of his base
+				Region2D bounds;
+				getPlayerStructureBounds( &bounds, enemyNdx, FALSE, m_player->getPlayerIndex() );
+				if( bounds.width() <= 0.0f && bounds.height() <= 0.0f )
+					continue;
+				target.x = bounds.lo.x + bounds.width() / 2;
+				target.y = bounds.lo.y + bounds.height() / 2;
+				target.z = TheTerrainLogic->getGroundHeight( target.x, target.y );
+				DEBUG_LOG(("AI POWER frame %d player %d fires '%s' on a stale ledger at (%.0f,%.0f)\n", now, m_player->getPlayerIndex(),
+					tmpl->getName().str(), target.x, target.y));
+				power->doSpecialPowerAtLocation( &target, INVALID_ANGLE, COMMAND_FIRED_BY_SCRIPT );
 				continue;
-			DEBUG_LOG(("AI POWER frame %d player %d fires '%s' at (%.0f,%.0f)\n", TheGameLogic->getFrame(),
+			}
+			if( !m_player->computeSuperweaponTarget( tmpl, &target, enemyNdx, radius ) || target.lengthSqr() <= 0.0f )
+				continue;
+			if( hold && aiIsStrikePower( type ) )
+			{
+				const Real best = (Real)superweaponScore( &target, enemyNdx, radius, TRUE );
+				Coord3D fightAim;
+				const Bool atOwnFight = aiOwnFightAim( owned, enemyNdx, radius + POWER_FIGHT_CLEAR, &m_baseCenter, 2.0f * m_baseRadius, &fightAim );	// isAtHome's reach
+				const Real atFight = atOwnFight ? (Real)superweaponScore( &fightAim, enemyNdx, radius, TRUE ) : 0.0f;
+				const Real floor = aiRatingLerp( m_rating, POWER_VALUE_FLOOR );
+				if( max( best, atFight ) < floor && now < power->getReadyFrame() + wait + POWER_HOLD_SECONDS * LOGICFRAMES_PER_GAME_SECOND )
+				{
+					if( now < power->getReadyFrame() + wait + SPECIAL_POWER_CHECK_RATE )
+						DEBUG_LOG(("AI POWER frame %d player %d holds '%s': best %.0f, at its fight %.0f, floor %.0f\n", now,
+							m_player->getPlayerIndex(), tmpl->getName().str(), best, atFight, floor));
+					continue;
+				}
+				if( atOwnFight && atFight >= floor && atFight >= POWER_FIGHT_SHARE * best )
+				{
+					DEBUG_LOG(("AI POWER frame %d player %d takes '%s' to its own fight at (%.0f,%.0f), %.0f against %.0f\n", now,
+						m_player->getPlayerIndex(), tmpl->getName().str(), fightAim.x, fightAim.y, atFight, best));
+					target = fightAim;
+				}
+			}
+			DEBUG_LOG(("AI POWER frame %d player %d fires '%s' at (%.0f,%.0f)\n", now,
 				m_player->getPlayerIndex(), tmpl->getName().str(), target.x, target.y));
 			power->doSpecialPowerAtLocation( &target, INVALID_ANGLE, COMMAND_FIRED_BY_SCRIPT );
 		}
@@ -9580,7 +10761,7 @@ Bool AIPlayer::queueExtraFactory( Object *dozer, KindOfType kind, Bool doctrine 
 		if( f >= 0 && PRODUCTION_KIND[ f ] == kind )
 		{
 			const FactoryLoad load = readFactoryLoad( m_player, kind );
-			favoured = favoured || ( load.constructing == 0 && load.finished < PERSONA_FAVOURED_FACTORIES[ m_skillLevel ] );
+			favoured = favoured || ( load.constructing == 0 && load.finished < aiRatingLerp( m_rating, PERSONA_FAVOURED_FACTORIES ) );
 		}
 	}
 	// the doctrine's does not wait on the plan's either: an Air Force General's asked-for second airfield
@@ -9593,7 +10774,17 @@ Bool AIPlayer::queueExtraFactory( Object *dozer, KindOfType kind, Bool doctrine 
 			placeNear( tmpl, warehouse->getPosition(),
 				warehouse->getGeometryInfo().getBoundingCircleRadius() + SUPPLY_CENTER_CLOSE_DIST * 0.5f, FALSE ) )
 		return TRUE;
-	return placeNear( tmpl, &m_baseCenter, m_baseRadius, TRUE );
+	if( placeNear( tmpl, &m_baseCenter, m_baseRadius, TRUE ) )
+		return TRUE;
+	// A full base with the money piling up takes the superweapon's stretched edge, behind the base only.
+	// An Elo 4200 seat banked a median 19,960 between frames 4000 and 9000 against Hard's 6,142 and
+	// failed to place 2,854 War Factories in 40 ladder games: its income outgrew the ground inside two
+	// base radii, and every factory it had stayed full.
+	// An Apocalypse seat holds a basin with its allies and builds as it did
+	if( (Int)m_player->getMoney()->countMoney() < FACTORY_STRETCH_BANKS * bankTarget() ||
+			(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) )
+		return FALSE;
+	return placeNear( tmpl, &m_baseCenter, m_baseRadius, TRUE, NULL, TRUE, SUPERWEAPON_REACH_SCALE ) || richRoom( tmpl, NULL );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -9613,11 +10804,42 @@ Bool AIPlayer::holdsExtraFactory( const ThingTemplate *tmpl )
 		// a personality's favoured kind goes up to the rung's count one at a time, backlog or not: an Air
 		// AI's plan airfield waited here from 3.3 minutes to 15
 		if( favouredFactoryScore( tmpl ) > 0 )
-			return load.constructing > 0 || load.finished >= PERSONA_FAVOURED_FACTORIES[ m_skillLevel ];
+			return load.constructing > 0 || load.finished >= aiRatingLerp( m_rating, PERSONA_FAVOURED_FACTORIES );
 		return !aiWantsAnotherFactory( load.finished, load.constructing, m_factoryFullHistory[ k ], m_factoryFullCount[ k ],
 			aiBacklogSamples( getSkillProfile()->m_factoryBacklogSeconds, ECONOMY_CHECK_RATE ) );
 	}
 	return FALSE;
+}
+
+/** Where a plan entry whose own spot is unsafe goes instead: inside the base, and with no room there on the
+	* superweapon's stretched edge behind it, between the spots as well.  On turtle bench seed 1 an Elo 1800 China
+	* walled in beside the human's base found no spot inside it for its War Factory on any pass of a 30 minute match;
+	* with the stretched edge it put one up at frame 1350, and over the bench's twelve matches the AI won 10 where it
+	* won 5.  Ladder seed 306 at 96 cells still has no room either way: of 165 spots inside two base radii 71 lie
+	* towards the enemy and most of the rest fail the skirmish AI's spacing between buildings. */
+Bool AIPlayer::homeSpotFor( const ThingTemplate *tmpl, Coord3D *spot )
+{
+	return placeNear( tmpl, &m_baseCenter, 0.0f, FALSE, spot, TRUE ) ||
+		( !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_HOME_STRETCH ) != 0 ) &&
+			( placeNear( tmpl, &m_baseCenter, 0.0f, FALSE, spot, TRUE, SUPERWEAPON_REACH_SCALE ) || richRoom( tmpl, spot ) ) );
+}
+
+/** A seat whose bank has outgrown everything it can put up where it looks.  An Elo 4200 Air Force General on the
+	* 128-cell turtle bench earned about 1,000 a second and banked 700,000 by minute 34 with one Airfield and one
+	* War Factory: its plan's second Airfield was refused 1,664 times "has no room within 1290 of its base", and
+	* every factory it had was full.  The searches start at the base center and spend their legality checks on
+	* the full base nearest it first, so with FACTORY_STRETCH_BANKS times its bank target in hand it looks once
+	* more in the band from the base's edge out to RICH_REACH_SCALE times it, on every side but the enemy's:
+	* onEnemySide still keeps the spot nearer its own base than any enemy start, and isLocationSafe off the guns it
+	* knows.  An Apocalypse seat builds as it did. */
+static const Real RICH_REACH_SCALE = 2.5f;
+
+Bool AIPlayer::richRoom( const ThingTemplate *tmpl, Coord3D *spotOnly )
+{
+	if( !m_baseCenterSet || (Int)m_player->getMoney()->countMoney() < FACTORY_STRETCH_BANKS * bankTarget() ||
+			(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) )
+		return FALSE;
+	return placeNear( tmpl, &m_baseCenter, BASE_EDGE_REACH * m_baseRadius, FALSE, spotOnly, TRUE, RICH_REACH_SCALE, TRUE );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -9633,18 +10855,27 @@ Bool AIPlayer::holdsExtraFactory( const ThingTemplate *tmpl )
 	* distance it reached in m_placementRing, so the search moves out across calls instead of giving
 	* up at the opening base, and goes back to the middle once the flood runs out of ground. */
 //----------------------------------------------------------------------------------------------------------
-Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real innerRadius, Bool walkOutward )
+Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real innerRadius, Bool walkOutward, Coord3D *spotOnly, Bool homeOnly, Real homeReachScale, Bool anySide )
 {
 	const Real structureRadius = tmpl->getTemplateGeometryInfo().getBoundingCircleRadius();
 	const Real placeAngle = tmpl->getPlacementViewAngle();
 
 	// A building that stays home does not walk outward, and leaves the ring the others have reached
 	// alone: it tries every ring that can still be inside the base's edge, on every call.
-	const Bool home = staysHome( tmpl );
-	const Real homeReachSqr = sqr( BASE_EDGE_REACH * m_baseRadius );
-	const Int rings = home ? HOME_PLACEMENT_RINGS : PLACEMENT_RINGS;
+	const Bool home = homeOnly || staysHome( tmpl );
+	const Bool stretched = home && homeReachScale > 1.0f;
+	const Real homeReachSqr = sqr( BASE_EDGE_REACH * ( stretched ? homeReachScale : 1.0f ) * m_baseRadius );
+	const Int rings = home ? ( stretched ? REAL_TO_INT_CEIL( HOME_PLACEMENT_RINGS * homeReachScale ) : HOME_PLACEMENT_RINGS ) : PLACEMENT_RINGS;
 	if( home )
 		walkOutward = FALSE;
+	// a stretched edge reaches past the base only behind it: a spot further towards the enemy than the
+	// base's own edge stays refused, so the extra room is never the ground the enemy comes over
+	Coord3D enemyWay;
+	enemyWay.zero();
+	const Bool behindOnly = stretched && !anySide && m_baseCenterSet && enemyDirection( &enemyWay );
+	// and a home building stays on this base's side of the map (onEnemySide)
+	Coord3D threats[ MAX_PLAYER_COUNT ];
+	const Int threatCount = home && m_baseCenterSet ? enemyStarts( threats ) : 0;
 
 	// as far as the outermost ring reached, by the ground with half again for the way round; the
 	// outward walk goes as far as the ground does
@@ -9654,6 +10885,10 @@ Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real
 	const Real innerSqr = innerRadius > 0.0f ? sqr( innerRadius + structureRadius ) : 0.0f;
 	// spots a structure's radius apart, as the rings were; never closer than every other cell
 	Int stride = REAL_TO_INT_FLOOR( structureRadius / PATHFIND_CELL_SIZE_F );
+	// the stretched search is the last one before giving up, so it looks between the spots as well: the
+	// footprint test turned away about half of a full base's spots on a grid a structure's radius apart
+	if( stretched )
+		stride /= 2;
 	if( stride < 2 )
 		stride = 2;
 
@@ -9665,6 +10900,12 @@ Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real
 	TheAI->pathfinder()->worldToCell( center, &origin );
 	flood.addSource( origin.x, origin.y );
 
+	// what turned each spot away, for the superweapon's refusal line: a walled-in GLA at Elo 2800 had no room
+	// at 726 or at 1270 of its base and nothing said which test refused it
+	const Bool tellRefusals = tmpl->isKindOf( KINDOF_FS_SUPERWEAPON ) || anySide;
+	Int refusedCell = 0, refusedReach = 0, refusedFront = 0, refusedAlly = 0, refusedFootprint = 0, refusedUnsafe = 0;
+	Int refusedCode[ LBC_TOO_MANY_DERRICK_DEFENSES + 1 ] = { 0 };
+
 	Int tries = rings * PLACEMENT_ANGLES;
 	Int x, y, distance;
 	while( flood.next( &x, &y, &distance ) )
@@ -9674,7 +10915,10 @@ Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real
 		if( distance < startDistance || dx % stride != 0 || dy % stride != 0 )
 			continue;
 		if( TheAI->pathfinder()->getCell( LAYER_GROUND, x, y )->getType() != PathfindCell::CELL_CLEAR )
+		{
+			++refusedCell;
 			continue;
+		}
 		Coord3D pos = *center;
 		pos.x += dx * PATHFIND_CELL_SIZE_F;
 		pos.y += dy * PATHFIND_CELL_SIZE_F;
@@ -9682,29 +10926,60 @@ Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real
 		if( sqr( pos.x - center->x ) + sqr( pos.y - center->y ) < innerSqr )
 			continue;
 		if( home && sqr( pos.x - m_baseCenter.x ) + sqr( pos.y - m_baseCenter.y ) > homeReachSqr )
+		{
+			++refusedReach;
 			continue;
+		}
+		if( ( behindOnly && ( pos.x - m_baseCenter.x ) * enemyWay.x + ( pos.y - m_baseCenter.y ) * enemyWay.y > m_baseRadius ) ||
+				onEnemySide( &pos, &m_baseCenter, threats, threatCount ) )
+		{
+			++refusedFront;
+			continue;
+		}
+		if( inAllyCorner( &pos, center ) )
+		{
+			++refusedAlly;
+			continue;
+		}
 		// the square inside the footprint's circle; the corners of the circle's own square stick out
 		// past a building's corners and turned away spots that fit
 		if( !footprintOnClearGround( &pos, structureRadius * 0.7f ) )
+		{
+			++refusedFootprint;
 			continue;
+		}
 		if( tries == 0 )
 		{
 			// out of checks: the next call starts here, or one cell further when this call never
 			// got past the distance it started at, so a crowded ring cannot hold the walk forever
 			if( walkOutward )
 				m_placementRing = distance > startDistance ? distance : distance + 1;
+			if( tellRefusals )
+				DEBUG_LOG(("AI ECONOMY frame %d player %d '%s' ran out of its %d legality checks\n", TheGameLogic->getFrame(),
+					m_player->getPlayerIndex(), tmpl->getName().str(), rings * PLACEMENT_ANGLES));
 			return FALSE;
 		}
 		--tries;
 
-		const Bool legal = TheBuildAssistant->isLocationLegalToBuild( &pos, tmpl, placeAngle,
+		const LegalBuildCode code = TheBuildAssistant->isLocationLegalToBuild( &pos, tmpl, placeAngle,
 											BuildAssistant::CLEAR_PATH | BuildAssistant::TERRAIN_RESTRICTIONS | BuildAssistant::NO_OBJECT_OVERLAP,
-											NULL, m_player ) == LBC_OK;
+											NULL, m_player );
+		const Bool legal = code == LBC_OK;
 		TheTerrainVisual->removeAllBibs();	// isLocationLegalToBuild adds bib feedback
-		if( legal && isLocationSafe( &pos, tmpl ) )
+		if( !legal && (Int)code >= 0 && (Int)code <= (Int)LBC_TOO_MANY_DERRICK_DEFENSES )
+			++refusedCode[ code ];
+		const Bool safe = legal && isLocationSafe( &pos, tmpl );
+		if( legal && !safe )
+			++refusedUnsafe;
+		if( safe )
 		{
 			if( walkOutward )
 				m_placementRing = distance;
+			if( spotOnly )
+			{
+				*spotOnly = pos;		// the caller orders its own dozer there; nothing goes on the build list
+				return TRUE;
+			}
 			DEBUG_LOG(("AI ECONOMY frame %d player %d builds '%s' at (%.0f,%.0f), %d in the bank, %.0f from a base of radius %.0f, %.0f by the ground from where it looked\n", TheGameLogic->getFrame(),
 				m_player->getPlayerIndex(), tmpl->getName().str(), pos.x, pos.y, m_player->getMoney()->countMoney(),
 				sqrt( sqr( pos.x - m_baseCenter.x ) + sqr( pos.y - m_baseCenter.y ) ), m_baseRadius,
@@ -9717,8 +10992,410 @@ Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real
 		m_placementRing = 0;		// every spot the ground holds was looked at: back to the middle
 	if( home )
 		DEBUG_LOG(("AI ECONOMY frame %d player %d has no room for '%s' within %.0f of its base, %d in the bank\n", TheGameLogic->getFrame(),
-			m_player->getPlayerIndex(), tmpl->getName().str(), BASE_EDGE_REACH * m_baseRadius, m_player->getMoney()->countMoney()));
+			m_player->getPlayerIndex(), tmpl->getName().str(), BASE_EDGE_REACH * ( stretched ? homeReachScale : 1.0f ) * m_baseRadius, m_player->getMoney()->countMoney()));
+	if( tellRefusals )
+		DEBUG_LOG(("AI ECONOMY frame %d player %d '%s' refused: %d not clear, %d past the reach, %d towards the enemy, %d an ally's, %d footprint, "
+			"illegal for %d terrain %d flat %d objects %d path %d shroud %d supplies %d other %d enemy building, %d unsafe, %d checks left\n",
+			TheGameLogic->getFrame(), m_player->getPlayerIndex(), tmpl->getName().str(), refusedCell, refusedReach, refusedFront,
+			refusedAlly, refusedFootprint, refusedCode[ LBC_RESTRICTED_TERRAIN ], refusedCode[ LBC_NOT_FLAT_ENOUGH ], refusedCode[ LBC_OBJECTS_IN_THE_WAY ],
+			refusedCode[ LBC_NO_CLEAR_PATH ], refusedCode[ LBC_SHROUD ], refusedCode[ LBC_TOO_CLOSE_TO_SUPPLIES ],
+			refusedCode[ LBC_GENERIC_FAILURE ], refusedCode[ LBC_TOO_CLOSE_TO_ENEMY ], refusedUnsafe, tries));
 	return FALSE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** Kill zones.  A human who turtles behind forty guns, or holds one road with his army, kills wave after wave
+	* in the same few places, and the map of what this AI can see shooting forgets them each round: the guns go
+	* back into the fog, the army walks on.  So every unit of ours that dies away from home leaves its worth in
+	* the cell it died in (recordLoss), the record fades by half in about four minutes (LOSS_KEPT on the wave
+	* tick), and the lanes, the forward hold point, the hunt and the attack's go or no-go read it.  By rating:
+	* Easy reads none of it (KILL_ZONE_WEIGHT), Hard all of it. */
+static const AIRungReal KILL_ZONE_WEIGHT = { { 0.0f, 0.5f, 1.0f }, AIKNOB_SHARE };
+/** What is left of a loss after one wave tick (WAVE_CHECK_RATE, two game seconds): half after about 115 of
+	* them.  A cell under LOSS_LEAST is cleared. */
+static const Real LOSS_KEPT = 0.994f;
+static const Real LOSS_LEAST = 50.0f;
+/** How far round a spot or a road the losses are read: the cell it is in and its eight neighbours. */
+static const Real LOSS_READ_RADIUS = 1.5f * INFLUENCE_CELL_SIZE;
+
+Bool AIPlayer::killZonesHere( void ) const
+{
+	return !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_KILL_ZONES ) != 0 );
+}
+
+/** In eight 2v2 Hard matches the four Normal seats posted their attacks and help calls on the team board and no
+	* seat ever read one (no AI COOP line): only the personalities joined an ally's attack or helped his base, so two
+	* allied computers played two games side by side.  A Normal seat now joins an ally's attack and sends its idle
+	* home units into an ally's hit base, as the Supporter does. */
+Bool AIPlayer::teamPlayHere( void )
+{
+	return runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_TEAM_PLAY ) != 0 );
+}
+
+/** A hurt unit pulled out may go to a heal aura or into a tunnel, not only to a dock (-aiknobsoff menders). */
+Bool AIPlayer::mendersHere( void )
+{
+	return runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_MENDERS ) != 0 );
+}
+
+Bool AIPlayer::routeHomeHere( void )
+{
+	return runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_ROUTE_HOME ) != 0 );
+}
+
+Bool AIPlayer::rockveeHere( void )
+{
+	return runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_ROCKVEE ) != 0 );
+}
+
+Bool AIPlayer::scoutingHere( void )
+{
+	return runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_SCOUTING ) != 0 );
+}
+
+Bool AIPlayer::powerHoldHere( void )
+{
+	return runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_POWER_HOLD ) != 0 );
+}
+
+/** Unit looks a game second the attention budget pays for, rising past Hard, and how many seconds of them it banks.
+	* Hard's 400 is meant to sit over what its biggest fights spend (130 units in contact at three looks a second), so
+	* the cap bites below Hard and Insane loses nothing; unmeasured, the AI ATTENTION line says whether it does.
+	* ponytail: paid first come first served in each turn's ID order, not the hottest fight first; focus points
+	* placed by measureFight if the refused looks turn out to land on the fights that mattered. */
+static const AIRungReal ATTENTION_PER_SECOND = { { 30.0f, 120.0f, 400.0f }, AIKNOB_OPEN };
+static const Real ATTENTION_BANK_SECONDS = 3.0f;
+
+void AIPlayer::refillAttention( void )
+{
+	if( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_ATTENTION ) != 0 )
+		return;
+	const Real rate = aiRatingLerp( m_rating, ATTENTION_PER_SECOND );
+	m_attention = min( m_attention + rate / LOGICFRAMES_PER_GAME_SECOND_REAL, rate * ATTENTION_BANK_SECONDS );
+	const UnsignedInt now = TheGameLogic->getFrame();
+	if( m_attentionRefused > 0 && now - m_attentionLogFrame >= 30 * LOGICFRAMES_PER_GAME_SECOND )
+	{
+		DEBUG_LOG(("AI ATTENTION frame %d player %d refused %d unit looks in %d s, %.0f a second\n", now, m_player->getPlayerIndex(),
+			m_attentionRefused, (Int)( ( now - m_attentionLogFrame ) / LOGICFRAMES_PER_GAME_SECOND ), rate));
+		m_attentionRefused = 0;
+		m_attentionLogFrame = now;
+	}
+}
+
+Bool AIPlayer::takeAttention( void )
+{
+	if( !runsOwnAI() || ( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_ATTENTION ) != 0 ) )
+		return TRUE;
+	if( m_attention < 1.0f )
+	{
+		++m_attentionRefused;
+		return FALSE;
+	}
+	m_attention -= 1.0f;
+	return TRUE;
+}
+
+/** The harass parties and the raiders' withdraw rule lost rating where they were measured (2026-11-27, exe
+	* 2b8373f87): a Hard mirror went 11 to 18 against the seat without them, 2200 against 1800 15 to 17, and on
+	* the turtle bench the parties drove into the guns, losses to defences rising from 35.1k to 40.9k at 1800 and
+	* 31.2k to 49.0k at 2800.  Off until a version of them wins; the code and the knob stay for that. */
+static const Bool HARASS_PLAYS = FALSE;
+
+Bool AIPlayer::harassHere( void )
+{
+	// an Apocalypse seat fights the director's night, with no economy of the enemy's to raid
+	return HARASS_PLAYS && runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_HARASS ) != 0 ) &&
+		!( TheApocalypseDirector != NULL && TheApocalypseDirector->isActive() );
+}
+
+/** The owner, 2026-11-26: every general's computer player plays in its own style, under whatever personality the
+	* seat was given.  The style is the side's AIIdentity (AIIdentity.h), made at the seat's first turn or on a load. */
+void AIPlayer::ensureIdentity( void )
+{
+	if( m_identity == NULL )
+		m_identity = AIIdentity::create( this, m_player->getSide() );
+}
+
+Bool AIPlayer::identityOn( void ) const
+{
+	return m_identity != NULL && const_cast<AIPlayer *>( this )->runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_IDENTITY ) != 0 );
+}
+
+/** The owner, 2026-11-23: players beat even the hardest level easily, and every level should press them
+	* harder.  What this changes (the spare guards, the gun hold by rating, the smallest attack held at Hard's
+	* above it, which sent no Elo 4200 wave under 11,700 of army) is off for -aiknobsoff pressure and in an
+	* Apocalypse match.  Holding the odds at guns to Hard's above it as well was tried the same night and backed
+	* out: Elo 3400 and 4200 lost half again as much to defences for each kill and won no more. */
+Bool AIPlayer::pressureHere( void ) const
+{
+	// an Apocalypse seat holds a basin against the dead with its allies and plays as it did
+	if( TheApocalypseDirector != NULL && TheApocalypseDirector->isActive() )
+		return FALSE;
+	return !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_PRESSURE ) != 0 );
+}
+
+Real AIPlayer::killZoneWeight( void ) const
+{
+	return killZonesHere() ? aiRatingLerp( m_rating, KILL_ZONE_WEIGHT ) : 0.0f;
+}
+
+Real AIPlayer::killZoneAt( const Coord3D *at ) const
+{
+	const Real weight = killZoneWeight();
+	return weight > 0.0f ? weight * m_lossMap.lossAround( at->x, at->y, LOSS_READ_RADIUS ) : 0.0f;
+}
+
+/** The spots along a skirmish road, as knownFirepowerAlongPath walks it: each waypoint and the leg to the next
+	* every cell. */
+static void roadPoints( Waypoint *way, std::vector<Real> *xs, std::vector<Real> *ys )
+{
+	for( Int step = 0; way != NULL && step < APPROACH_MAX_WAYPOINTS; ++step )
+	{
+		const Coord3D *a = way->getLocation();
+		xs->push_back( a->x );
+		ys->push_back( a->y );
+		Waypoint *next = (way->getNumLinks() > 0) ? way->getLink( 0 ) : NULL;
+		if( next )
+		{
+			const Coord3D *b = next->getLocation();
+			const Real length = (Real)sqrt( sqr( b->x - a->x ) + sqr( b->y - a->y ) );
+			const Int samples = REAL_TO_INT_FLOOR( length / INFLUENCE_CELL_SIZE );
+			for( Int i = 1; i < samples; ++i )
+			{
+				const Real t = INT_TO_REAL( i ) / INT_TO_REAL( samples );
+				xs->push_back( a->x + (b->x - a->x) * t );
+				ys->push_back( a->y + (b->y - a->y) * t );
+			}
+		}
+		way = next;
+	}
+}
+
+/** Flank routes (-aiknobsoff flank).  chooseApproachLabel picks among a map's three authored roads, and a road
+	* all three of which run under the guns still walks under them.  On Hard's map, a search over the influence
+	* grid from the wave to its road's end, each cell costing its length times one plus FLANK_DANGER_WEIGHT times
+	* its danger (the still guns and the kill zone, each by its own largest cell), gives the wave three turn points
+	* and the road's end when that way meets under FLANK_DANGER_SHARE of the road's danger and is no longer than
+	* FLANK_LONGEST times it.  The target stays the road's end: B4's dearest-cell attack doubled the losses. */
+static const Real FLANK_DANGER_WEIGHT = 20.0f;
+static const Real FLANK_DANGER_SHARE = 0.5f;
+static const Real FLANK_LONGEST = 1.6f;
+static const Real FLANK_LEAST_DANGER = 1.0f;		///< a road quieter than one fully gunned cell is walked as it is
+
+struct FlankOpen
+{
+	Real cost;
+	Int cell;
+};
+static Bool flankLater( const FlankOpen &a, const FlankOpen &b )
+{
+	return a.cost != b.cost ? a.cost > b.cost : a.cell > b.cell;		// a min-heap, ties to the lower cell
+}
+
+Bool AIPlayer::flankRoute( const Coord3D *from, Waypoint *way, std::vector<Coord3D> *route )
+{
+	if( way == NULL || from == NULL || !hasTacticalMap() || measuringWithoutTactics() ||
+			( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_FLANK ) != 0 ) )
+		return FALSE;
+	ensureInfluence();
+	const Int cols = m_influence.getCols();
+	const Int rows = m_influence.getRows();
+	if( cols <= 0 || rows <= 0 )
+		return FALSE;
+	std::vector<Real> xs, ys;
+	roadPoints( way, &xs, &ys );
+	if( xs.size() < 2 )
+		return FALSE;
+	const Real size = m_influence.getCellSize();
+	const Real ox = m_influence.getOriginX();
+	const Real oy = m_influence.getOriginY();
+	const Int cells = cols * rows;
+	std::vector<Real> danger( cells, 0.0f );
+	std::vector<Real> lost( cells, 0.0f );
+	Real stillMost = 0.0f, lostMost = 0.0f;
+	for( Int i = 0; i < cells; ++i )
+	{
+		Coord3D at;
+		m_influence.cellCenter( i % cols, i / cols, &at.x, &at.y );
+		at.z = 0.0f;
+		danger[ i ] = m_influence.staticAt( at.x, at.y, AITHREAT_GROUND_MIX );
+		lost[ i ] = killZoneAt( &at );
+		stillMost = max( stillMost, danger[ i ] );
+		lostMost = max( lostMost, lost[ i ] );
+	}
+	if( stillMost <= 0.0f && lostMost <= 0.0f )
+		return FALSE;
+	for( Int i = 0; i < cells; ++i )
+		danger[ i ] = ( stillMost > 0.0f ? danger[ i ] / stillMost : 0.0f ) + ( lostMost > 0.0f ? lost[ i ] / lostMost : 0.0f );
+	#define FLANK_CELL( x, y ) ( max( 0, min( rows - 1, REAL_TO_INT_FLOOR( ( (y) - oy ) / size ) ) ) * cols + \
+		max( 0, min( cols - 1, REAL_TO_INT_FLOOR( ( (x) - ox ) / size ) ) ) )
+	Real roadDanger = 0.0f, roadLength = 0.0f;
+	for( size_t p = 0; p < xs.size(); ++p )
+	{
+		roadDanger += danger[ FLANK_CELL( xs[ p ], ys[ p ] ) ];
+		if( p > 0 )
+			roadLength += (Real)sqrt( sqr( xs[ p ] - xs[ p - 1 ] ) + sqr( ys[ p ] - ys[ p - 1 ] ) );
+	}
+	if( roadDanger < FLANK_LEAST_DANGER )
+		return FALSE;
+	const Int start = FLANK_CELL( from->x, from->y );
+	const Int goal = FLANK_CELL( xs.back(), ys.back() );
+	#undef FLANK_CELL
+	if( start == goal )
+		return FALSE;
+	// Dijkstra over the grid, eight ways; a cell under water is no way
+	std::vector<Real> best( cells, -1.0f );
+	std::vector<Int> cameFrom( cells, -1 );
+	std::vector<FlankOpen> open;
+	FlankOpen first = { 0.0f, start };
+	open.push_back( first );
+	best[ start ] = 0.0f;
+	static const Int DC[ 8 ] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const Int DR[ 8 ] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	while( !open.empty() )
+	{
+		std::pop_heap( open.begin(), open.end(), flankLater );
+		const FlankOpen here = open.back();
+		open.pop_back();
+		if( here.cost > best[ here.cell ] )
+			continue;
+		if( here.cell == goal )
+			break;
+		const Int c = here.cell % cols;
+		const Int r = here.cell / cols;
+		for( Int d = 0; d < 8; ++d )
+		{
+			const Int nc = c + DC[ d ];
+			const Int nr = r + DR[ d ];
+			if( nc < 0 || nr < 0 || nc >= cols || nr >= rows )
+				continue;
+			const Int next = nr * cols + nc;
+			Real x, y;
+			m_influence.cellCenter( nc, nr, &x, &y );
+			if( next != goal && TheTerrainLogic->isUnderwater( x, y ) )
+				continue;
+			const Real step = ( d < 4 ? 1.0f : 1.41421356f ) * size;
+			const Real cost = here.cost + step * ( 1.0f + FLANK_DANGER_WEIGHT * danger[ next ] );
+			if( best[ next ] >= 0.0f && cost >= best[ next ] )
+				continue;
+			best[ next ] = cost;
+			cameFrom[ next ] = here.cell;
+			FlankOpen entry = { cost, next };
+			open.push_back( entry );
+			std::push_heap( open.begin(), open.end(), flankLater );
+		}
+	}
+	if( best[ goal ] < 0.0f )
+		return FALSE;
+	std::vector<Int> path;
+	for( Int at = goal; at >= 0 && (Int)path.size() <= cells; at = cameFrom[ at ] )
+		path.push_back( at );
+	std::reverse( path.begin(), path.end() );
+	Real flankDanger = 0.0f, flankLength = 0.0f;
+	for( size_t p = 0; p < path.size(); ++p )
+	{
+		flankDanger += danger[ path[ p ] ];
+		if( p > 0 )
+		{
+			const Int dc = path[ p ] % cols - path[ p - 1 ] % cols;
+			const Int dr = path[ p ] / cols - path[ p - 1 ] / cols;
+			flankLength += ( dc != 0 && dr != 0 ? 1.41421356f : 1.0f ) * size;
+		}
+	}
+	if( flankDanger >= FLANK_DANGER_SHARE * roadDanger || flankLength > FLANK_LONGEST * roadLength || path.size() < 4 )
+		return FALSE;
+	route->clear();
+	for( Int q = 1; q <= 3; ++q )
+	{
+		Coord3D turn;
+		const Int at = path[ ( path.size() * q ) / 4 ];
+		m_influence.cellCenter( at % cols, at / cols, &turn.x, &turn.y );
+		turn.z = TheTerrainLogic->getGroundHeight( turn.x, turn.y );
+		route->push_back( turn );
+	}
+	// and the road's own end, where the wave would have gone
+	Waypoint *end = way;
+	for( Int i = 0; i < APPROACH_MAX_WAYPOINTS && end->getNumLinks() > 0; ++i )
+		end = end->getLink( 0 );
+	route->push_back( *end->getLocation() );
+	DEBUG_LOG(("AI FLANK frame %d player %d goes round: danger %.1f against %.1f on the road, %.0f long against %.0f, via (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f)\n",
+		TheGameLogic->getFrame(), m_player->getPlayerIndex(), flankDanger, roadDanger, flankLength, roadLength,
+		(*route)[ 0 ].x, (*route)[ 0 ].y, (*route)[ 1 ].x, (*route)[ 1 ].y, (*route)[ 2 ].x, (*route)[ 2 ].y));
+	return TRUE;
+}
+
+/** A flank march's next leg is ordered once the middle of its marchers is this near the leg it walks, or every
+	* marcher stands idle; a march still out this long is let go, to the hunt and the retreat like any wave. */
+static const Real FLANK_LEG_REACH = 150.0f;
+#define FLANK_MARCH_MAX_FRAMES ((UnsignedInt)(240 * LOGICFRAMES_PER_GAME_SECOND))
+
+/** The flank route walked as attack-moves, one turn point at a time.  The first cut walked it as a plain path
+	* (AI_FOLLOW_PATH), which fires at nothing on the way.  A marcher is one still on the march's attack-move or
+	* idle after it: one the retreat, the tactics or a fight took is left to them. */
+void AIPlayer::doFlankMarches( void )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	for( size_t m = 0; m < m_flankMarches.size(); )
+	{
+		FlankMarch &march = m_flankMarches[ m ];
+		std::vector<Object *> marchers;
+		Bool allIdle = TRUE;
+		Coord3D middle;
+		middle.zero();
+		for( size_t u = 0; u < march.units.size(); ++u )
+		{
+			Object *obj = TheGameLogic->findObjectByID( march.units[ u ] );
+			if( obj == NULL || obj->isEffectivelyDead() || obj->getControllingPlayer() != m_player || obj->getAI() == NULL ||
+					obj->isContained() || isFallingBack( obj->getID() ) )
+				continue;
+			const StateID state = obj->getAI()->getCurrentStateID();
+			if( state != AI_ATTACK_MOVE_TO && state != AI_IDLE )
+				continue;
+			if( state != AI_IDLE )
+				allIdle = FALSE;
+			marchers.push_back( obj );
+			middle.x += obj->getPosition()->x;
+			middle.y += obj->getPosition()->y;
+		}
+		if( marchers.empty() || now - march.since >= FLANK_MARCH_MAX_FRAMES )
+		{
+			m_flankMarches.erase( m_flankMarches.begin() + m );
+			continue;
+		}
+		middle.x /= (Real)marchers.size();
+		middle.y /= (Real)marchers.size();
+		const Coord3D &leg = march.legs[ march.next ];
+		if( !allIdle && sqr( middle.x - leg.x ) + sqr( middle.y - leg.y ) > sqr( FLANK_LEG_REACH ) )
+		{
+			++m;
+			continue;
+		}
+		++march.next;
+		if( march.next >= (Int)march.legs.size() )
+		{
+			m_flankMarches.erase( m_flankMarches.begin() + m );
+			continue;
+		}
+		AIGroup *group = TheAI->createGroup();
+		for( size_t i = 0; i < marchers.size(); ++i )
+			group->add( marchers[ i ] );
+		if( group->isEmpty() )
+			TheAI->destroyGroup( group );
+		else
+			group->groupAttackMoveToPosition( &march.legs[ march.next ], NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+		DEBUG_LOG(("AI FLANK frame %d player %d marches %d units on to leg %d of %d at (%.0f,%.0f)\n", now, m_player->getPlayerIndex(),
+			(Int)marchers.size(), march.next + 1, (Int)march.legs.size(), march.legs[ march.next ].x, march.legs[ march.next ].y));
+		++m;
+	}
+}
+
+/** What this AI has lost along a road, each cell once, unweighed. */
+static Real lossAlongRoad( const AILossMap &losses, Waypoint *way )
+{
+	std::vector<Real> xs, ys;
+	roadPoints( way, &xs, &ys );
+	std::vector<Int> scratch;
+	return xs.empty() ? 0.0f : losses.lossAround( &xs[ 0 ], &ys[ 0 ], (Int)xs.size(), LOSS_READ_RADIUS, scratch );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -9729,7 +11406,7 @@ Bool AIPlayer::placeNear( const ThingTemplate *tmpl, const Coord3D *center, Real
 	* guns are counted off the objects themselves, the same weighing the retreat and the counter score
 	* use, and only what this AI has seen: a defence it has never scouted does not steer it. */
 //----------------------------------------------------------------------------------------------------------
-AsciiString AIPlayer::chooseApproachLabel( const Coord3D *from, const AsciiString &requested, Int pathSuffix )
+AsciiString AIPlayer::chooseApproachLabel( const Coord3D *from, const AsciiString &requested, Int pathSuffix, const AIThreatMix *mix, Team *team )
 {
 	if( !runsOwnAI() || !getSkillProfile()->m_useInfluenceMapForAttackLane || from == NULL )
 		return requested;
@@ -9746,26 +11423,49 @@ AsciiString AIPlayer::chooseApproachLabel( const Coord3D *from, const AsciiStrin
 	if( requestedLane < 0 )
 		return requested;		// "Special" and whatever a map names for itself stay the script's business
 
+	// a script's team reads the roads by what it moves, as a wave does
+	AIThreatMix teamReads;
+	if( mix == NULL && team != NULL )
+	{
+		teamReads = teamMix( team );
+		mix = &teamReads;
+	}
+
 	Real firepower[ LANE_COUNT ];
+	Real lost[ LANE_COUNT ];
+	const Real lossWeight = killZoneWeight();
 	for( Int i = 0; i < LANE_COUNT; ++i )
 	{
 		AsciiString label;
 		label.format( "%s%d", LANES[ i ], pathSuffix );
 		Waypoint *way = TheTerrainLogic->getClosestWaypointOnPath( from, label );
-		firepower[ i ] = (way == NULL) ? -1.0f : knownFirepowerAlongPath( way );
+		firepower[ i ] = (way == NULL) ? -1.0f : knownFirepowerAlongPath( way, mix );
+		lost[ i ] = (way == NULL || lossWeight <= 0.0f) ? 0.0f : lossAlongRoad( m_lossMap, way );
+	}
+	// and the roads it has been losing units on, by share
+	aiWeighLaneLosses( firepower, lost, LANE_COUNT, lossWeight );
+	// and the general's own taste in roads (AIIdentity::laneScore)
+	if( identityOn() )
+	{
+		for( Int i = 0; i < LANE_COUNT; ++i )
+		{
+			if( firepower[ i ] >= 0.0f )
+				firepower[ i ] = max( 0.0f, m_identity->laneScore( AsciiString( LANES[ i ] ), from, firepower[ i ] ) );
+		}
 	}
 
 	const Int lane = aiLeastDefendedLane( firepower, LANE_COUNT, requestedLane );
 	if( lane != requestedLane )
-		DEBUG_LOG(("AI LANE frame %d player %d takes %s (%.0f) instead of %s (%.0f)\n", TheGameLogic->getFrame(),
-			m_player->getPlayerIndex(), LANES[ lane ], firepower[ lane ], LANES[ requestedLane ], firepower[ requestedLane ]));
+		DEBUG_LOG(("AI LANE frame %d player %d takes %s (%.2f) instead of %s (%.2f)%s\n", TheGameLogic->getFrame(),
+			m_player->getPlayerIndex(), LANES[ lane ], firepower[ lane ], LANES[ requestedLane ], firepower[ requestedLane ],
+			lossWeight > 0.0f && lost[ 0 ] + lost[ 1 ] + lost[ 2 ] > 0.0f ? ", guns and losses by share" : ""));
 	return AsciiString( LANES[ lane ] );
 }
 
 //----------------------------------------------------------------------------------------------------------
 /** The quietest road that is not this one, or empty when the map has no other. */
 //----------------------------------------------------------------------------------------------------------
-AsciiString AIPlayer::secondApproachLabel( const Coord3D *from, const AsciiString &taken, Int pathSuffix )
+AsciiString AIPlayer::secondApproachLabel( const Coord3D *from, const AsciiString &taken, Int pathSuffix, const AIThreatMix *mix )
 {
 	if( !runsOwnAI() || !getSkillProfile()->m_useInfluenceMapForAttackLane )
 		return AsciiString::TheEmptyString;
@@ -9774,29 +11474,41 @@ AsciiString AIPlayer::secondApproachLabel( const Coord3D *from, const AsciiStrin
 	static const char *LANES[ LANE_COUNT ] = { SKIRMISH_CENTER, SKIRMISH_FLANK, SKIRMISH_BACKDOOR };
 
 	Real firepower[ LANE_COUNT ];
+	Real lost[ LANE_COUNT ];
+	const Real lossWeight = killZoneWeight();
 	for( Int i = 0; i < LANE_COUNT; ++i )
 	{
 		firepower[ i ] = -1.0f;
+		lost[ i ] = 0.0f;
 		if( taken.compareNoCase( LANES[ i ] ) == 0 )
 			continue;
 		AsciiString label;
 		label.format( "%s%d", LANES[ i ], pathSuffix );
 		Waypoint *way = TheTerrainLogic->getClosestWaypointOnPath( from, label );
 		if( way )
-			firepower[ i ] = knownFirepowerAlongPath( way );
+		{
+			firepower[ i ] = knownFirepowerAlongPath( way, mix );
+			if( lossWeight > 0.0f )
+				lost[ i ] = lossAlongRoad( m_lossMap, way );
+		}
 	}
+	aiWeighLaneLosses( firepower, lost, LANE_COUNT, lossWeight );
 
 	const Int lane = aiLeastDefendedLane( firepower, LANE_COUNT, -1 );
 	return (lane < 0) ? AsciiString::TheEmptyString : AsciiString( LANES[ lane ] );
 }
 
 //----------------------------------------------------------------------------------------------------------
-Real AIPlayer::knownFirepowerAlongPath( Waypoint *way )
+Real AIPlayer::knownFirepowerAlongPath( Waypoint *way, const AIThreatMix *mix )
 {
+	const AIThreatMix reads = mix ? *mix : readMix( AITHREAT_GROUND_MIX );
 	Real firepower = 0.0f;
+	// routeAt: the still guns counted twice and the hazards on the road with the map layers, the enemy layer to the
+	// bit without them
 	for( Int step = 0; way != NULL && step < APPROACH_MAX_WAYPOINTS; ++step )
 	{
-		firepower += knownFirepowerNear( way->getLocation() );
+		firepower += hasTacticalMap() ? m_influence.routeAt( way->getLocation()->x, way->getLocation()->y, reads ) :
+			knownFirepowerNear( way->getLocation(), &reads );
 		Waypoint *next = (way->getNumLinks() > 0) ? way->getLink( 0 ) : NULL;
 		if( next && hasTacticalMap() )
 		{
@@ -9809,7 +11521,7 @@ Real AIPlayer::knownFirepowerAlongPath( Waypoint *way )
 			for( Int i = 1; i < samples; ++i )
 			{
 				const Real t = INT_TO_REAL( i ) / INT_TO_REAL( samples );
-				firepower += m_influence.enemyAt( a->x + (b->x - a->x) * t, a->y + (b->y - a->y) * t );
+				firepower += m_influence.routeAt( a->x + (b->x - a->x) * t, a->y + (b->y - a->y) * t, reads );
 			}
 		}
 		way = next;
@@ -9868,23 +11580,23 @@ static Real templateGroundReach( const ThingTemplate *tmpl )
 /** aiMatchupScore for a unit of ours against one kind of the enemy's.  enemyReach is a building's: a
 	* building cannot walk up to what outranges it, so a gun that does is never shot back at, the way an
 	* Inferno Cannon shells a Gatling Cannon. */
-static Real matchupAgainst( const ThingTemplate *tmpl, Real cost, const AIVisibleEnemy &enemy, Real enemyReach )
+static Real matchupAgainst( const ThingTemplate *tmpl, Real cost, const AIVisibleEnemy &enemy, Real enemyReach, Bool manual )
 {
 	const Bool outranges = enemyReach > 0.0f && templateGroundReach( tmpl ) >= enemyReach + DEFENCE_FIGHT_SLACK;
-	return aiMatchupScore( templateFramesToKill( tmpl, enemy.m_template ),
+	return aiMatchupScore( templateFramesToKill( tmpl, enemy.m_template, manual ),
 		outranges ? AI_CANNOT_KILL : templateFramesToKill( enemy.m_template, tmpl ), cost, enemy.m_cost );
 }
 
 //----------------------------------------------------------------------------------------------------------
 /** What this AI has seen that can shoot, within the approach watch radius of a point. */
 //----------------------------------------------------------------------------------------------------------
-Real AIPlayer::knownFirepowerNear( const Coord3D *pos )
+Real AIPlayer::knownFirepowerNear( const Coord3D *pos, const AIThreatMix *mix )
 {
 	// the influence map answers the question the radius only approximated: not what stands near the
 	// road, but what can shoot onto it, the high ground's reach included.  The radius count below also
 	// took in this player's own units, which the affiliation filter lets through whatever it is asked.
 	if( hasTacticalMap() )
-		return m_influence.enemyAt( pos->x, pos->y );
+		return m_influence.enemyAt( pos->x, pos->y, mix ? *mix : readMix( AITHREAT_GROUND_MIX ) );
 
 	PartitionFilterPlayerAffiliation enemies( m_player, ALLOW_ENEMIES, true );
 	PartitionFilterAlive alive;
@@ -9904,6 +11616,8 @@ Real AIPlayer::knownFirepowerNear( const Coord3D *pos )
 //----------------------------------------------------------------------------------------------------------
 /** How far along the road to the enemy the forward hold point stands, as a share of the distance. */
 static const Real HOLD_POINT_SHARE = 1.0f / 3.0f;
+/** ... and no wave gathers where it has lost more than a main battle tank's worth lately (killZoneAt). */
+static const Real KILL_ZONE_HOLD_POWER = 1000.0f;
 
 /** A player asked the computer to hold ground instead of sitting in its base between attacks.  So a
 	* Hard wave gathers out on its road, a third of the way to the enemy, where the road leaves the
@@ -9917,12 +11631,35 @@ Bool AIPlayer::forwardHoldPoint( const AsciiString &approach, Int pathSuffix, co
 	pathLabel.format( "%s%d", approach.str(), pathSuffix );
 	Waypoint *way = TheTerrainLogic->getClosestWaypointOnPath( &m_baseCenter, pathLabel );
 	const Real reach = HOLD_POINT_SHARE * sqrt( sqr( enemyPos->x - m_baseCenter.x ) + sqr( enemyPos->y - m_baseCenter.y ) );
+	if( layersHere() && hasTacticalMap() )
+	{
+		// the map layers rally at the front line instead: the last waypoint out along the road, short of the third,
+		// that our side still holds (heldAt, the friendly layer against the army we remember), past the base's edge.
+		// A known gun on the third no longer sends the whole wave home to gather.
+		const AIThreatMix friends = friendReadMix();
+		const AIThreatMix waiting = readMix( AITHREAT_GROUND_MIX );
+		Bool found = FALSE;
+		for( Int step = 0; way != NULL && step < APPROACH_MAX_WAYPOINTS; ++step )
+		{
+			const Coord3D *at = way->getLocation();
+			const Real distSqr = sqr( at->x - m_baseCenter.x ) + sqr( at->y - m_baseCenter.y );
+			if( distSqr > sqr( reach ) || !m_influence.heldAt( at->x, at->y, friends, waiting ) || killZoneAt( at ) > KILL_ZONE_HOLD_POWER )
+				break;
+			if( distSqr > sqr( m_baseRadius ) )
+			{
+				*hold = *at;
+				found = TRUE;
+			}
+			way = (way->getNumLinks() > 0) ? way->getLink( 0 ) : NULL;
+		}
+		return found;
+	}
 	for( Int step = 0; way != NULL && step < APPROACH_MAX_WAYPOINTS; ++step )
 	{
 		const Coord3D *at = way->getLocation();
 		if( sqr( at->x - m_baseCenter.x ) + sqr( at->y - m_baseCenter.y ) >= sqr( reach ) )
 		{
-			if( reach <= m_baseRadius || knownFirepowerNear( at ) > 0.0f )
+			if( reach <= m_baseRadius || knownFirepowerNear( at ) > 0.0f || killZoneAt( at ) > KILL_ZONE_HOLD_POWER )
 				return FALSE;
 			*hold = *at;
 			return TRUE;
@@ -10082,10 +11819,26 @@ Bool AIPlayer::isOutOnOrders( const Object *obj ) const
 	return !isAtHome( obj->getPosition() );
 }
 
-/** Within the reach the home guard answers to, two base radii from the base center. */
+/** Within the reach the home guard answers to, two base radii from the base center, and nearer our base than
+	* any start this AI knows an enemy holds (homeIntruder reads his intruders the same way).  Two radii alone
+	* reached a turtle's walls: on the 128-cell bench a base of radius 385 had its home 770 out with his base
+	* about 800 away, so its army fighting at his door counted as standing at home, was collected as idle spare
+	* guards and sent again from the start of the road, and was never hunted on from there. */
 Bool AIPlayer::isAtHome( const Coord3D *pos ) const
 {
-	return sqr( pos->x - m_baseCenter.x ) + sqr( pos->y - m_baseCenter.y ) <= sqr( 2.0f * m_baseRadius );
+	return sqr( pos->x - m_baseCenter.x ) + sqr( pos->y - m_baseCenter.y ) <= sqr( 2.0f * m_baseRadius ) && !atEnemyDoor( pos );
+}
+
+Bool AIPlayer::atEnemyDoor( const Coord3D *pos ) const
+{
+	const Real distSqr = sqr( pos->x - m_baseCenter.x ) + sqr( pos->y - m_baseCenter.y );
+	for( Int s = 0; s < MAX_PLAYER_COUNT; ++s )
+	{
+		Coord3D start;
+		if( m_startOccupied[ s ] && startAt( s, &start ) && sqr( pos->x - start.x ) + sqr( pos->y - start.y ) < distSqr )
+			return TRUE;
+	}
+	return FALSE;
 }
 
 /** Something of ours was hit in the last thirty seconds and an enemy that can shoot, one this AI knows
@@ -10120,13 +11873,32 @@ Object *AIPlayer::homeIntruder( Int *count, std::vector<AIVisibleEnemy> *army ) 
 			continue;
 		if( !obj->isAbleToAttack() || !observerKnowsAbout( obj, m_player->getPlayerIndex() ) )
 			continue;
+		// Two base radii reach a long way on a small map, as far as a turtle's outer ring and the army he
+		// parks at home, and any hit on anything of ours anywhere made that an attack on our base.  A
+		// Hard GLA read its base as under attack from minute three to the end of a turtle match: no
+		// wave, no building, 243,000 in the bank, and 5,213 idle units sent at a Patriot.  So an enemy
+		// standing nearer a start this AI knows an enemy holds than our base center is at his home and
+		// not ours; and a gun standing still outside the base itself, or the crew a Stinger
+		// Site keeps beside it, is his wall and not an attack.  A gun inside the base still counts, and
+		// baseSquatter looks out to one and a half radii on the rung's clock.
+		const Real distSqr = sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y );
+		if( (obj->isKindOf( KINDOF_IMMOBILE ) || obj->testStatus( OBJECT_STATUS_UNSELECTABLE )) && distSqr > sqr( m_baseRadius ) )
+			continue;
+		Bool atHisHome = FALSE;
+		for( Int s = 0; s < MAX_PLAYER_COUNT && !atHisHome; ++s )
+		{
+			Coord3D start;
+			atHisHome = m_startOccupied[ s ] && startAt( s, &start ) &&
+				sqr( obj->getPosition()->x - start.x ) + sqr( obj->getPosition()->y - start.y ) < distSqr;
+		}
+		if( atHisHome )
+			continue;
 		if( count == NULL )
 			return obj;		// only asked whether there is one
 		++*count;
 		if( army )
 			addToVisibleArmy( army, obj->getTemplate(), obj->getControllingPlayer(),
 				INT_TO_REAL( obj->getTemplate()->calcCostToBuild( obj->getControllingPlayer() ) ) );
-		const Real distSqr = sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y );
 		if( nearest == NULL || distSqr < nearestSqr )
 		{
 			nearest = obj;
@@ -10223,7 +11995,7 @@ static const ThingTemplate *bestDefender( Object *factory, const Player *owner, 
 			continue;
 
 		const Int cost = tmpl->calcCostToBuild( owner );
-		const Real score = matchupAgainst( tmpl, INT_TO_REAL( cost ), enemy, enemyReach );
+		const Real score = matchupAgainst( tmpl, INT_TO_REAL( cost ), enemy, enemyReach, aiCreditsManual( owner ) );
 		if( best == NULL || score > bestScore || (score == bestScore && cost > bestCost) )
 		{
 			best = tmpl;
@@ -10246,7 +12018,7 @@ static void creditAnswer( const ThingTemplate *tmpl, const Player *owner, const 
 	Real bestScore = -1.0f;
 	for( size_t k = 0; k < army.size(); ++k )
 	{
-		const Real score = aiMatchupScore( templateFramesToKill( tmpl, army[ k ].m_template ),
+		const Real score = aiMatchupScore( templateFramesToKill( tmpl, army[ k ].m_template, aiCreditsManual( owner ) ),
 			templateFramesToKill( army[ k ].m_template, tmpl ), cost, army[ k ].m_cost );
 		if( score > bestScore )
 		{
@@ -10313,6 +12085,11 @@ void AIPlayer::sendAtSquatter( Object *squatter, Real worth, const std::vector<O
 		DEBUG_LOG(("AI SQUATTER frame %d player %d sends %d idle units at '%s' at (%.0f,%.0f), base radius %.0f\n", TheGameLogic->getFrame(),
 			m_player->getPlayerIndex(), sent, squatter->getTemplate()->getName().str(), squatter->getPosition()->x, squatter->getPosition()->y, m_baseRadius));
 }
+
+/** The odds defendHome wants before it goes at a gun standing still outside the base, Easy the least careful. */
+static const AIRungReal OUTSIDE_BASE_ODDS = { { 1.0f, 1.5f, 2.0f }, AIKNOB_OPEN };
+/** How much worth over the intruders seen defendHome sends out of the idle army at home. */
+static const AIRungReal DEFEND_ODDS = { { 2.0f, 2.5f, 3.0f }, AIKNOB_OPEN };
 
 //----------------------------------------------------------------------------------------------------------
 /** A base under attack spends its bank on the fight.  A Hard USA rushed a minute in had two fighting
@@ -10442,7 +12219,7 @@ void AIPlayer::defendHome( void )
 	// by unit against unit as well as price: four Tank Hunters are a match for two Overlords that cost as
 	// much again, and four Crusaders are not.  The advantage is the square law's, so its root scales power
 	if( getSkillProfile()->m_engageGate )
-		homePower *= (Real)sqrt( armyAdvantage( home, army ) );
+		homePower *= (Real)sqrt( armyAdvantage( home, army, aiCreditsManual( m_player ) ) );
 	// one that cannot shoot is worth going at with anything
 	if( homePower < 0.5f * intruderWorth && !(squatter && !intruder->isAbleToAttack()) )
 		return;
@@ -10451,10 +12228,10 @@ void AIPlayer::defendHome( void )
 	// time were the biggest loss to defences in 32 Hard against Medium matches.  They go only with odds
 	// that win, Easy the least careful.  A unit that can move is still met wherever it stands at home:
 	// gating those too slowed the quick wins on small maps and lost more over the longer matches.
-	static const Real OUTSIDE_BASE_ODDS[ AISKILL_COUNT ] = { 1.0f, 1.5f, 2.0f };
+	// (OUTSIDE_BASE_ODDS)
 	const Bool outsideBase =
 		sqr( intruder->getPosition()->x - m_baseCenter.x ) + sqr( intruder->getPosition()->y - m_baseCenter.y ) > sqr( m_baseRadius );
-	if( intruder->isKindOf( KINDOF_IMMOBILE ) && outsideBase && homePower < OUTSIDE_BASE_ODDS[ m_skillLevel ] * intruderWorth )
+	if( intruder->isKindOf( KINDOF_IMMOBILE ) && outsideBase && homePower < aiRatingLerp( m_rating, OUTSIDE_BASE_ODDS ) * intruderWorth )
 		return;
 	// Nor at one outside the base standing under the enemy's guns, unless with the same odds against the
 	// guns as well.  Home is two base radii, and on Tournament Desert that reaches China's Gatling Cannons by
@@ -10479,7 +12256,7 @@ void AIPlayer::defendHome( void )
 				cover += defences[ d ].m_power;
 		}
 	}
-	if( covered && homePower < OUTSIDE_BASE_ODDS[ m_skillLevel ] * (intruderWorth + cover) )
+	if( covered && homePower < aiRatingLerp( m_rating, OUTSIDE_BASE_ODDS ) * (intruderWorth + cover) )
 		return;
 
 	if( squatter )
@@ -10488,7 +12265,18 @@ void AIPlayer::defendHome( void )
 		return;
 	}
 
-	Int sent = 0;
+	// Only what can hit it, nearest first, and at an aircraft only up to the rung's odds over what is seen of
+	// the intruders, those already on it counted.  Every idle unit at home used to go: a China on the turtle
+	// bench sent 248 at one scout Helix, met the human's 154-unit push in the open away from its guns and lost
+	// its base two minutes after the landing.  A ground push is still met by everything that can shoot it:
+	// capped by what had been seen of it, the first Crusaders over the wall drew 5 of 36 defenders, the rest
+	// came in handfuls and that base fell where it used to hold.  Apocalypse and Direct Strike seats play as
+	// they did: everything idle goes, in the list's order.
+	const Bool asBefore = (TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) ||
+		(TheDirectStrikeDirector != NULL && TheDirectStrikeDirector->isActive());
+	const Bool capped = intruder->isKindOf( KINDOF_AIRCRAFT );
+	Real worth = aiRatingLerp( m_rating, DEFEND_ODDS ) * intruderWorth;
+	std::vector<SquatterHunter> hunters;
 	for( std::vector<Object *>::const_iterator o = owned.begin(); o != owned.end(); ++o )
 	{
 		Object *obj = *o;
@@ -10496,14 +12284,307 @@ void AIPlayer::defendHome( void )
 				!isAtHome( obj->getPosition() ) || !leavesToFinish( obj ) )
 			continue;
 		const StateID state = obj->getAI()->getCurrentStateID();
-		if( state != AI_IDLE && state != AI_GUARD && state != AI_GUARD_RETALIATE && state != AI_MOVE_AND_TIGHTEN )
+		if( asBefore )
+		{
+			if( state == AI_IDLE || state == AI_GUARD || state == AI_GUARD_RETALIATE || state == AI_MOVE_AND_TIGHTEN )
+			{
+				SquatterHunter hunter;
+				hunter.unit = obj;
+				hunter.distSqr = 0.0f;
+				hunters.push_back( hunter );
+			}
 			continue;
-		obj->getAI()->aiAttackMoveToPosition( intruder->getPosition(), NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+		}
+		if( state != AI_IDLE && state != AI_GUARD && state != AI_GUARD_RETALIATE && state != AI_MOVE_AND_TIGHTEN )
+		{
+			if( obj->getAI()->getGoalObject() == intruder || obj->getAI()->getCurrentVictim() == intruder )
+				worth -= aiCombatPower( obj );
+			continue;
+		}
+		if( obj->getAbleToAttackSpecificObject( ATTACK_NEW_TARGET, intruder, CMD_FROM_AI ) < ATTACKRESULT_POSSIBLE_AFTER_MOVING )
+			continue;
+		SquatterHunter hunter;
+		hunter.unit = obj;
+		hunter.distSqr = sqr( obj->getPosition()->x - intruder->getPosition()->x ) + sqr( obj->getPosition()->y - intruder->getPosition()->y );
+		hunters.push_back( hunter );
+	}
+	if( !asBefore )
+		std::sort( hunters.begin(), hunters.end(), nearerHunter );
+	Int sent = 0;
+	for( size_t h = 0; h < hunters.size() && (asBefore || !capped || worth > 0.0f); ++h )
+	{
+		hunters[ h ].unit->getAI()->aiAttackMoveToPosition( intruder->getPosition(), NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+		worth -= aiCombatPower( hunters[ h ].unit );
 		++sent;
 	}
 	if( sent > 0 )
-		DEBUG_LOG(("AI DEFEND frame %d player %d sends %d idle units at the intruder '%s' at (%.0f,%.0f)\n", TheGameLogic->getFrame(),
-			m_player->getPlayerIndex(), sent, intruder->getTemplate()->getName().str(), intruder->getPosition()->x, intruder->getPosition()->y));
+		DEBUG_LOG(("AI DEFEND frame %d player %d sends %d of %d idle units at the intruder '%s' at (%.0f,%.0f), worth %.0f\n", TheGameLogic->getFrame(),
+			m_player->getPlayerIndex(), sent, (Int)hunters.size(), intruder->getTemplate()->getName().str(), intruder->getPosition()->x, intruder->getPosition()->y,
+			intruderWorth));
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** Builders and buildings (player report, v4.5.1: "even on insane difficulty is easily dozer hunted, does
+	* not or rarely repairs its command center or other buildings").  Three things were missing.  A builder
+	* under fire had no answer at all: homeIntruder looks two base radii out and only at what can shoot, so
+	* a pair of Technicals at an expansion's foundation killed dozer after dozer, and base building sent each
+	* fresh one back to the same site on its next pass.  Nothing repaired a building but a dozer left idle
+	* for its bored time with the building inside its bored range, 150 units; the AI's dozers are seldom
+	* either, and the bridge repair was the only order the AI ever gave.  And the plan's Command Center has
+	* no rebuilds (AISkirmishPlayer::processBaseBuilding has that half).
+	*
+	* So once a game second, Hard and up: a builder hit in the last BUILDER_HIT_SECONDS away from the middle
+	* of the base drives there, and the idle fighters nearest whatever hit it go at it, up to
+	* BUILDER_GUARD_ODDS of its worth, unless it stands under known guns; while fewer builders stand than the
+	* rated floor, one more is trained; a building of ours at home under the rated health, not hit for
+	* REPAIR_CALM_SECONDS, gets the nearest free builder, the Command Center first, then the factories and
+	* the supply center, then power, then the rest; and above Hard, with one Command Center and money over
+	* the bank target and its price, a second goes up at the edge of the base, so one push or one
+	* superweapon does not end the dozers for good.  Off with -aiknobsoff builders. */
+//----------------------------------------------------------------------------------------------------------
+static const Real BUILDER_HIT_SECONDS = 5.0f;
+static const Real REPAIR_CALM_SECONDS = 6.0f;
+static const Real BUILDER_GUARD_REACH = 600.0f;
+static const Real BUILDER_GUARD_ODDS = 3.0f;
+static const Int BUILDER_BUY_BANK = 1500;
+static const Int BUILDER_MOST = 4;
+static const Real BACKUP_CENTER_SECONDS = 480.0f;
+static const Real BACKUP_CENTER_EVERY_SECONDS = 10.0f;
+static const AIRungInt BUILDER_FLOOR = { { 1, 1, 2 }, AIKNOB_OPEN };
+static const AIRungReal REPAIR_HEALTH = { { 0.5f, 0.65f, 0.8f }, AIKNOB_SHARE };
+
+Bool AIPlayer::buildersHere( void )
+{
+	return runsOwnAI() && aiRatingReaches( m_rating, AISKILL_BRUTAL ) &&
+		!(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) &&
+		!( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask2 & AIKNOB2_BUILDERS ) != 0 );
+}
+
+Bool AIPlayer::builderUnderFire( const Object *dozer ) const
+{
+	const BodyModuleInterface *body = dozer->getBodyModule();
+	if( body == NULL ||
+			!aiRecentlyHit( body->getLastDamageTimestamp(), TheGameLogic->getFrame(), (UnsignedInt)( BUILDER_HIT_SECONDS * LOGICFRAMES_PER_GAME_SECOND ) ) )
+		return FALSE;
+	const Object *source = TheGameLogic->findObjectByID( body->getLastDamageInfo()->in.m_sourceID );
+	return source == NULL || m_player->getRelationship( source->getTeam() ) == ENEMIES;
+}
+
+/** Command Center first, then what makes things and the money, then power, then the rest. */
+static Int repairRank( const Object *obj )
+{
+	if( obj->isKindOf( KINDOF_COMMANDCENTER ) )
+		return 0;
+	if( obj->isKindOf( KINDOF_FS_WARFACTORY ) || obj->isKindOf( KINDOF_FS_BARRACKS ) || obj->isKindOf( KINDOF_FS_AIRFIELD ) ||
+			obj->isKindOf( KINDOF_FS_SUPPLY_CENTER ) )
+		return 1;
+	if( obj->isKindOf( KINDOF_FS_POWER ) )
+		return 2;
+	return 3;
+}
+
+void AIPlayer::doBuilders( void )
+{
+	if( !m_baseCenterSet || !buildersHere() )
+		return;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Int rate = LOGICFRAMES_PER_GAME_SECOND;
+	if( ( now + computeUpdatePhase( m_player->getPlayerIndex(), rate ) ) % rate != 0 )
+		return;
+	const Int me = m_player->getPlayerIndex();
+
+	std::vector<Object *> owned;
+	m_player->iterateObjects( collectOwned, &owned );
+	std::vector<Object *> dozers;
+	Int centers = 0;
+	for( size_t i = 0; i < owned.size(); ++i )
+	{
+		Object *obj = owned[ i ];
+		if( obj->isEffectivelyDead() )
+			continue;
+		if( obj->isKindOf( KINDOF_COMMANDCENTER ) && !obj->testStatus( OBJECT_STATUS_SOLD ) )
+			++centers;
+		if( obj->isKindOf( KINDOF_DOZER ) && obj->getAI() && obj->getAI()->getDozerAIInterface() && !isOwnersForeignDozer( obj ) )
+			dozers.push_back( obj );
+	}
+
+	// the builders under fire: home, and the nearest idle fighters at what hit the first of them
+	Bool guarded = FALSE;
+	for( size_t d = 0; d < dozers.size(); ++d )
+	{
+		Object *dozer = dozers[ d ];
+		if( dozer->getContainedBy() || !builderUnderFire( dozer ) )
+			continue;
+		AIUpdateInterface *ai = dozer->getAI();
+		const Coord3D *at = dozer->getPosition();
+		const Real awaySqr = sqr( at->x - m_baseCenter.x ) + sqr( at->y - m_baseCenter.y );
+		const Coord3D *goal = ai->getGoalPosition();
+		const Bool goingHome = goal && sqr( goal->x - m_baseCenter.x ) + sqr( goal->y - m_baseCenter.y ) < sqr( 0.5f * m_baseRadius );
+		if( awaySqr > sqr( 0.5f * m_baseRadius ) && !goingHome )
+		{
+			Coord3D home = m_baseCenter;
+			TheAI->pathfinder()->adjustToPossibleDestination( dozer, ai->getLocomotorSet(), &home );
+			aiOrderMove( ai, &home );
+			DEBUG_LOG(("AI BUILDER frame %d player %d '%s' %d hit at (%.0f,%.0f), %.0f from home: drives home\n", now, me,
+				dozer->getTemplate()->getName().str(), dozer->getID(), at->x, at->y, (Real)sqrt( awaySqr )));
+		}
+		if( guarded )
+			continue;
+		Object *shooter = TheGameLogic->findObjectByID( dozer->getBodyModule()->getLastDamageInfo()->in.m_sourceID );
+		if( shooter && shooter->getContainedBy() )
+			shooter = shooter->getContainedBy();
+		if( shooter == NULL || shooter->isEffectivelyDead() || shooter->isKindOf( KINDOF_STRUCTURE ) || shooter->isKindOf( KINDOF_PROJECTILE ) ||
+				m_player->getRelationship( shooter->getTeam() ) != ENEMIES )
+			continue;
+		guarded = TRUE;
+		// not into his guns: the owner's base with forty defences
+		const Coord3D *sat = shooter->getPosition();
+		std::vector<KnownDefence> defences;
+		collectKnownDefences( m_player, &defences );
+		Bool covered = FALSE;
+		for( size_t g = 0; g < defences.size() && !covered; ++g )
+		{
+			const Coord3D *gun = defences[ g ].m_object->getPosition();
+			covered = sqr( gun->x - sat->x ) + sqr( gun->y - sat->y ) <= sqr( defences[ g ].m_reach + DEFENCE_FIGHT_SLACK );
+		}
+		if( covered )
+			continue;
+		const Bool shooterHome = isAtHome( sat );
+		Real worth = BUILDER_GUARD_ODDS * aiCombatPower( shooter );
+		std::vector<SquatterHunter> hunters;
+		for( size_t i = 0; i < owned.size(); ++i )
+		{
+			Object *obj = owned[ i ];
+			if( obj->isEffectivelyDead() || obj->isContained() || obj->getAI() == NULL || obj->isKindOf( KINDOF_IMMOBILE ) || !leavesToFinish( obj ) )
+				continue;
+			const StateID state = obj->getAI()->getCurrentStateID();
+			if( state != AI_IDLE && state != AI_GUARD && state != AI_GUARD_RETALIATE && state != AI_MOVE_AND_TIGHTEN )
+			{
+				if( obj->getAI()->getGoalObject() == shooter || obj->getAI()->getCurrentVictim() == shooter )
+					worth -= aiCombatPower( obj );
+				continue;
+			}
+			const Real distSqr = sqr( obj->getPosition()->x - sat->x ) + sqr( obj->getPosition()->y - sat->y );
+			if( distSqr > sqr( BUILDER_GUARD_REACH ) && !( shooterHome && isAtHome( obj->getPosition() ) ) )
+				continue;
+			if( obj->getAbleToAttackSpecificObject( ATTACK_NEW_TARGET, shooter, CMD_FROM_AI ) < ATTACKRESULT_POSSIBLE_AFTER_MOVING )
+				continue;
+			SquatterHunter hunter;
+			hunter.unit = obj;
+			hunter.distSqr = distSqr;
+			hunters.push_back( hunter );
+		}
+		std::sort( hunters.begin(), hunters.end(), nearerHunter );
+		Int sent = 0;
+		for( size_t h = 0; h < hunters.size() && worth > 0.0f; ++h )
+		{
+			hunters[ h ].unit->getAI()->aiAttackObject( shooter, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+			worth -= aiCombatPower( hunters[ h ].unit );
+			++sent;
+		}
+		if( sent > 0 )
+			DEBUG_LOG(("AI BUILDER frame %d player %d sends %d of %d idle units at the '%s' %d that hit its '%s' %d at (%.0f,%.0f)\n", now, me,
+				sent, (Int)hunters.size(), shooter->getTemplate()->getName().str(), shooter->getID(), dozer->getTemplate()->getName().str(),
+				dozer->getID(), sat->x, sat->y));
+	}
+
+	// the floor of builders
+	const Int least = min( BUILDER_MOST, aiRatingLerp( m_rating, BUILDER_FLOOR ) );
+	if( (Int)dozers.size() < least && centers > 0 && (Int)m_player->getMoney()->countMoney() >= BUILDER_BUY_BANK && !dozerInQueue() )
+	{
+		queueDozer();
+		if( dozerInQueue() )
+			DEBUG_LOG(("AI BUILDER frame %d player %d has %d builders of its floor %d: trains one, %d in the bank\n", now, me,
+				(Int)dozers.size(), least, m_player->getMoney()->countMoney()));
+	}
+
+	// repairs: one target a pass, while fewer builders repair than the floor less one
+	Int repairing = 0;
+	for( size_t d = 0; d < dozers.size(); ++d )
+		if( dozers[ d ]->getAI()->getDozerAIInterface()->isTaskPending( DOZER_TASK_REPAIR ) )
+			++repairing;
+	if( repairing < max( 1, least - 1 ) )
+	{
+		const Real mendBelow = aiRatingLerp( m_rating, REPAIR_HEALTH );
+		const UnsignedInt calm = (UnsignedInt)( REPAIR_CALM_SECONDS * LOGICFRAMES_PER_GAME_SECOND );
+		Object *target = NULL;
+		Int targetRank = 0;
+		Real targetHealth = 0.0f;
+		for( size_t i = 0; i < owned.size(); ++i )
+		{
+			Object *obj = owned[ i ];
+			const BodyModuleInterface *body = obj->getBodyModule();
+			if( !obj->isKindOf( KINDOF_STRUCTURE ) || obj->isEffectivelyDead() || body == NULL || body->getMaxHealth() <= 0.0f ||
+					obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || obj->testStatus( OBJECT_STATUS_SOLD ) || obj->isKindOf( KINDOF_REBUILD_HOLE ) ||
+					!isAtHome( obj->getPosition() ) || aiRecentlyHit( body->getLastDamageTimestamp(), now, calm ) )
+				continue;
+			const Real health = body->getHealth() / body->getMaxHealth();
+			if( health >= mendBelow )
+				continue;
+			Bool taken = FALSE;
+			for( size_t d = 0; d < dozers.size() && !taken; ++d )
+			{
+				DozerAIInterface *dozerAI = dozers[ d ]->getAI()->getDozerAIInterface();
+				taken = dozerAI->isTaskPending( DOZER_TASK_REPAIR ) && dozerAI->getTaskTarget( DOZER_TASK_REPAIR ) == obj->getID();
+			}
+			if( taken )
+				continue;
+			const Int rank = repairRank( obj );
+			if( target == NULL || rank < targetRank || ( rank == targetRank && health < targetHealth ) )
+			{
+				target = obj;
+				targetRank = rank;
+				targetHealth = health;
+			}
+		}
+		Object *mender = NULL;
+		Real menderSqr = 0.0f;
+		for( size_t d = 0; target && d < dozers.size(); ++d )
+		{
+			Object *dozer = dozers[ d ];
+			AIUpdateInterface *ai = dozer->getAI();
+			DozerAIInterface *dozerAI = ai->getDozerAIInterface();
+			if( dozer->getContainedBy() || dozer->getID() == m_repairDozer || builderUnderFire( dozer ) ||
+					dozerAI->isTaskPending( DOZER_TASK_BUILD ) || dozerAI->isTaskPending( DOZER_TASK_REPAIR ) )
+				continue;
+			SupplyTruckAIInterface *supplyTruckAI = ai->getSupplyTruckAIInterface();
+			if( supplyTruckAI && ( supplyTruckAI->isCurrentlyFerryingSupplies() || supplyTruckAI->isForcedIntoWantingState() ) )
+				continue;
+			if( !TheActionManager->canRepairObject( dozer, target, CMD_FROM_AI ) )
+				continue;
+			const Real distSqr = sqr( dozer->getPosition()->x - target->getPosition()->x ) + sqr( dozer->getPosition()->y - target->getPosition()->y );
+			if( mender == NULL || distSqr < menderSqr )
+			{
+				mender = dozer;
+				menderSqr = distSqr;
+			}
+		}
+		if( mender )
+		{
+			mender->getAI()->aiRepair( target, CMD_FROM_AI );
+			DEBUG_LOG(("AI REPAIR frame %d player %d sends '%s' %d, %.0f away, to mend '%s' %d at %.0f%% (rank %d), %d repairing\n", now, me,
+				mender->getTemplate()->getName().str(), mender->getID(), (Real)sqrt( menderSqr ), target->getTemplate()->getName().str(),
+				target->getID(), 100.0f * targetHealth, targetRank, repairing + 1));
+		}
+	}
+
+	// above Hard, a second Command Center at the edge of the base
+	const Int backupEvery = (Int)( BACKUP_CENTER_EVERY_SECONDS * LOGICFRAMES_PER_GAME_SECOND );
+	if( m_rating > AI_RATING_HARD && centers == 1 && !dozers.empty() &&
+			now >= (UnsignedInt)( BACKUP_CENTER_SECONDS * LOGICFRAMES_PER_GAME_SECOND ) &&
+			( now + computeUpdatePhase( me, backupEvery ) ) % backupEvery < (UnsignedInt)rate &&
+			plannedOfKind( m_player, KINDOF_COMMANDCENTER ) == 0 && !isBaseUnderAttack() )
+	{
+		Object *dozer = NULL;
+		for( size_t d = 0; d < dozers.size() && dozer == NULL; ++d )
+			if( !builderUnderFire( dozers[ d ] ) && !dozers[ d ]->getContainedBy() )
+				dozer = dozers[ d ];
+		const ThingTemplate *tmpl = dozer ? buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, KINDOF_COMMANDCENTER ) : NULL;
+		if( tmpl && (Int)m_player->getMoney()->countMoney() >= bankTarget() + tmpl->calcCostToBuild( m_player ) &&
+				placeNear( tmpl, &m_baseCenter, m_baseRadius, TRUE ) )
+			DEBUG_LOG(("AI CENTER frame %d player %d plans a backup '%s', %d in the bank\n", now, me, tmpl->getName().str(),
+				m_player->getMoney()->countMoney()));
+	}
 }
 
 /** How often the army is looked at for a part of the enemy's nothing answers, how big a part has to be
@@ -10529,7 +12610,7 @@ static void creditWhereNeeded( const ThingTemplate *tmpl, const Player *owner, c
 	Int best = -1;
 	for( size_t k = 0; k < army.size(); ++k )
 	{
-		if( matchupAgainst( tmpl, cost, army[ k ], reach[ k ] ) < ANSWER_SCORE )
+		if( matchupAgainst( tmpl, cost, army[ k ], reach[ k ], aiCreditsManual( owner ) ) < ANSWER_SCORE )
 			continue;
 		if( best < 0 || army[ k ].m_weight - (*answered)[ k ] > army[ best ].m_weight - (*answered)[ best ] )
 			best = (Int)k;
@@ -10662,7 +12743,7 @@ static Real armyMatchup( const ThingTemplate *tmpl, const Player *owner, const s
 	for( size_t k = 0; k < army.size(); ++k )
 	{
 		weighed += army[ k ].m_weight;
-		scored += army[ k ].m_weight * aiMatchupScore( templateFramesToKill( tmpl, army[ k ].m_template ),
+		scored += army[ k ].m_weight * aiMatchupScore( templateFramesToKill( tmpl, army[ k ].m_template, aiCreditsManual( owner ) ),
 			templateFramesToKill( army[ k ].m_template, tmpl ), cost, army[ k ].m_cost );
 	}
 	return weighed > 0.0f ? scored / weighed : 0.5f;
@@ -10898,8 +12979,13 @@ void AIPlayer::doSpending( void )
 			m_player->getPlayerIndex(), m_incomePerSecond, bank, bankWindowAgo, bankTarget(), bank > bankTarget() ? "spends the rest" : "keeps it"));
 	}
 
-	if( isBaseUnderAttack() )
-		return;		// defendHome's
+	// a base being hit is defendHome's, unless the bank has piled past the targets an extra factory waits
+	// for: an Elo 4200 GLA held at home by one Ranger kept one War Factory all match, full on every pass,
+	// with 43,535 in the bank.  The modes' seats spend as they did
+	if( isBaseUnderAttack() && ( bank < FACTORY_STRETCH_BANKS * bankTarget() ||
+			(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) ||
+			(TheDirectStrikeDirector != NULL && TheDirectStrikeDirector->isActive()) ) )
+		return;
 	addProductionForQueues();
 	if( m_persona != AIPERSONA_NORMAL )
 		trainFavoured();
@@ -10931,7 +13017,7 @@ void AIPlayer::doSpending( void )
 	// a bank already piled up never came down (Medium ended 15 minutes on Twilight Flame on 60,000 to
 	// 180,000); the doctrine has the first call on all of it and the surplus units take the rest
 	const Int budget = max( surplus, fortune );
-	trainSurplus( trainDoctrine( budget + REAL_TO_INT_FLOOR( DOCTRINE_DRAIN[ m_skillLevel ] * INT_TO_REAL( bank - target ) ) ) );
+	trainSurplus( trainDoctrine( budget + REAL_TO_INT_FLOOR( aiRatingLerp( m_rating, DOCTRINE_DRAIN ) * INT_TO_REAL( bank - target ) ) ) );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -11230,11 +13316,17 @@ void AIPlayer::trainSurplus( Int budget )
 	const Bool persona = m_persona != AIPERSONA_NORMAL;
 	AIPersonaWeights taste = aiPersonaWeights( AIPERSONA_NORMAL );
 	Int depth = 1;
+	// a bank piled past a few targets queues deeper on every personality, by rating: one unit a factory a
+	// pass left an Elo 4200 seat on 19,960 where its Hard opponent held 6,142
+	// (not in an Apocalypse match, whose seats spend as they did)
+	if( (Int)m_player->getMoney()->countMoney() > RICH_SURPLUS_BANKS * bankTarget() &&
+			!(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) )
+		depth = aiRatingLerp( m_rating, RICH_SURPLUS_DEPTH );
 	if( persona )
 	{
 		taste = personaTaste();
 		if( personaFavouredKind( taste ) >= 0 || taste.m_surplus > 1.0f )
-			depth = PERSONA_SURPLUS_DEPTH[ m_skillLevel ];
+			depth = max( depth, aiRatingLerp( m_rating, PERSONA_SURPLUS_DEPTH ) );
 		std::vector<Object *> liked, plain, disliked;
 		for( std::vector<Object *>::const_iterator f = factories.begin(); f != factories.end(); ++f )
 		{
@@ -11268,13 +13360,13 @@ void AIPlayer::trainSurplus( Int budget )
 }
 
 /** How deep a personality with a unit taste keeps its favoured factories' queues, below the bank target, by rung. */
-static const Int PERSONA_FAVOURED_DEPTH[ AISKILL_COUNT ] = { 1, 2, 2 };
+static const AIRungInt PERSONA_FAVOURED_DEPTH = { { 1, 2, 2 }, AIKNOB_OPEN };
 /** The same for the Air, Infantry and Armor AIs, whose kind is their whole army now that the scripts'
 	* teams short of it are skipped (selectTeamToBuild): an aircraft costs three to six soldiers, so by
 	* count its share only climbs with more of them on order, and a barracks that trained one soldier at
 	* a time could not field a horde. */
-static const Int KIND_FAVOURED_DEPTH[ AISKILL_COUNT ] = { 1, 3, 3 };
-static const Int INFANTRY_FAVOURED_DEPTH[ AISKILL_COUNT ] = { 2, 3, 4 };
+static const AIRungInt KIND_FAVOURED_DEPTH = { { 1, 3, 3 }, AIKNOB_OPEN };
+static const AIRungInt INFANTRY_FAVOURED_DEPTH = { { 2, 3, 4 }, AIKNOB_OPEN };
 /** What a kind AI queues on top while its bank is past PERSONA_SKIP_BANK. */
 static const Int RICH_FAVOURED_DEPTH = 2;
 
@@ -11370,7 +13462,7 @@ void AIPlayer::trainFavoured( void )
 	const Bool raider = m_persona == AIPERSONA_RAIDER;
 	const Bool sneaky = m_persona == AIPERSONA_SNEAKY;
 	const Bool ofItsKind = m_persona == AIPERSONA_AIR || m_persona == AIPERSONA_INFANTRY || m_persona == AIPERSONA_ARMOR || sneaky;
-	if( raider ? TheGameLogic->getFrame() < (UnsignedInt)( ( RAID_START_SECONDS[ m_skillLevel ] - 60 ) * LOGICFRAMES_PER_GAME_SECOND )
+	if( raider ? TheGameLogic->getFrame() < (UnsignedInt)( max( 0, aiRatingLerp( m_rating, RAID_START_SECONDS ) - 60 ) * LOGICFRAMES_PER_GAME_SECOND )
 						 : !ofItsKind && !readyToPush() )
 		return;
 	const AIPersonaWeights taste = personaTaste();
@@ -11392,10 +13484,10 @@ void AIPlayer::trainFavoured( void )
 			continue;
 		++ofKind;
 		ProductionUpdateInterface *pu = (*f)->getProductionUpdateInterface();
-		const Int *depth = m_persona == AIPERSONA_INFANTRY ? INFANTRY_FAVOURED_DEPTH : ofItsKind ? KIND_FAVOURED_DEPTH : PERSONA_FAVOURED_DEPTH;
+		const AIRungInt &depth = m_persona == AIPERSONA_INFANTRY ? INFANTRY_FAVOURED_DEPTH : ofItsKind ? KIND_FAVOURED_DEPTH : PERSONA_FAVOURED_DEPTH;
 		// a bank past the skip line queues deeper: the money is there and the queue was the limit
-		const Int rich = ofItsKind && (Int)m_player->getMoney()->countMoney() > PERSONA_SKIP_BANK[ m_skillLevel ] ? RICH_FAVOURED_DEPTH : 0;
-		if( (Int)pu->getProductionCount() >= depth[ m_skillLevel ] + rich )
+		const Int rich = ofItsKind && (Int)m_player->getMoney()->countMoney() > aiRatingLerp( m_rating, PERSONA_SKIP_BANK ) ? RICH_FAVOURED_DEPTH : 0;
+		if( (Int)pu->getProductionCount() >= aiRatingLerp( m_rating, depth ) + rich )
 			continue;
 		// a GLA Air AI's rockets and anti-air, the cheap and the dear ones by turns; a Sneaky AI's whatever
 		// goes invisible there, and the counter's pick once that runs out (one Jarmen Kell).  An Infantry
@@ -11415,7 +13507,7 @@ void AIPlayer::trainFavoured( void )
 		{
 			TemplateCount owned = { unit, 0 };
 			m_player->iterateObjects( countOfTemplate, &owned );
-			if( owned.count >= 2 * RAID_PARTY[ m_skillLevel ] )
+			if( owned.count >= 2 * aiRatingLerp( m_rating, RAID_PARTY ) )
 				continue;
 		}
 		if( !buyUnit( pu, unit, AIBUY_ARMY ) )
@@ -11425,13 +13517,13 @@ void AIPlayer::trainFavoured( void )
 	}
 	// one airfield with room in its queue still trains one unit at a time: the next goes up whatever the
 	// queues, one at a time (queueExtraFactory), with one Air AI's second airfield at 10.6 minutes otherwise
-	if( ofKind >= PERSONA_FAVOURED_FACTORIES[ m_skillLevel ] || !m_player->getCanBuildBase() || !m_baseCenterSet )
+	if( ofKind >= aiRatingLerp( m_rating, PERSONA_FAVOURED_FACTORIES ) || !m_player->getCanBuildBase() || !m_baseCenterSet )
 		return;
 	Object *dozer = NULL;
 	m_player->iterateObjects( findAnyDozer, &dozer );
 	if( dozer && queueExtraFactory( dozer, kind ) )
 		DEBUG_LOG(("AI PERSONA frame %d player %d puts up favoured factory %d of %d, %d in the bank\n", TheGameLogic->getFrame(),
-			m_player->getPlayerIndex(), ofKind + 1, PERSONA_FAVOURED_FACTORIES[ m_skillLevel ], m_player->getMoney()->countMoney()));
+			m_player->getPlayerIndex(), ofKind + 1, aiRatingLerp( m_rating, PERSONA_FAVOURED_FACTORIES ), m_player->getMoney()->countMoney()));
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -11460,11 +13552,11 @@ static const Real DOCTRINE_VETERANCY_EDGE = 0.2f;
 /** By rung: how deep a factory's queue of signature units goes (one more past the bank target), how many
 	* factories of the signature's kind stand without waiting for a backlog, and how many while the bank is
 	* over its target and every one is queued that deep or refuses for want of room, an airfield's parking. */
-static const Int DOCTRINE_DEPTH[ AISKILL_COUNT ] = { 1, 2, 2 };
-static const Int DOCTRINE_FACTORIES[ AISKILL_COUNT ] = { 1, 2, 2 };
-static const Int DOCTRINE_FACTORIES_MAX[ AISKILL_COUNT ] = { 2, 3, 5 };
+static const AIRungInt DOCTRINE_DEPTH = { { 1, 2, 2 }, AIKNOB_OPEN };
+static const AIRungInt DOCTRINE_FACTORIES = { { 1, 2, 2 }, AIKNOB_OPEN };
+static const AIRungInt DOCTRINE_FACTORIES_MAX = { { 2, 3, 5 }, AIKNOB_OPEN };
 /** How many more deep a factory queues signature units past the bank target, at most. */
-static const Int DOCTRINE_RICH_DEPTH[ AISKILL_COUNT ] = { 1, 2, 4 };
+static const AIRungInt DOCTRINE_RICH_DEPTH = { { 1, 2, 4 }, AIKNOB_OPEN };
 
 /** The kind a unit is counted in, as PRODUCTION_KIND: vehicles 0, infantry 1, aircraft 2; -1 for none. */
 static Int doctrineKindOf( const ThingTemplate *tmpl )
@@ -11665,12 +13757,12 @@ Real AIPlayer::doctrineTeamShare( const TeamPrototype *proto, const std::vector<
 }
 
 /** The matchup a signature aircraft has to clear against the remembered army, over DOCTRINE_COUNTER_FLOOR. */
-static const Real DOCTRINE_AIR_FLOOR[ AISKILL_COUNT ] = { 0.35f, 0.4f, 0.45f };
+static const AIRungReal DOCTRINE_AIR_FLOOR = { { 0.35f, 0.4f, 0.45f }, AIKNOB_SHARE };
 /** Anti-air strong enough that no signature aircraft is favoured at all: this many known enemy guns that
 	* can aim at an aircraft, and this share of all the known guns.  The army ledger holds no buildings, so a
 	* ring of Stinger Sites never lowered a jet's matchup. */
-static const Int DOCTRINE_AIR_GUNS[ AISKILL_COUNT ] = { 6, 4, 3 };
-static const Real DOCTRINE_AIR_GUN_SHARE[ AISKILL_COUNT ] = { 0.5f, 0.4f, 0.3f };
+static const AIRungInt DOCTRINE_AIR_GUNS = { { 6, 4, 3 }, AIKNOB_OPEN };
+static const AIRungReal DOCTRINE_AIR_GUN_SHARE = { { 0.5f, 0.4f, 0.3f }, AIKNOB_SHARE };
 /** A floor no matchup reaches (aiMatchupScore is 0 to 1). */
 static const Real DOCTRINE_AIR_SHUT = 2.0f;
 
@@ -11682,9 +13774,9 @@ Real AIPlayer::doctrineAirFloor( void ) const
 	for( size_t g = 0; g < guns.size(); ++g )
 		if( guns[ g ].m_airReach > 0.0f )
 			++antiAir;
-	const Bool strong = antiAir >= DOCTRINE_AIR_GUNS[ m_skillLevel ] &&
-		INT_TO_REAL( antiAir ) >= DOCTRINE_AIR_GUN_SHARE[ m_skillLevel ] * INT_TO_REAL( (Int)guns.size() );
-	return strong ? DOCTRINE_AIR_SHUT : DOCTRINE_AIR_FLOOR[ m_skillLevel ];
+	const Bool strong = antiAir >= aiRatingLerp( m_rating, DOCTRINE_AIR_GUNS ) &&
+		INT_TO_REAL( antiAir ) >= aiRatingLerp( m_rating, DOCTRINE_AIR_GUN_SHARE ) * INT_TO_REAL( (Int)guns.size() );
+	return strong ? DOCTRINE_AIR_SHUT : aiRatingLerp( m_rating, DOCTRINE_AIR_FLOOR );
 }
 
 /** The best signature unit a factory can train now, NULL for none. */
@@ -11742,9 +13834,9 @@ Int AIPlayer::trainDoctrine( Int budget )
 	const Int bank = (Int)m_player->getMoney()->countMoney();
 	const Int target = bankTarget();
 	const Bool rich = budget >= 0;
-	if( !rich && doctrineShare() >= DOCTRINE_SHARE_TARGET[ m_skillLevel ] )
+	if( !rich && doctrineShare() >= aiRatingLerp( m_rating, DOCTRINE_SHARE_TARGET ) )
 		return budget;
-	const Int depth = DOCTRINE_DEPTH[ m_skillLevel ] + ( rich ? min( DOCTRINE_RICH_DEPTH[ m_skillLevel ], bank / max( target, 1 ) ) : 0 );
+	const Int depth = aiRatingLerp( m_rating, DOCTRINE_DEPTH ) + ( rich ? min( aiRatingLerp( m_rating, DOCTRINE_RICH_DEPTH ), bank / max( target, 1 ) ) : 0 );
 	std::vector<AIVisibleEnemy> army;
 	rememberedArmy( &army );
 	const Real airFloor = doctrineAirFloor();
@@ -11786,8 +13878,8 @@ Int AIPlayer::trainDoctrine( Int budget )
 	const FactoryLoad load = readFactoryLoad( m_player, kind );
 	const Int standing = load.finished + load.constructing;
 	// the first is the plan's
-	if( load.finished == 0 || !( standing < DOCTRINE_FACTORIES[ m_skillLevel ] ||
-			( rich && producers > 0 && full == producers && standing < DOCTRINE_FACTORIES_MAX[ m_skillLevel ] ) ) )
+	if( load.finished == 0 || !( standing < aiRatingLerp( m_rating, DOCTRINE_FACTORIES ) ||
+			( rich && producers > 0 && full == producers && standing < aiRatingLerp( m_rating, DOCTRINE_FACTORIES_MAX ) ) ) )
 		return budget;
 	Object *dozer = NULL;
 	m_player->iterateObjects( findAnyDozer, &dozer );
@@ -11859,7 +13951,7 @@ const ThingTemplate *AIPlayer::pickMassUnit( const std::vector<AIVisibleEnemy> &
 			Real weighed = 0.0f, scored = 0.0f, countered = 0.0f;
 			for( std::vector<AIVisibleEnemy>::const_iterator k = army.begin(); k != army.end(); ++k )
 			{
-				const Real mineFrames = templateFramesToKill( tmpl, k->m_template );
+				const Real mineFrames = templateFramesToKill( tmpl, k->m_template, aiCreditsManual( m_player ) );
 				const Real theirFrames = templateFramesToKill( k->m_template, tmpl );
 				scored += k->m_weight * aiMatchupScore( mineFrames, theirFrames, INT_TO_REAL( cost ), k->m_cost );
 				weighed += k->m_weight;
@@ -11932,7 +14024,7 @@ void AIPlayer::doMass( void )
 		const Real cost = INT_TO_REAL( m_massTemplate->calcCostToBuild( m_player ) );
 		Real countered = 0.0f;
 		for( std::vector<AIVisibleEnemy>::const_iterator k = army.begin(); k != army.end(); ++k )
-			if( aiMatchupScore( templateFramesToKill( k->m_template, m_massTemplate ), templateFramesToKill( m_massTemplate, k->m_template ),
+			if( aiMatchupScore( templateFramesToKill( k->m_template, m_massTemplate ), templateFramesToKill( m_massTemplate, k->m_template, aiCreditsManual( m_player ) ),
 						k->m_cost, cost ) >= MASS_COUNTERED )
 				countered += k->m_weight;
 		if( countered >= MASS_DROP_SHARE * armyPower )
@@ -12042,7 +14134,8 @@ void AIPlayer::doMass( void )
 		fist->getCenter( &center );
 		DEBUG_LOG(("AI MASS frame %d player %d sends the fist of '%s', %.0f power of %.0f wanted after %d s, with %d parked teams\n", now,
 			m_player->getPlayerIndex(), m_massTemplate->getName().str(), power, target, held / LOGICFRAMES_PER_GAME_SECOND, teams));
-		sendWave( fist, chooseApproachLabel( &center, AsciiString( "Center" ), pathSuffix ), pathSuffix, teams, total, 0, "fist" );
+		const AIThreatMix fistMix = groupMix( fist );
+		sendWave( fist, chooseApproachLabel( &center, AsciiString( "Center" ), pathSuffix, &fistMix ), pathSuffix, teams, total, 0, "fist" );
 		return;
 	}
 
@@ -12209,6 +14302,9 @@ Bool AIPlayer::holdTeamForWave( Team *team, const AsciiString &approach, Int pat
 	const TeamTemplateInfo *info = team->getPrototype()->getTemplateInfo();
 	if( info->m_isBaseDefense || info->m_isPerimeterDefense )
 		return FALSE;
+	// a team the general leaves to its script (AIIdentity::keepsScript)
+	if( identityOn() && m_identity->keepsScript( team ) )
+		return FALSE;
 	const Bool underAttack = isBaseUnderAttack();
 
 	Int freeSlot = -1;
@@ -12225,13 +14321,25 @@ Bool AIPlayer::holdTeamForWave( Team *team, const AsciiString &approach, Int pat
 			return TRUE;		// already parked; the script asking again changes nothing
 		anyParked = TRUE;
 	}
-	// a wave on its own waits for nobody, and a rung that does not mass sends what is worth sending
-	if( !underAttack && waveGoes( waitingPower( team, NULL ), 0 ) )
+	// a wave on its own waits for nobody, and a rung that does not mass sends what is worth sending, unless the
+	// guns it knows on the road would eat it: then it parks and waits for the rest
+	const Real teamPower = waitingPower( team, NULL );
+	if( !underAttack && waveGoes( teamPower, 0 ) && attackBeatsGuns( teamPower, "team" ) )
 		return refuseHold( team, holdsTeamsForWaves() ? "alone" : "press", logRefusal );
 	if( freeSlot < 0 )
 	{
 		if( !readyToPush() )
 			return TRUE;		// the opening keeps it at home, parked or not
+		// the guns that hold the full staging point back keep this one at home beside it
+		Real parked = teamPower;
+		for( Int i = 0; i < MAX_HELD_TEAMS; ++i )
+		{
+			Team *held = m_heldUsed[ i ] ? TheTeamFactory->findTeamByID( m_heldTeam[ i ] ) : NULL;
+			if( held )
+				parked += waitingPower( held, NULL );
+		}
+		if( !attackBeatsGuns( parked, "full staging point" ) )
+			return TRUE;
 		return refuseHold( team, "full", logRefusal );		// the staging point is full, so this one goes as the script said
 	}
 
@@ -12277,10 +14385,14 @@ Bool AIPlayer::holdTeamForWave( Team *team, const AsciiString &approach, Int pat
 	}
 	// the map chooses the ground: never a spot a gun it knows of already covers
 	ensureInfluence();
-	if( m_influence.enemyAt( staging.x, staging.y ) > 0.0f )
+	const AIThreatMix waiting = teamMix( team );
+	// ... except, with the map layers, ground a known gun reaches that our own guns there outweigh: the front line,
+	// which is where the wave is meant to gather
+	if( m_influence.enemyAt( staging.x, staging.y, waiting ) > 0.0f &&
+			!(layersHere() && hasTacticalMap() && m_influence.heldAt( staging.x, staging.y, friendReadMix(), waiting )) )
 	{
 		const Coord3D wanted = staging;
-		if( !quietGround( &wanted, NULL, &staging ) )
+		if( !quietGround( &wanted, NULL, &staging, waiting ) )
 			staging = wanted;
 	}
 	AIGroup *group = TheAI->createGroup();
@@ -12337,6 +14449,7 @@ struct KnownArmy
 	Int buildings;		///< his buildings the observer knows of, and the sum of where they stand
 	Real buildingsX;
 	Real buildingsY;
+	Real defences;		///< the guns of his buildings the observer knows of, fixedGunPower's; not counted for observer -1
 };
 
 static void addKnownArmy( Object *obj, void *userData )
@@ -12351,6 +14464,11 @@ static void addKnownArmy( Object *obj, void *userData )
 		++army->buildings;
 		army->buildingsX += obj->getPosition()->x;
 		army->buildingsY += obj->getPosition()->y;
+		if( army->observer >= 0 && !obj->isKindOf( KINDOF_FS_SUPERWEAPON ) )
+		{
+			Real reach = 0.0f;
+			army->defences += fixedGunPower( obj, &reach );
+		}
 	}
 	else if( !obj->isKindOf( KINDOF_MONEY_HACKER ) )
 		army->power += aiCombatPower( obj );
@@ -12361,7 +14479,7 @@ static void addKnownArmy( Object *obj, void *userData )
 static const Real KNOWN_ARMY_KEPT = 0.9f;
 static const Real UNSEEN_ARMY_GROWS = 0.02f;
 /** How much of an ally's army, or an enemy ally's, this AI counts on when it rates its chance, by rung. */
-static const Real ALLY_ARMY_SHARE[ AISKILL_COUNT ] = { 0.5f, 0.75f, 1.0f };
+static const AIRungReal ALLY_ARMY_SHARE = { { 0.5f, 0.75f, 1.0f }, AIKNOB_SHARE };
 
 /** How often the guards at home are sent hunting once the enemy is finished.  Not every wave tick: a
 	* guard whose script puts it straight back on guard would be sent again every two seconds. */
@@ -12369,6 +14487,12 @@ static const Real ALLY_ARMY_SHARE[ AISKILL_COUNT ] = { 0.5f, 0.75f, 1.0f };
 
 /** As far as AIHuntState looks for a victim. */
 static const Real HUNT_REACH = 9999.9f;
+/** ... and how near a hunter its company stands (sendIdleUnitsHunting). */
+static const Real HUNT_COMPANY_RADIUS = 350.0f;
+/** A soldier out on the map that can take buildings takes the best one in this reach before it hunts or
+	* walks home (aiCaptureNearby). */
+static const Real IDLE_CAPTURE_REACH = 600.0f;
+static Bool aiCaptureNearby( const Player *player, Object *walker );
 
 /** The rungs that park attack teams, and when.  Hard does until it is ahead.  Medium sends each team
 	* as it forms, as it always did, except into an enemy that outmatches it; it knows when to leave a
@@ -12404,13 +14528,154 @@ Bool AIPlayer::waveGoes( Real power, UnsignedInt heldFrames )
 
 Real AIPlayer::wavePower( void ) const
 {
-	return m_persona == AIPERSONA_NORMAL ? WAVE_POWER : WAVE_POWER * personaWeights().m_wavePower;
+	const Real shared = m_persona == AIPERSONA_NORMAL ? WAVE_POWER : WAVE_POWER * personaWeights().m_wavePower;
+	return identityOn() ? m_identity->wavePower( shared ) : shared;
 }
 
 UnsignedInt AIPlayer::waveMaxHoldFrames( void ) const
 {
-	return m_persona == AIPERSONA_NORMAL ? WAVE_MAX_HOLD_FRAMES
+	const UnsignedInt shared = m_persona == AIPERSONA_NORMAL ? WAVE_MAX_HOLD_FRAMES
 																			 : (UnsignedInt)( INT_TO_REAL( WAVE_MAX_HOLD_FRAMES ) * personaWeights().m_waveHold );
+	return identityOn() ? m_identity->waveMaxHoldFrames( shared ) : shared;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** The owner watched humans build forty defences, mass behind them and wipe the computers out late in the
+	* match, and the computers feed them one wave at a time on the way: a wave released at its size, whatever
+	* stood on its road, and once ahead every team as it formed.  So an attack is weighed against what it will
+	* meet before it goes.  What it has to be worth, as a multiple of the guns it knows on the quietest road to
+	* the enemy's base and round its middle plus what it has lost on that road (guardedRoad): Easy does not
+	* weigh it, Medium wants to match it and Hard to beat it by half.  A defence's build cost buys more fight
+	* than a tank's, so even odds are not a fair fight. */
+static const AIRungReal WAVE_GUN_ODDS = { { 0.0f, 1.0f, 1.5f }, AIKNOB_GATED };
+/** The longest the guns hold attacks back.  Past it the next attack goes whatever it meets, and the clock
+	* starts again after it: a turtle that keeps building is still attacked every few minutes, by the
+	* biggest army that could be gathered meanwhile. */
+#define GUN_HOLD_MAX_FRAMES ((UnsignedInt)(180 * LOGICFRAMES_PER_GAME_SECOND))
+/** ... by rating since 2026-11-23, in game seconds: the hold counts the AI's own losses on the road, and an Elo
+	* 4200 seat that lost a wave sat out the whole three minutes with most of its army at home.  Easy holds
+	* nothing (WAVE_GUN_ODDS); every rung from Medium up waits less than the old 180, the higher the less.
+	* -aiknobsoff pressure keeps GUN_HOLD_MAX_FRAMES. */
+static const AIRungInt GUN_HOLD_SECONDS = { { 180, 170, 160 }, AIKNOB_OPEN };
+/** A defence this far past its reach from the middle of the enemy's base is one an attack on it meets. */
+static const Real WAVE_AIM_REACH = 300.0f;
+/** How much of the enemy's known defences count in the pressure (updatePressure), beside his army.  They do
+	* not walk out of his base, so not all of them; without them a base of forty guns and no army read as a
+	* beaten enemy, and every rung pressed it with whatever had formed. */
+static const AIRungReal DEFENCE_PRESSURE_SHARE = { { 0.0f, 0.35f, 0.5f }, AIKNOB_SHARE };
+
+Real AIPlayer::gunOdds( void ) const
+{
+	return killZonesHere() ? aiRatingLerp( m_rating, WAVE_GUN_ODDS ) : 0.0f;
+}
+
+void AIPlayer::recordLoss( const Object *obj )
+{
+	// a fight in the base is a fight the base cannot walk away from, and an aircraft dies to anti-air no road
+	// shows.  The base itself and not the two radii the home guard answers to: on a small map those reach a
+	// turtle's Fire Base, and a Hard GLA lost 165 units to it, 554 from home, with nothing marked
+	const Coord3D *at = obj->getPosition();
+	if( !runsOwnAI() || !m_baseCenterSet || obj->isKindOf( KINDOF_STRUCTURE ) || obj->isKindOf( KINDOF_AIRCRAFT ) ||
+			obj->isKindOf( KINDOF_PROJECTILE ) || sqr( at->x - m_baseCenter.x ) + sqr( at->y - m_baseCenter.y ) <= sqr( m_baseRadius ) )
+		return;
+	const Real power = aiCombatPower( obj );
+	if( power <= 0.0f )
+		return;
+	if( !m_lossMap.isSized() )
+	{
+		Region3D extent;
+		TheTerrainLogic->getExtent( &extent );
+		m_lossMap.reset( extent.lo.x, extent.lo.y, extent.hi.x - extent.lo.x, extent.hi.y - extent.lo.y, INFLUENCE_CELL_SIZE );
+	}
+	m_lossMap.add( at->x, at->y, power );
+	DEBUG_LOG(("AI KILLZONE frame %d player %d lost '%s' worth %.0f at (%.0f,%.0f), %.0f lost round it\n", TheGameLogic->getFrame(),
+		m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), power, at->x, at->y, m_lossMap.lossAround( at->x, at->y, LOSS_READ_RADIUS )));
+}
+
+/** The known defences whose guns reach any of the count spots, or within aimReach of the aim, each once. */
+static Real gunsMet( const std::vector<KnownDefence> &defences, const Real *xs, const Real *ys, Int count, Real aimX, Real aimY, Real aimReach )
+{
+	Real guns = 0.0f;
+	for( size_t d = 0; d < defences.size(); ++d )
+	{
+		const Coord3D *at = defences[ d ].m_object->getPosition();
+		Bool meets = sqr( at->x - aimX ) + sqr( at->y - aimY ) <= sqr( defences[ d ].m_reach + aimReach );
+		const Real reachSqr = sqr( defences[ d ].m_reach + DEFENCE_FIGHT_SLACK );
+		for( Int p = 0; !meets && p < count; ++p )
+			meets = sqr( at->x - xs[ p ] ) + sqr( at->y - ys[ p ] ) <= reachSqr;
+		if( meets )
+			guns += defences[ d ].m_power;
+	}
+	return guns;
+}
+
+Real AIPlayer::guardedRoad( void )
+{
+	Player *enemy = getAiEnemy();
+	if( enemy == NULL || !m_baseCenterSet )
+		return 0.0f;
+	std::vector<KnownDefence> defences;
+	collectKnownDefences( m_player, &defences );
+	Region2D bounds;
+	getPlayerStructureBounds( &bounds, enemy->getPlayerIndex(), FALSE, m_player->getPlayerIndex() );
+	const Real aimX = bounds.lo.x + bounds.width() / 2;
+	const Real aimY = bounds.lo.y + bounds.height() / 2;
+	const Real lossWeight = killZoneWeight();
+
+	const Int LANE_COUNT = 3;
+	static const char *LANES[ LANE_COUNT ] = { SKIRMISH_CENTER, SKIRMISH_FLANK, SKIRMISH_BACKDOOR };
+	const Int pathSuffix = enemy->getMpStartIndex() + 1;
+	std::vector<Real> xs, ys;
+	std::vector<Int> scratch;
+	Real quietest = -1.0f;
+	for( Int lane = 0; lane <= LANE_COUNT; ++lane )
+	{
+		// the last pass is the aim alone, for a map with none of the three roads
+		Waypoint *way = NULL;
+		if( lane < LANE_COUNT )
+		{
+			AsciiString label;
+			label.format( "%s%d", LANES[ lane ], pathSuffix );
+			way = TheTerrainLogic->getClosestWaypointOnPath( &m_baseCenter, label );
+			if( way == NULL )
+				continue;
+		}
+		else if( quietest >= 0.0f )
+			break;
+		xs.clear();
+		ys.clear();
+		roadPoints( way, &xs, &ys );
+		const Int road = (Int)xs.size();
+		xs.push_back( aimX );
+		ys.push_back( aimY );
+		Real guarded = gunsMet( defences, &xs[ 0 ], &ys[ 0 ], road, aimX, aimY, WAVE_AIM_REACH );
+		if( lossWeight > 0.0f )
+			guarded += lossWeight * m_lossMap.lossAround( &xs[ 0 ], &ys[ 0 ], (Int)xs.size(), LOSS_READ_RADIUS, scratch );
+		if( quietest < 0.0f || guarded < quietest )
+			quietest = guarded;
+	}
+	return quietest < 0.0f ? 0.0f : quietest;
+}
+
+Bool AIPlayer::attackBeatsGuns( Real power, const char *what )
+{
+	const Real odds = gunOdds();
+	if( odds <= 0.0f || rushPending() || power <= 0.0f )
+		return TRUE;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const UnsignedInt holdMax = pressureHere() ? (UnsignedInt)( aiRatingLerp( m_rating, GUN_HOLD_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ) : GUN_HOLD_MAX_FRAMES;
+	if( m_gunHoldSince != 0 && now - m_gunHoldSince >= holdMax )
+		return TRUE;
+	const Real guarded = guardedRoad();
+	if( power >= odds * guarded )
+		return TRUE;
+	if( m_gunHoldSince == 0 )
+	{
+		m_gunHoldSince = now;
+		DEBUG_LOG(("AI GUNS frame %d player %d holds its %s of %.0f power: %.0f of known guns and losses on the quietest road, odds %.2f\n",
+			now, m_player->getPlayerIndex(), what, power, guarded, odds));
+	}
+	return FALSE;
 }
 
 /** Who the last push takes out of a team the scripts keep at home.  The workers, the hackers, the
@@ -12432,7 +14697,7 @@ Bool AIPlayer::leavesToFinish( const Object *obj ) const
 	for( Int slot = 0; slot < MAX_PERSONA_RAIDERS; ++slot )
 		if( m_raider[ slot ] == id )
 			return FALSE;		// a Raider's raider goes raiding, and nowhere else
-	return id != m_capturerID && id != m_ferryID && id != m_hijackerID && !isDutyHelix( obj ) && !isDutyAmbulance( obj );
+	return !isCapturer( id ) && id != m_ferryID && id != m_hijackerID && !isDutyHelix( obj ) && !isDutyAmbulance( obj );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -12512,7 +14777,7 @@ void AIPlayer::updatePressure( void )
 			if( !(*o)->isKindOf( KINDOF_STRUCTURE ) && !(*o)->isKindOf( KINDOF_MONEY_HACKER ) && !(*o)->isKindOf( KINDOF_PROJECTILE ) )
 				addToArmy( &myArmy, *o );
 		rememberedArmy( &theirArmy );
-		myPower *= (Real)sqrt( armyAdvantage( myArmy, theirArmy ) );
+		myPower *= (Real)sqrt( armyAdvantage( myArmy, theirArmy, aiCreditsManual( m_player ) ) );
 	}
 	KnownArmy allies = { -1, 0.0f, 0, 0.0f, 0.0f };
 	Int enemyAllies = 0;
@@ -12528,7 +14793,9 @@ void AIPlayer::updatePressure( void )
 				other->hasAnyUnits() && other->hasAnyBuildFacility() )
 			++enemyAllies;
 	}
-	const Real chance = aiSideWinChance( myPower, allies.power, m_knownEnemyPower, enemyAllies, ALLY_ARMY_SHARE[ m_skillLevel ] );
+	// his guns, a share of them: a turtle behind forty defences is not a beaten enemy
+	const Real guns = killZonesHere() ? aiRatingLerp( m_rating, DEFENCE_PRESSURE_SHARE ) * his.defences : 0.0f;
+	const Real chance = aiSideWinChance( myPower, allies.power, m_knownEnemyPower + guns, enemyAllies, aiRatingLerp( m_rating, ALLY_ARMY_SHARE ) );
 	AIPressure level = aiPressureLevel( chance, baseInSight, m_pressure );
 
 	// the guards stay while anybody else is still in the game to walk into the base they left
@@ -12545,12 +14812,15 @@ void AIPlayer::updatePressure( void )
 	if( level == m_pressure )
 		return;
 	static const char *const names[ AIPRESSURE_COUNT ] = { "defend", "normal", "press", "finish" };
-	DEBUG_LOG(("AI PRESSURE frame %d player %d chance %.2f level %s, %.0f power (%.0f by the units) and %.0f allied against %.0f believed and %d allies\n", TheGameLogic->getFrame(),
-		me, chance, names[ level ], mine.power, myPower, allies.power, m_knownEnemyPower, enemyAllies));
+	DEBUG_LOG(("AI PRESSURE frame %d player %d chance %.2f level %s, %.0f power (%.0f by the units) and %.0f allied against %.0f believed, %.0f of guns counted and %d allies\n", TheGameLogic->getFrame(),
+		me, chance, names[ level ], mine.power, myPower, allies.power, m_knownEnemyPower, guns, enemyAllies));
 	m_pressure = level;
 }
 
 //----------------------------------------------------------------------------------------------------------
+/** The share of a wave a seat's parked teams have to be worth to go with an ally's wave. */
+static const Real ALLY_WAVE_SHARE = 0.5f;
+
 /** Send the parked teams once they add up to a wave or have waited long enough.  They go as one group
 	* down one approach at the pace of the slowest, so what gathered together arrives together. */
 //----------------------------------------------------------------------------------------------------------
@@ -12559,23 +14829,32 @@ void AIPlayer::doWaves( void )
 	if( (TheGameLogic->getFrame() + computeUpdatePhase( m_player->getPlayerIndex(), WAVE_CHECK_RATE )) % WAVE_CHECK_RATE != 0 )
 		return;
 
+	m_lossMap.fade( LOSS_KEPT, LOSS_LEAST );
+	logHomeTally();
 	updatePressure();
 	defendHome();
 	notePersonaProgress();
 	postTeamRequests();
+	if( teamPlayHere() )
+		readHumanAllyAttacks();		// a person's attack is a call too, read off his army
 	if( m_persona != AIPERSONA_NORMAL )
 		answerTeamRequests();
-	if( m_persona == AIPERSONA_SUPPORTER )
+	if( m_persona == AIPERSONA_SUPPORTER || ( m_persona == AIPERSONA_NORMAL && teamPlayHere() ) )
 		defendAlly();
-	if( m_persona == AIPERSONA_RAIDER )
-		doPersonaRaids();
+	if( raidPartySize() >= 2 )
+		doPersonaRaids();		// the Raider's own, and every other personality's smaller ones (harass)
+	if( runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_GARRISON ) != 0 ) )
+		clearGarrisons();
 	// and an Air, Infantry or Armor AI on every rung: what trainFavoured trains stands on no team, it skips
 	// the scripts' teams short of its kind, and a Hard Infantry USA sent no wave the whole match
-	if( runsOwnAI() && ( isKindPersona() ||
-			( ( m_persona == AIPERSONA_ATTACKER || m_persona == AIPERSONA_RUSHER ) && !getSkillProfile()->m_massBeforeAttacking ) ) )
+	const Bool sorties = runsOwnAI() && ( isKindPersona() ||
+		( ( m_persona == AIPERSONA_ATTACKER || m_persona == AIPERSONA_RUSHER ) && !getSkillProfile()->m_massBeforeAttacking ) );
+	if( sorties )
 		personaSortie();
+	doFlankMarches();		// before the hunt and the call-up take a marcher idle at a turn point
 	sendIdleAttackTeams();
 	sendIdleUnitsHunting();
+	sendSpareGuards();
 	keepSiegeBehind();
 
 	Real power = 0.0f;
@@ -12600,21 +14879,73 @@ void AIPlayer::doWaves( void )
 	evacuateBuildings();
 	garrisonBuildings();		// after the gunships: the wave's riders first, the home guard's leftovers into buildings
 	if( first < 0 )
-		return;
-	// no wave walks out of a base that is being hit
-	if( isBaseUnderAttack() )
 	{
-		DEBUG_LOG(("AI WAVE frame %d player %d keeps %d teams at home, the base is under attack\n", TheGameLogic->getFrame(),
-			m_player->getPlayerIndex(), teams));
+		// nothing waiting for the guns any more: a team formed later starts their clock afresh, and does not
+		// walk into them alone on a clock its dead predecessors ran out.  A sortie keeps its own
+		if( !sorties )
+			m_gunHoldSince = 0;
 		return;
 	}
+	// no wave walks out of a base that is being hit, unless what stays behind outweighs the intruders by the
+	// odds defendHome sends at them (DEFEND_ODDS).  Held whenever any known shooter stood at home, a 4200 GLA on
+	// a small map with China's base beside it kept every wave home for the whole match: 463 holds, 0 waves,
+	// 12,150 of army at home against intruders worth 300 to 3,600, and 312,429 in the bank at the frame limit.
+	// A push outweighs what stays, so it still meets the whole home force
+	const Bool baseHit = isBaseUnderAttack();
+	if( baseHit )
+	{
+		Real intruderWorth = 0.0f;
+		Real staying = 0.0f;
+		const Bool asBefore = !runsOwnAI() || (TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) ||
+			(TheDirectStrikeDirector != NULL && TheDirectStrikeDirector->isActive());
+		if( !asBefore )
+		{
+			Int intruders = 0;
+			std::vector<AIVisibleEnemy> army;
+			homeIntruder( &intruders, &army );
+			for( std::vector<AIVisibleEnemy>::const_iterator k = army.begin(); k != army.end(); ++k )
+				intruderWorth += k->m_weight;
+			std::vector<Object *> owned;
+			m_player->iterateObjects( collectOwned, &owned );
+			for( std::vector<Object *>::const_iterator o = owned.begin(); o != owned.end(); ++o )
+				if( !(*o)->isEffectivelyDead() && !(*o)->isKindOf( KINDOF_STRUCTURE ) && isAtHome( (*o)->getPosition() ) && leavesToFinish( *o ) )
+					staying += aiCombatPower( *o );
+			staying -= power;		// the held teams stand at home and are what would leave
+		}
+		if( asBefore || staying < aiRatingLerp( m_rating, DEFEND_ODDS ) * intruderWorth )
+		{
+			DEBUG_LOG(("AI WAVE frame %d player %d keeps %d teams at home, the base is under attack\n", TheGameLogic->getFrame(),
+				m_player->getPlayerIndex(), teams));
+			return;
+		}
+		DEBUG_LOG(("AI WAVE frame %d player %d lets %d teams go though the base is hit: %.0f stays against intruders worth %.0f\n",
+			TheGameLogic->getFrame(), m_player->getPlayerIndex(), teams, staying, intruderWorth));
+	}
 	const UnsignedInt heldFrames = TheGameLogic->getFrame() - m_heldSince;
+	// ... and not into guns it does not beat: it waits and grows, a full staging point too, up to GUN_HOLD_MAX_FRAMES.
+	// What idles at home past the rung's share goes with it and counts towards the odds: an Elo 4200 seat held a
+	// staging point of 12,462 at the guns for minutes with 56,312 of its 83,812 standing at home.  While the base
+	// is hit the spares count towards the wave's size as well: sendSpareGuards waits for the fight to end, and the
+	// teams defendHome leaves alone are thin
+	std::vector<Object *> spares;
+	Real spareShare, spareIdle, spareArmy;
+	const Real sparePower = collectSpareGuards( &spares, &spareShare, &spareIdle, &spareArmy );
 	// a full staging point goes whatever it adds up to: sixteen GLA teams of one man each are 3,200, and
 	// every team formed behind them would leave alone
 	// and a rung that does not mass lets go the moment what is parked is worth sending
-	if( teams < MAX_HELD_TEAMS ? !waveGoes( power, heldFrames ) : !readyToPush() )
+	// an ally's wave that went since the last look takes along what is parked here once it is worth half a wave, so
+	// two allied computers hit together and not one after the other (teamPlayHere; the window is one look long, so
+	// it is read once).  acquireEnemy already turns this seat on his target
+	const AITeamRequest *allyWave = ( m_persona == AIPERSONA_NORMAL && teamPlayHere() ) ? freshRequest( AIREQ_ATTACK, WAVE_CHECK_RATE ) : NULL;
+	const Bool withAlly = allyWave != NULL && !baseHit && power >= ALLY_WAVE_SHARE * wavePower();
+	if( withAlly )
+		DEBUG_LOG(("AI COOP frame %d player %d sends its %d teams (%.0f of a wave of %.0f) with player %d's wave\n", TheGameLogic->getFrame(),
+			m_player->getPlayerIndex(), teams, power, wavePower(), allyWave->from));
+	if( !withAlly && ( teams < MAX_HELD_TEAMS ? !waveGoes( baseHit ? power + sparePower : power, heldFrames ) : !readyToPush() ) )
 		return;
-	const char *cause = !holdsTeamsForWaves() ? "press" : teams >= MAX_HELD_TEAMS ? "full" : power >= wavePower() ? "wave" : "timeout";
+	if( !attackBeatsGuns( power + sparePower, "wave" ) )
+		return;
+	const char *cause = withAlly ? "ally" : !holdsTeamsForWaves() ? "press" : teams >= MAX_HELD_TEAMS ? "full" : power >= wavePower() ? "wave" : "timeout";
 
 	// a gunship still being filled holds the wave a little while its riders walk over or come out of
 	// the barracks.  Without the wait 13 of 15 bunkered Helixes left with nobody aboard: the riders
@@ -12646,6 +14977,13 @@ void AIPlayer::doWaves( void )
 			waitingPower( team, wave );
 	}
 	power += addHomeStrays( wave );
+	for( size_t s = 0; s < spares.size(); ++s )
+	{
+		if( spares[ s ]->getGroup() == wave )
+			continue;		// a stray addHomeStrays took
+		power += aiCombatPower( spares[ s ] );
+		wave->add( spares[ s ] );
+	}
 	// the Rusher's one attack takes every fighter at home, the guard teams' as well: one rush went with
 	// one team of four and 8,275 of army stayed behind
 	if( rushPending() )
@@ -12688,8 +15026,9 @@ void AIPlayer::doWaves( void )
 	Coord3D center;
 	wave->getCenter( &center );
 	// a Sneaky wave takes the back door or the flank, whatever the scripts asked and the guns say
+	const AIThreatMix waveMix = groupMix( wave );
 	const AsciiString approach = m_persona == AIPERSONA_SNEAKY ? sneakyLane( &center, requested, pathSuffix )
-																														 : chooseApproachLabel( &center, requested, pathSuffix );
+																														 : chooseApproachLabel( &center, requested, pathSuffix, &waveMix );
 	if( m_personaWaves == 0 )
 		m_firstWaveFrame = now;
 	++m_personaWaves;
@@ -12708,7 +15047,7 @@ void AIPlayer::doWaves( void )
 		 of the heads.  Too small a wave, or a map with one road, and it all goes together as before. */
 	AsciiString flank;
 	if( power >= FLANK_WAVE_POWER )
-		flank = secondApproachLabel( &center, approach, pathSuffix );
+		flank = secondApproachLabel( &center, approach, pathSuffix, &waveMix );
 	if( !flank.isEmpty() )
 	{
 		AIGroup *flankGroup = TheAI->createGroup();
@@ -12840,6 +15179,28 @@ struct GunshipRider
 	const char *from;		///< "wave", "default" or "team"; a "team" rider sits only with his own team
 };
 
+/** An infantryman with a gun for vehicles, by its damage type: the missile men and the rocket troops, found by
+	* data so Turkiye's and a balance change's come along. */
+static Bool hitsVehicles( const Object *obj )
+{
+	for( Int slot = PRIMARY_WEAPON; slot < WEAPONSLOT_COUNT; ++slot )
+	{
+		const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)slot );
+		if( weapon == NULL || (weapon->getTemplate()->getAntiMask() & WEAPON_ANTI_GROUND) == 0 )
+			continue;
+		const DamageType type = weapon->getDamageType();
+		if( type == DAMAGE_INFANTRY_MISSILE || type == DAMAGE_ARMOR_PIERCING || type == DAMAGE_EXPLOSION || type == DAMAGE_JET_MISSILES )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/** The vehicle-killers first, for the firing seats; a stable sort, so equals keep the order they were found in. */
+static Bool ridesFirst( const GunshipRider &a, const GunshipRider &b )
+{
+	return hitsVehicles( a.obj ) && !hitsVehicles( b.obj );
+}
+
 Bool AIPlayer::loadGunships( void )
 {
 	if( !runsOwnAI() || !m_baseCenterSet )
@@ -12923,6 +15284,9 @@ Bool AIPlayer::loadGunships( void )
 			}
 		}
 	}
+	// the men with a gun for vehicles take the seats first: a Humvee of riflemen kites nothing (-aiknobsoff rockvee)
+	if( rockveeHere() )
+		std::stable_sort( riders.begin(), riders.end(), ridesFirst );
 
 	for( std::vector<GunshipRider>::const_iterator r = riders.begin(); r != riders.end(); ++r )
 	{
@@ -13030,13 +15394,13 @@ static const Real GARRISON_ENEMY_GONE = 500.0f;
 
 /** How far from where he stands a man out in the field goes for a building, by skill.  Easy takes none:
 	* its men stay with their team, as they always did. */
-static const Real GARRISON_FRONT_REACH[] = { 0.0f, 150.0f, 250.0f };
+static const AIRungReal GARRISON_FRONT_REACH = { { 0.0f, 150.0f, 250.0f }, AIKNOB_OPEN };
 /** ... and an Infantry personality's, which fills the houses of a city map from Easy up. */
-static const Real GARRISON_FRONT_REACH_INFANTRY[] = { 150.0f, 300.0f, 450.0f };
+static const AIRungReal GARRISON_FRONT_REACH_INFANTRY = { { 150.0f, 300.0f, 450.0f }, AIKNOB_OPEN };
 
 /** The health share under which our men leave a building before it comes down on them, by skill.  A
 	* civilian building hurts its men when it falls (DamagePercentToUnits).  Easy stays to the end. */
-static const Real GARRISON_LEAVE_HEALTH[] = { 0.0f, 0.25f, 0.4f };
+static const AIRungReal GARRISON_LEAVE_HEALTH = { { 0.0f, 0.25f, 0.4f }, AIKNOB_SHARE };
 
 /** The nearest visible enemy unit within radius of pos that is not a worker, or NULL. */
 static Object *enemyWithin( Player *player, const Coord3D *pos, Real radius )
@@ -13095,7 +15459,7 @@ void AIPlayer::evacuateBuildings( void )
 		const BodyModuleInterface *body = building->getBodyModule();
 		const Real health = body->getHealth() / body->getMaxHealth();
 		const char *why = NULL;
-		if( health < GARRISON_LEAVE_HEALTH[ m_skillLevel ] )
+		if( health < aiRatingLerp( m_rating, GARRISON_LEAVE_HEALTH ) )
 			why = "falling";
 		else if( isMapBuilding( building ) && !enemyWithin( m_player, building->getPosition(), GARRISON_ENEMY_GONE ) )
 			why = "quiet";
@@ -13143,8 +15507,18 @@ Object *aiFindFreeGarrison( Object *unit, const Coord3D *center, Real radius, co
 		if( contain == NULL || std::find( tried.begin(), tried.end(), building->getID() ) != tried.end() )
 			continue;
 		const Bool isBuilding = building->isKindOf( KINDOF_STRUCTURE );
+		// A Chinook landed at a supply dock is working, not waiting for riders, and one hovering idle comes
+		// down for whoever walks up to board (ChinookAIUpdate lands for a rider wanting in), so that one is
+		// offered; every other aircraft in the air still is not.  An idle Chinook used to be passed over for
+		// a Humvee 210 away while it hovered 80 from the man.
+		AIUpdateInterface *carrierAI = isBuilding ? NULL : building->getAI();
+		SupplyTruckAIInterface *hauler = carrierAI ? carrierAI->getSupplyTruckAIInterface() : NULL;
+		if( hauler != NULL && hauler->isCurrentlyFerryingSupplies() )
+			continue;
+		const Bool landsForRiders = hauler != NULL && carrierAI->isIdle() && building->isKindOf( KINDOF_AIRCRAFT );
 		if( isBuilding ? !contain->isGarrisonable() :
-				( transport != NULL || unit->getRelationship( building ) != ALLIES || building->isAirborneTarget() || contain->isRiderChangeContain() ) )
+				( transport != NULL || unit->getRelationship( building ) != ALLIES || ( building->isAirborneTarget() && !landsForRiders ) ||
+					contain->isRiderChangeContain() ) )
 			continue;
 		if( !TheActionManager->canEnterObject( unit, building, CMD_FROM_PLAYER, CHECK_CAPACITY ) )
 			continue;
@@ -13183,7 +15557,7 @@ void AIPlayer::garrisonBuildings( void )
 	m_player->iterateObjects( findFiringBuilding, &seats );
 	const size_t own = seats.size();
 	const Real reach = 2.0f * m_baseRadius;
-	const Real frontReach = m_persona == AIPERSONA_INFANTRY ? GARRISON_FRONT_REACH_INFANTRY[ m_skillLevel ] : GARRISON_FRONT_REACH[ m_skillLevel ];
+	const Real frontReach = m_persona == AIPERSONA_INFANTRY ? aiRatingLerp( m_rating, GARRISON_FRONT_REACH_INFANTRY ) : aiRatingLerp( m_rating, GARRISON_FRONT_REACH );
 	addMapSeats( m_player, &m_baseCenter, reach, &seats );
 
 	const Team *defaultTeam = m_player->getDefaultTeam();
@@ -13237,7 +15611,7 @@ void AIPlayer::garrisonBuildings( void )
 		free.push_back( seats[ s ]->getContain()->getContainMax() - (Int)seats[ s ]->getContain()->getContainCount() -
 			(Int)std::count( goals.begin(), goals.end(), seats[ s ]->getID() ) );
 		// nobody goes into a building evacuateBuildings would take him out of again
-		if( body->getHealth() < body->getMaxHealth() * GARRISON_LEAVE_HEALTH[ m_skillLevel ] )
+		if( body->getHealth() < body->getMaxHealth() * aiRatingLerp( m_rating, GARRISON_LEAVE_HEALTH ) )
 			free.back() = 0;
 		threat.push_back( s < own ? seats[ s ] : enemyWithin( m_player, seats[ s ]->getPosition(), GARRISON_ENEMY_NEAR ) );
 	}
@@ -13320,7 +15694,7 @@ static const ThingTemplate *gunshipRiderTemplate( Object *factory, const ThingTe
 			continue;
 		if( armour == NULL )
 			return tmpl;
-		const Real frames = templateFramesToKill( tmpl, armour );
+		const Real frames = templateFramesToKill( tmpl, armour, aiCreditsManual( factory->getControllingPlayer() ) );
 		if( best == NULL || frames < bestFrames )
 		{
 			best = tmpl;
@@ -13341,7 +15715,7 @@ static const Int MAX_GUNSHIP_RIDERS_ORDERED = 5;
 	* bought riders four times in four Hard matches, and 13 of 15 Helix departures carried nobody. */
 Int AIPlayer::buyGunshipRiders( Int freeSeats )
 {
-	if( freeSeats <= 0 || m_skillLevel == AISKILL_EASY || isBaseUnderAttack() )
+	if( freeSeats <= 0 || !aiRatingReaches( m_rating, AISKILL_MEDIUM ) || isBaseUnderAttack() )
 		return 0;
 
 	// the vehicle most of the enemy's strength is in, when more of it is on wheels and tracks than on foot:
@@ -13458,7 +15832,7 @@ static const ThingTemplate *chinookTemplate( Object *factory, Bool firing )
 	* gatherer counts leave it out. */
 void AIPlayer::buyGunshipChinook( void )
 {
-	if( m_skillLevel == AISKILL_EASY || isBaseUnderAttack() || scoutInQueue() ||
+	if( !aiRatingReaches( m_rating, AISKILL_MEDIUM ) || isBaseUnderAttack() || scoutInQueue() ||
 			(Int)m_player->getMoney()->countMoney() <= getSkillProfile()->m_cashHoardThreshold )
 		return;
 	Int owned = 0;
@@ -13489,6 +15863,8 @@ void AIPlayer::buyGunshipChinook( void )
 }
 
 //----------------------------------------------------------------------------------------------------------
+static const Int WAVE_PATH_MAX_POINTS = 256;	///< a path that links back on itself stops being walked here
+
 void AIPlayer::sendWave( AIGroup *wave, const AsciiString &approach, Int pathSuffix, Int teams, Real power, UnsignedInt heldFrames, const char *cause )
 {
 	Coord3D center;
@@ -13496,6 +15872,31 @@ void AIPlayer::sendWave( AIGroup *wave, const AsciiString &approach, Int pathSuf
 	AsciiString pathLabel;
 	pathLabel.format( "%s%d", approach.str(), pathSuffix );
 	Waypoint *way = TheTerrainLogic->getClosestWaypointOnPath( &center, pathLabel );
+	// an approach that ends at home leads nowhere: on a small map the enemy's start lies inside our own home
+	// ring, and once that base is taken or overrun what is left of the enemy stands elsewhere.  A wave that
+	// walked it went idle at home, was called up again the next wave tick and walked it again; an Insane USA
+	// that had taken a GLA command centre beside its base re-sent the same teams 4,005 times and ran the
+	// match out with 267,000 of army never in a fight.  It hunts instead, which takes it to whatever of the
+	// enemy is nearest, and with nothing it can find it stays where it is without an order
+	if( way && !(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) )
+	{
+		const Waypoint *end = way;
+		for( Int i = 0; i < WAVE_PATH_MAX_POINTS && end->getNumLinks() > 0; ++i )
+			end = end->getLink( 0 );
+		if( isAtHome( end->getLocation() ) )
+		{
+			m_gunHoldSince = 0;		// the teams are let go either way: the next one held starts the guns' clock afresh
+			const VecObjectID &ids = wave->getAllIDs();
+			Object *first = ids.empty() ? NULL : TheGameLogic->findObjectByID( ids.front() );
+			if( first == NULL || first->getAI() == NULL ||
+					TheAI->findClosestEnemy( first, HUNT_REACH, AI::CAN_ATTACK | AI::ANY_WILL_DO, first->getAI()->getAttackInfo() ) == NULL )
+				return;
+			DEBUG_LOG(("AI WAVE frame %d player %d hunts with %d units, %s ends at home\n", TheGameLogic->getFrame(),
+				m_player->getPlayerIndex(), wave->getCount(), pathLabel.str()));
+			wave->groupHunt( CMD_FROM_AI );
+			return;
+		}
+	}
 	// the ranked units pullOutRanked has out of their teams, mending or on the way, against the whole army
 	Int rankedOut = 0;
 	Real rankedOutPower = 0.0f;
@@ -13517,6 +15918,15 @@ void AIPlayer::sendWave( AIGroup *wave, const AsciiString &approach, Int pathSuf
 	}
 	DEBUG_LOG(("AI WAVE frame %d player %d sends %d teams, %d units, %.0f power, after %d s, down %s; %d ranked out mending, %.0f of %.0f army power\n", TheGameLogic->getFrame(),
 		m_player->getPlayerIndex(), teams, wave->getCount(), power, heldFrames / LOGICFRAMES_PER_GAME_SECOND, pathLabel.str(), rankedOut, rankedOutPower, armyPower));
+	if( identityOn() )
+		m_identity->onWaveSent( wave, power );
+	// an attack went: the guns' clock starts again with the next one they hold
+	if( m_gunHoldSince != 0 )
+	{
+		DEBUG_LOG(("AI GUNS frame %d player %d lets %.0f power go after %d s held\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
+			power, (TheGameLogic->getFrame() - m_gunHoldSince) / LOGICFRAMES_PER_GAME_SECOND));
+		m_gunHoldSince = 0;
+	}
 	if( way == NULL )
 		return;
 	std::vector<Object *> units;
@@ -13544,8 +15954,54 @@ void AIPlayer::sendWave( AIGroup *wave, const AsciiString &approach, Int pathSuf
 	}
 	if( m_persona == AIPERSONA_INFANTRY )
 		sendPersonaTransports( wave );
-	wave->groupFollowWaypointPathAsTeam( way, CMD_FROM_AI );
+	// round the guns on the grid when the road runs under them (flankRoute), else down the road
+	std::vector<Coord3D> flank;
+	if( flankRoute( &center, way, &flank ) && !flank.empty() )
+	{
+		// a leg at a time as an attack-move, so the wave fights what it meets on the way (doFlankMarches)
+		FlankMarch march;
+		const VecObjectID &marchers = wave->getAllIDs();
+		march.units.assign( marchers.begin(), marchers.end() );
+		march.legs = flank;
+		march.next = 0;
+		march.since = TheGameLogic->getFrame();
+		m_flankMarches.push_back( march );
+		wave->groupAttackMoveToPosition( &flank[ 0 ], NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+	}
+	else
+		wave->groupFollowWaypointPathAsTeam( way, CMD_FROM_AI );
 	sendWaveThroughTunnels( wave, &center, way );
+
+	/* And what already stands idle at the enemy's door goes in with it, from where it stands.  isAtHome counted
+		 those units as home until it stopped reading a turtle's walls as ours, and the spare guards walked them back
+		 down the road with the next wave; no longer home, nothing called them, and an Elo 4200 Air Force General that
+		 broke its walled-in enemy at minute 35 ran the 45 minutes out instead. */
+	const Waypoint *roadEnd = way;
+	for( Int i = 0; i < WAVE_PATH_MAX_POINTS && roadEnd->getNumLinks() > 0; ++i )
+		roadEnd = roadEnd->getLink( 0 );
+	AIGroup *front = NULL;
+	for( size_t o = 0; o < owned.size(); ++o )
+	{
+		Object *obj = owned[ o ];
+		if( obj->isEffectivelyDead() || obj->getAI() == NULL || obj->isContained() || obj->isKindOf( KINDOF_STRUCTURE ) ||
+				obj->isKindOf( KINDOF_IMMOBILE ) || obj->getGroup() == wave || !leavesToFinish( obj ) || isFallingBack( obj->getID() ) ||
+				isAtHome( obj->getPosition() ) || !atEnemyDoor( obj->getPosition() ) )
+			continue;
+		const StateID state = obj->getAI()->getCurrentStateID();
+		if( state != AI_IDLE && state != AI_GUARD && state != AI_GUARD_RETALIATE )
+			continue;
+		if( front == NULL )
+			front = TheAI->createGroup();
+		front->add( obj );
+	}
+	if( front != NULL && front->isEmpty() )
+		TheAI->destroyGroup( front );
+	else if( front != NULL )
+	{
+		DEBUG_LOG(("AI WAVE frame %d player %d sends %d idle units at the enemy's door in with it\n", TheGameLogic->getFrame(),
+			m_player->getPlayerIndex(), front->getCount()));
+		front->groupAttackMoveToPosition( roadEnd->getLocation(), NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+	}
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -13570,7 +16026,7 @@ void AIPlayer::sendWave( AIGroup *wave, const AsciiString &approach, Int pathSuf
 //----------------------------------------------------------------------------------------------------------
 /** How often a rung that does not mass its waves calls up what stands idle at home; 0 is every wave
 	* tick, Hard's. */
-static const Int IDLE_CALLUP_SECONDS[ AISKILL_COUNT ] = { 60, 20, 0 };
+static const AIRungInt IDLE_CALLUP_SECONDS = { { 60, 20, 0 }, AIKNOB_OPEN };
 
 void AIPlayer::sendIdleAttackTeams( void )
 {
@@ -13579,7 +16035,7 @@ void AIPlayer::sendIdleAttackTeams( void )
 	if( m_pressure != AIPRESSURE_FINISH && !getSkillProfile()->m_massBeforeAttacking )
 	{
 		// once a period, without a member for it: doWaves runs every WAVE_CHECK_RATE frames
-		const UnsignedInt every = (UnsignedInt)( IDLE_CALLUP_SECONDS[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND );
+		const UnsignedInt every = (UnsignedInt)( aiRatingLerp( m_rating, IDLE_CALLUP_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND );
 		if( every != 0 && TheGameLogic->getFrame() % every >= (UnsignedInt)WAVE_CHECK_RATE )
 			return;
 	}
@@ -13592,7 +16048,6 @@ void AIPlayer::sendIdleAttackTeams( void )
 		return;
 	const Int pathSuffix = enemy->getMpStartIndex() + 1;
 	const AsciiString center( "Center" );
-	const Real reachSqr = sqr( 2.0f * m_baseRadius );
 
 	for( Player::PlayerTeamList::const_iterator t = m_player->getPlayerTeams()->begin(); t != m_player->getPlayerTeams()->end(); ++t )
 	{
@@ -13625,7 +16080,7 @@ void AIPlayer::sendIdleAttackTeams( void )
 				++members;
 				const StateID state = obj->getAI()->getCurrentStateID();
 				const Bool idle = state == AI_IDLE || state == AI_GUARD || state == AI_GUARD_RETALIATE;
-				if( idle && sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y ) <= reachSqr )
+				if( idle && isAtHome( obj->getPosition() ) )
 					++waiting;
 			}
 			if( waiting == 0 || 2 * waiting < members )
@@ -13641,20 +16096,21 @@ void AIPlayer::sendIdleAttackTeams( void )
 			power += addHomeStrays( group );
 			Coord3D from;
 			group->getCenter( &from );
-			sendWave( group, chooseApproachLabel( &from, center, pathSuffix ), pathSuffix, 1, power, 0, "calledup" );
+			const AIThreatMix calledMix = groupMix( group );
+			sendWave( group, chooseApproachLabel( &from, center, pathSuffix, &calledMix ), pathSuffix, 1, power, 0, "calledup" );
 		}
 	}
 }
 
 /** How often an Attacker on a rung that does not mass its waves sends what stands idle at home, by
 	* rung; Hard masses, and its waves are the Attacker's knobs already. */
-static const Int PERSONA_SORTIE_SECONDS[ AISKILL_COUNT ] = { 120, 75, 0 };
+static const AIRungInt PERSONA_SORTIE_SECONDS = { { 120, 75, 0 }, AIKNOB_OPEN };
 /** ... and an Air, Infantry or Armor AI's, on every rung, an Infantry AI's transports with them
 	* (sendPersonaTransports). */
-static const Int KIND_SORTIE_SECONDS[ AISKILL_COUNT ] = { 150, 120, 90 };
+static const AIRungInt KIND_SORTIE_SECONDS = { { 150, 120, 90 }, AIKNOB_OPEN };
 /** ... and what a sortie of theirs has to be worth, in the rung's smallest attacks: at one, a Hard
 	* Infantry China went out ten times a match in handfuls and lost twice what it killed. */
-static const Real KIND_SORTIE_POWER[ AISKILL_COUNT ] = { 1.0f, 1.5f, 2.0f };
+static const AIRungReal KIND_SORTIE_POWER = { { 1.0f, 1.5f, 2.0f }, AIKNOB_OPEN };
 
 Bool AIPlayer::isKindPersona( void ) const
 {
@@ -13662,7 +16118,7 @@ Bool AIPlayer::isKindPersona( void ) const
 }
 
 /** The ground transports an Infantry AI keeps, by rung, and the fewest seats one has to have to count. */
-static const Int INFANTRY_TRANSPORTS[ AISKILL_COUNT ] = { 1, 2, 3 };
+static const AIRungInt INFANTRY_TRANSPORTS = { { 1, 2, 3 }, AIKNOB_OPEN };
 static const Int INFANTRY_TRANSPORT_MIN_SEATS = 5;
 
 /** A ground vehicle whose hold carries infantry: a Humvee, a Battle Bus, a Troop Crawler, a Technical. */
@@ -13709,7 +16165,7 @@ void AIPlayer::buyPersonaTransports( void )
 			factory = *f;
 		}
 	}
-	if( best == NULL || owned >= INFANTRY_TRANSPORTS[ m_skillLevel ] )
+	if( best == NULL || owned >= aiRatingLerp( m_rating, INFANTRY_TRANSPORTS ) )
 		return;
 	// through the queue as a unit it likes: buyUnit would score a vehicle as one the Infantry AI does not
 	ProductionUpdateInterface *pu = factory->getProductionUpdateInterface();
@@ -13719,7 +16175,7 @@ void AIPlayer::buyPersonaTransports( void )
 		return;
 	purchased( best->getTemplateID(), cost, AIBUY_ARMY, best->getName() );
 	DEBUG_LOG(("AI PERSONA frame %d player %d orders '%s' as a transport, %d of %d owned, %d in the bank\n", TheGameLogic->getFrame(),
-		m_player->getPlayerIndex(), best->getName().str(), owned, INFANTRY_TRANSPORTS[ m_skillLevel ], m_player->getMoney()->countMoney()));
+		m_player->getPlayerIndex(), best->getName().str(), owned, aiRatingLerp( m_rating, INFANTRY_TRANSPORTS ), m_player->getMoney()->countMoney()));
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -13785,8 +16241,8 @@ void AIPlayer::personaSortie( void )
 	}
 	else
 	{
-		const Int *seconds = isKindPersona() ? KIND_SORTIE_SECONDS : PERSONA_SORTIE_SECONDS;
-		const UnsignedInt every = (UnsignedInt)( seconds[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND );
+		const AIRungInt &seconds = isKindPersona() ? KIND_SORTIE_SECONDS : PERSONA_SORTIE_SECONDS;
+		const UnsignedInt every = (UnsignedInt)( aiRatingLerp( m_rating, seconds ) * LOGICFRAMES_PER_GAME_SECOND );
 		// once a period, without a member for it: doWaves runs every WAVE_CHECK_RATE frames
 		if( every == 0 || now % every >= (UnsignedInt)WAVE_CHECK_RATE || !readyToPush() )
 			return;
@@ -13811,7 +16267,7 @@ void AIPlayer::personaSortie( void )
 		// the guard teams stay, except for the rush and a Medium Attacker's sorties: Medium's scripts keep
 		// most of its army in them, and a sortie without them was two units
 		const TeamTemplateInfo *info = obj->getTeam() ? obj->getTeam()->getPrototype()->getTemplateInfo() : NULL;
-		const Bool takesGuards = rush || ( m_persona == AIPERSONA_ATTACKER && m_skillLevel >= AISKILL_MEDIUM );
+		const Bool takesGuards = rush || ( m_persona == AIPERSONA_ATTACKER && aiRatingReaches( m_rating, AISKILL_MEDIUM ) );
 		if( !takesGuards && info && ( info->m_isBaseDefense || info->m_isPerimeterDefense ) )
 			continue;
 		group->add( obj );
@@ -13826,8 +16282,8 @@ void AIPlayer::personaSortie( void )
 				power += aiCombatPower( *it );
 		}
 	}
-	const Real needed = getSkillProfile()->m_minAttackPower * ( isKindPersona() ? KIND_SORTIE_POWER[ m_skillLevel ] : 1.0f );
-	if( group->isEmpty() || ( !rush && power < needed ) )
+	const Real needed = getSkillProfile()->m_minAttackPower * ( isKindPersona() ? aiRatingLerp( m_rating, KIND_SORTIE_POWER ) : 1.0f );
+	if( group->isEmpty() || ( !rush && ( power < needed || !attackBeatsGuns( power, "sortie" ) ) ) )
 	{
 		TheAI->destroyGroup( group );
 		return;
@@ -13836,7 +16292,8 @@ void AIPlayer::personaSortie( void )
 	const Int pathSuffix = enemy->getMpStartIndex() + 1;
 	Coord3D from;
 	group->getCenter( &from );
-	const AsciiString approach = chooseApproachLabel( &from, AsciiString( SKIRMISH_CENTER ), pathSuffix );
+	const AIThreatMix sortieMix = groupMix( group );
+	const AsciiString approach = chooseApproachLabel( &from, AsciiString( SKIRMISH_CENTER ), pathSuffix, &sortieMix );
 	if( m_personaWaves == 0 )
 		m_firstWaveFrame = now;
 	++m_personaWaves;
@@ -13845,6 +16302,171 @@ void AIPlayer::personaSortie( void )
 	m_rushSent = TRUE;
 	personaChat( "Wave" );
 	sendWave( group, approach, pathSuffix, 0, power, 0, rush ? "rush" : "sortie" );
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** The owner, 2026-11-23: once it attacks, it must stop piling units up at home.  Hard at frame 43200 had
+	* 205 of its 368 units within 900 of its start: the scripts put a share of every army into base defence
+	* teams that only a beaten enemy calls out, the strays nobody calls stand where they were trained, and a
+	* rating above Hard built more of both.  So once a period what stands idle at home past the rung's share
+	* of the whole army (HOME_GUARD_SHARE) goes out as a wave of its own, guards included, the newest kept
+	* last in the list order the player walks.  Easy keeps the most at home and looks the least often, Hard
+	* keeps under a third, and every step past Hard keeps less and looks sooner.  It is still an attack: worth
+	* the rung's smallest one and not into guns it does not beat (attackBeatsGuns), and never while the base is
+	* hit.  An AI that rates itself outmatched (AIPRESSURE_DEFEND) keeps twice the share. */
+//----------------------------------------------------------------------------------------------------------
+static const AIRungReal HOME_GUARD_SHARE = { { 0.6f, 0.45f, 0.3f }, AIKNOB_SHARE };
+/** ... and how often it looks, in game seconds. */
+static const AIRungInt SPARE_GUARD_SECONDS = { { 90, 60, 40 }, AIKNOB_OPEN };
+
+Real AIPlayer::collectSpareGuards( std::vector<Object *> *spares, Real *keepShare, Real *idleAtHome, Real *armyPower )
+{
+	spares->clear();
+	*keepShare = 0.0f;
+	*idleAtHome = 0.0f;
+	*armyPower = 0.0f;
+	if( !runsOwnAI() || !m_baseCenterSet || !pressureHere() || rushPending() )
+		return 0.0f;
+	std::vector<Object *> owned;
+	m_player->iterateObjects( collectOwned, &owned );
+	std::vector<Object *> idle;
+	Real army = 0.0f;
+	Real idlePower = 0.0f;
+	for( std::vector<Object *>::const_iterator o = owned.begin(); o != owned.end(); ++o )
+	{
+		Object *obj = *o;
+		if( obj->isEffectivelyDead() || obj->isKindOf( KINDOF_IMMOBILE ) || obj->getAI() == NULL || obj->isContained() || !leavesToFinish( obj ) )
+			continue;
+		const Real power = aiCombatPower( obj );
+		army += power;
+		if( !isAtHome( obj->getPosition() ) || isMassUnit( obj->getID() ) || isFallingBack( obj->getID() ) )
+			continue;
+		const StateID state = obj->getAI()->getCurrentStateID();
+		if( state != AI_IDLE && state != AI_GUARD && state != AI_GUARD_RETALIATE )
+			continue;
+		// a parked team waits for its own wave
+		Bool parked = FALSE;
+		const Team *team = obj->getTeam();
+		for( Int i = 0; team && i < MAX_HELD_TEAMS; ++i )
+			if( m_heldUsed[ i ] && m_heldTeam[ i ] == team->getID() )
+				parked = TRUE;
+		if( parked )
+			continue;
+		idle.push_back( obj );
+		idlePower += power;
+	}
+	Real share = aiRatingLerp( m_rating, HOME_GUARD_SHARE );
+	if( m_pressure == AIPRESSURE_DEFEND )
+		share = min( 1.0f, 2.0f * share );
+	const Real keep = share * army;
+	*keepShare = share;
+	*idleAtHome = idlePower;
+	*armyPower = army;
+	Real spare = 0.0f;
+	for( size_t i = 0; i < idle.size() && idlePower - spare > keep; ++i )
+	{
+		spare += aiCombatPower( idle[ i ] );
+		spares->push_back( idle[ i ] );
+	}
+	return spare;
+}
+
+void AIPlayer::sendSpareGuards( void )
+{
+	if( !runsOwnAI() || !m_baseCenterSet || !pressureHere() || rushPending() || !readyToPush() )
+		return;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	// once a period, without a member for it: doWaves runs every WAVE_CHECK_RATE frames
+	const UnsignedInt every = (UnsignedInt)( aiRatingLerp( m_rating, SPARE_GUARD_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND );
+	if( every == 0 || now % every >= (UnsignedInt)WAVE_CHECK_RATE || isBaseUnderAttack() )
+		return;
+	Player *enemy = getAiEnemy();
+	if( enemy == NULL )
+		return;
+	std::vector<Object *> spares;
+	Real share, idlePower, army;
+	const Real spare = collectSpareGuards( &spares, &share, &idlePower, &army );
+	if( spares.empty() || spare < getSkillProfile()->m_minAttackPower || !attackBeatsGuns( spare, "spare guards" ) )
+		return;
+	AIGroup *group = TheAI->createGroup();
+	for( size_t i = 0; i < spares.size(); ++i )
+		group->add( spares[ i ] );
+	if( group->isEmpty() )
+	{
+		TheAI->destroyGroup( group );
+		return;
+	}
+	DEBUG_LOG(("AI WAVE frame %d player %d sends %d spare units, %.0f of %.0f idle at home over its keep of %.2f of %.0f army\n", now,
+		m_player->getPlayerIndex(), group->getCount(), spare, idlePower, share, army));
+	const Int pathSuffix = enemy->getMpStartIndex() + 1;
+	Coord3D from;
+	group->getCenter( &from );
+	const AIThreatMix spareMix = groupMix( group );
+	const AsciiString approach = chooseApproachLabel( &from, AsciiString( SKIRMISH_CENTER ), pathSuffix, &spareMix );
+	if( m_personaWaves == 0 )
+		m_firstWaveFrame = now;
+	++m_personaWaves;
+	sendWave( group, approach, pathSuffix, 0, spare, 0, "spare" );
+}
+
+/** AI HOME, for the batches: how much of the army stands at home and how much is out, at game minutes 15,
+	* 25, 35 and 45.  Nothing reads it. */
+void AIPlayer::logHomeTally( void )
+{
+	if( !runsOwnAI() || !m_baseCenterSet )
+		return;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	// and at 35 and 45, where a player found an Insane AI's base packed with idle units and the bank full
+	Int minute = 0;
+	for( Int at = 15; at <= 45 && minute == 0; at += 10 )
+		if( now >= (UnsignedInt)( at * 60 * LOGICFRAMES_PER_GAME_SECOND ) && now < (UnsignedInt)( at * 60 * LOGICFRAMES_PER_GAME_SECOND + WAVE_CHECK_RATE ) )
+			minute = at;
+	if( minute == 0 )
+		return;
+	// and how many stand nearer the enemy's start than its own base: two base radii are half of a small map
+	Coord3D enemyAt;
+	Player *enemy = peekAiEnemy();		// not getAiEnemy: that re-picks the enemy, and a tally must change nothing
+	const Bool enemyKnown = enemy != NULL && enemyStartGuess( enemy->getPlayerIndex(), &enemyAt );
+	std::vector<Object *> owned;
+	m_player->iterateObjects( collectOwned, &owned );
+	Int units = 0;
+	Int home = 0;
+	Int forward = 0;
+	Int homeIdle = 0;		// of those at home, idle or on guard
+	Int homeKept = 0;		// ... and kept at home by their job (leavesToFinish)
+	std::map<Int, Int> busyStates;		// the fighters at home that are neither idle nor on guard, by state
+	Real power = 0.0f;
+	Real homePower = 0.0f;
+	for( std::vector<Object *>::const_iterator o = owned.begin(); o != owned.end(); ++o )
+	{
+		const Object *obj = *o;
+		if( obj->isEffectivelyDead() || obj->isKindOf( KINDOF_STRUCTURE ) || obj->isKindOf( KINDOF_IMMOBILE ) || obj->getAI() == NULL || obj->isContained() )
+			continue;
+		const Real unitPower = aiCombatPower( obj );
+		if( unitPower <= 0.0f )
+			continue;
+		++units;
+		power += unitPower;
+		const Coord3D *at = obj->getPosition();
+		if( isAtHome( at ) )
+		{
+			++home;
+			homePower += unitPower;
+			const StateID state = obj->getAI()->getCurrentStateID();
+			if( state == AI_IDLE || state == AI_GUARD || state == AI_GUARD_RETALIATE )
+				++homeIdle;
+			else if( leavesToFinish( obj ) )
+				++busyStates[ (Int)state ];
+			if( !leavesToFinish( obj ) )
+				++homeKept;
+		}
+		if( enemyKnown && sqr( at->x - enemyAt.x ) + sqr( at->y - enemyAt.y ) < sqr( at->x - m_baseCenter.x ) + sqr( at->y - m_baseCenter.y ) )
+			++forward;
+	}
+	DEBUG_LOG(("AI HOME frame %d player %d minute %d: %d of %d units and %.0f of %.0f power at home, %d forward, %d waves sent; at home %d idle, %d on jobs, base hit %d, pressure %d\n", now,
+		m_player->getPlayerIndex(), minute, home, units, homePower, power, forward, m_personaWaves, homeIdle, homeKept, isBaseUnderAttack() ? 1 : 0, (Int)m_pressure));
+	for( std::map<Int, Int>::const_iterator s = busyStates.begin(); s != busyStates.end(); ++s )
+		DEBUG_LOG(("AI HOME frame %d player %d busy at home: state %d x %d\n", now, m_player->getPlayerIndex(), s->first, s->second));
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -13895,10 +16517,27 @@ void AIPlayer::sendIdleUnitsHunting( void )
 	const Bool finish = m_pressure == AIPRESSURE_FINISH;
 	const Bool guardsGo = finish &&
 		(TheGameLogic->getFrame() + computeUpdatePhase( m_player->getPlayerIndex(), WAVE_CHECK_RATE )) % GUARD_HUNT_RATE == 0;
-	const Real reachSqr = sqr( 2.0f * m_baseRadius );
 	Int hunters = 0;
 	Int guards = 0;
+	Int regrouped = 0;
+	Int captures = 0;
 	std::vector<Object *> hunting;
+	// a unit hunts only with company enough for what guards its victim: the known guns that reach it and what
+	// this AI has lost round it, at the rung's odds.  One sent alone at forty defences was a gift; one short of
+	// company walks home, where the next wave takes it (addHomeStrays, sendIdleAttackTeams)
+	const Real odds = gunOdds();
+	std::vector<KnownDefence> defences;
+	std::vector<Object *> fighters;		// ours that fight, away from home, for the company a hunter has
+	if( odds > 0.0f )
+	{
+		collectKnownDefences( m_player, &defences );
+		std::vector<Object *> owned;
+		m_player->iterateObjects( collectOwned, &owned );
+		for( std::vector<Object *>::const_iterator o = owned.begin(); o != owned.end(); ++o )
+			if( !(*o)->isEffectivelyDead() && !(*o)->isKindOf( KINDOF_STRUCTURE ) && !(*o)->isKindOf( KINDOF_IMMOBILE ) &&
+					!(*o)->isContained() && (*o)->getAI() && aiCombatPower( *o ) > 0.0f && !isAtHome( (*o)->getPosition() ) )
+				fighters.push_back( *o );
+	}
 
 	for( Player::PlayerTeamList::const_iterator t = m_player->getPlayerTeams()->begin(); t != m_player->getPlayerTeams()->end(); ++t )
 	{
@@ -13929,12 +16568,41 @@ void AIPlayer::sendIdleUnitsHunting( void )
 						!leavesToFinish( obj ) || isFallingBack( obj->getID() ) )
 					continue;
 				const StateID state = obj->getAI()->getCurrentStateID();
-				const Bool atHome = sqr( obj->getPosition()->x - m_baseCenter.x ) + sqr( obj->getPosition()->y - m_baseCenter.y ) <= reachSqr;
+				const Bool atHome = isAtHome( obj->getPosition() );
 				// an attack team's members at home are sendIdleAttackTeams' to call up together
 				if( attacks ? (state != AI_IDLE || atHome) : (state != AI_IDLE && state != AI_GUARD && state != AI_GUARD_RETALIATE) )
 					continue;
-				if( TheAI->findClosestEnemy( obj, HUNT_REACH, AI::CAN_ATTACK | AI::ANY_WILL_DO, obj->getAI()->getAttackInfo() ) == NULL )
+				// paratroopers, a general's power's drop or a wave's last Ranger stood where they landed, or walked
+				// home past the enemy's buildings: one that can take a building takes the nearest worth it
+				if( attacks && aiCaptureNearby( m_player, obj ) )
+				{
+					++captures;
 					continue;
+				}
+				const Object *victim = TheAI->findClosestEnemy( obj, HUNT_REACH, AI::CAN_ATTACK | AI::ANY_WILL_DO, obj->getAI()->getAttackInfo() );
+				if( victim == NULL )
+					continue;
+				if( odds > 0.0f )
+				{
+					const Coord3D *at = victim->getPosition();
+					const Real guarded = gunsMet( defences, NULL, NULL, 0, at->x, at->y, DEFENCE_FIGHT_SLACK ) + killZoneAt( at );
+					Real company = 0.0f;
+					for( size_t f = 0; guarded > 0.0f && f < fighters.size(); ++f )
+						if( sqr( fighters[ f ]->getPosition()->x - obj->getPosition()->x ) + sqr( fighters[ f ]->getPosition()->y - obj->getPosition()->y ) <= sqr( HUNT_COMPANY_RADIUS ) )
+							company += aiCombatPower( fighters[ f ] );
+					if( guarded > 0.0f && company < odds * guarded )
+					{
+						// a guard at home stays on guard; one out on the map comes home to join the next wave.  One at the
+						// enemy's door holds there for the next wave instead: since isAtHome stopped counting it as home, the
+						// walk back sent 229 of an Elo 4200 Infantry General's units off the turtle's walls at minute 35
+						if( attacks && !atHome && !atEnemyDoor( obj->getPosition() ) )
+						{
+							obj->getAI()->aiMoveToPosition( &m_baseCenter, CMD_FROM_AI );
+							++regrouped;
+						}
+						continue;
+					}
+				}
 				obj->getAI()->aiHunt( CMD_FROM_AI );
 				++hunters;
 				hunting.push_back( obj );
@@ -13949,6 +16617,12 @@ void AIPlayer::sendIdleUnitsHunting( void )
 			m_player->getPlayerIndex(), hunters, guards));
 		logEngage( "idlehunt", hunting );
 	}
+	if( regrouped > 0 )
+		DEBUG_LOG(("AI GUNS frame %d player %d sends %d idle units home instead of hunting alone into known guns or losses\n",
+			TheGameLogic->getFrame(), m_player->getPlayerIndex(), regrouped));
+	if( captures > 0 )
+		DEBUG_LOG(("AI CAPTURE frame %d player %d has %d soldiers out on the map taking buildings\n",
+			TheGameLogic->getFrame(), m_player->getPlayerIndex(), captures));
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -13957,8 +16631,6 @@ void AIPlayer::sendIdleUnitsHunting( void )
 	* fighting.  The path is ordered first and the tunnel replaces it for whoever can go in, so a
 	* member that cannot - an aircraft, anything the tunnel refuses - still has the path. */
 //----------------------------------------------------------------------------------------------------------
-static const Int WAVE_PATH_MAX_POINTS = 256;	///< a path that links back on itself stops being walked here
-
 void AIPlayer::sendWaveThroughTunnels( AIGroup *wave, const Coord3D *center, Waypoint *way )
 {
 	Real walk = (Real)sqrt( sqr( way->getLocation()->x - center->x ) + sqr( way->getLocation()->y - center->y ) );
@@ -14034,8 +16706,10 @@ Bool AIPlayer::flightIsQuiet( const Coord3D *from, Real x, Real y ) const
 	const Real dx = x - from->x;
 	const Real dy = y - from->y;
 	const Real flight = (Real)sqrt( dx * dx + dy * dy );
+	// the air layer: the guns that shoot aircraft, where the cost map had the ones that shoot the ground
+	const AIThreatMix air = readMix( AITHREAT_AIR_MIX );
 	for( Real along = 0.0f; along <= flight; along += INFLUENCE_CELL_SIZE )
-		if( m_influence.enemyAt( from->x + dx * along / flight, from->y + dy * along / flight ) > 0.0f )
+		if( m_influence.enemyAt( from->x + dx * along / flight, from->y + dy * along / flight, air ) > 0.0f )
 			return FALSE;
 	return TRUE;
 }
@@ -14071,6 +16745,7 @@ void AIPlayer::computeShuttleFront( Waypoint *way, AIGroup *wave )
 	Coord3D drop = road[ 0 ];
 	Real walked = 0.0f;
 	Bool hot = FALSE;
+	const AIThreatMix walkers = groupMix( wave );		// the road is walked from the drop on
 	for( size_t p = 1; p < road.size() && !hot; ++p )
 	{
 		const Real legX = road[ p ].x - road[ p - 1 ].x;
@@ -14080,7 +16755,7 @@ void AIPlayer::computeShuttleFront( Waypoint *way, AIGroup *wave )
 		{
 			const Real x = road[ p - 1 ].x + legX * along / leg;
 			const Real y = road[ p - 1 ].y + legY * along / leg;
-			hot = walked + along > length * SHUTTLE_DROP_SHARE || (hasTacticalMap() && m_influence.enemyAt( x, y ) > 0.0f);
+			hot = walked + along > length * SHUTTLE_DROP_SHARE || (hasTacticalMap() && m_influence.enemyAt( x, y, walkers ) > 0.0f);
 			if( !hot && flightIsQuiet( &m_baseCenter, x, y ) )
 			{
 				drop.x = x;
@@ -14308,8 +16983,8 @@ void AIPlayer::lendDutyChinook( void )
 	m_player->setCanBuildUnits( true );
 	Bool canGet = FALSE;
 	for( const ThingTemplate *tmpl = TheThingFactory->firstTemplate(); tmpl && !canGet; tmpl = tmpl->friend_getNextTemplate() )
-		canGet = tmpl->isKindOf( KINDOF_HARVESTER ) && !passengersFireFrom( tmpl ) && findFactory( tmpl, true ) != NULL &&
-			(Int)m_player->getMoney()->countMoney() >= tmpl->calcCostToBuild( m_player );
+		canGet = tmpl->isKindOf( KINDOF_HARVESTER ) && !passengersFireFrom( tmpl ) && findFactory( ownTemplate( m_player, tmpl ), true ) != NULL &&
+			(Int)m_player->getMoney()->countMoney() >= ownTemplate( m_player, tmpl )->calcCostToBuild( m_player );
 	m_player->setCanBuildUnits( canBuildUnits );
 	if( canGet )
 		return;
@@ -14338,7 +17013,7 @@ void AIPlayer::lendDutyChinook( void )
 
 void AIPlayer::doShuttles( void )
 {
-	if( !runsOwnAI() || !m_baseCenterSet || m_skillLevel == AISKILL_EASY || measuringWithoutTactics() )
+	if( !runsOwnAI() || !m_baseCenterSet || !aiRatingReaches( m_rating, AISKILL_MEDIUM ) || measuringWithoutTactics() )
 		return;
 	if( (TheGameLogic->getFrame() + computeUpdatePhase( m_player->getPlayerIndex(), SHUTTLE_CHECK_RATE )) % SHUTTLE_CHECK_RATE != 0 )
 		return;
@@ -14434,9 +17109,10 @@ void AIPlayer::doShuttles( void )
 					const Real dy = m_shuttleFront.y - pos->y;
 					const Real flight = (Real)sqrt( dx * dx + dy * dy );
 					Real reach = 0.0f;
+					const AIThreatMix air = readMix( AITHREAT_AIR_MIX );
 					for( Real along = INFLUENCE_CELL_SIZE; along <= flight; along += INFLUENCE_CELL_SIZE )
 					{
-						if( m_influence.enemyAt( pos->x + dx * along / flight, pos->y + dy * along / flight ) > 0.0f )
+						if( m_influence.enemyAt( pos->x + dx * along / flight, pos->y + dy * along / flight, air ) > 0.0f )
 							break;
 						reach = along;
 					}
@@ -14697,6 +17373,105 @@ void AIPlayer::collectKnownGuns( std::vector<AIKnownGun> *guns ) const
 	guns->insert( guns->end(), m_knownGuns.begin(), m_knownGuns.end() );
 }
 
+/** Whether a gatherer that flies shuns a dock, a pile or a supply center: Medium and up, when the flight from
+	* where it is to the dock crosses a known anti-air gun (gunsOverFlight, the dock itself included).  On
+	* Tournament Desert China puts Gattling Cannons beside the middle docks, and the Air Force's supply Chinooks
+	* flew to them under the guns trip after trip.  The guns are read afresh rather than from collectKnownGuns'
+	* frame copy: this is asked in the object updates, before the AI's own pass, and a copy taken there would be
+	* the one the pass reads, where a save loaded on this frame would read its own.  The same rung lets
+	* steerAircraft fly a jet that is going home on its own round the guns. */
+static const AIRungReal AIR_SHUNS_KNOWN_GUNS = { { 0.0f, 1.0f, 1.0f }, AIKNOB_GATED };
+
+static Bool airGunReaches( const AIKnownGun &gun, Real x, Real y )
+{
+	return gun.m_airReach > 0.0f && sqr( gun.m_x - x ) + sqr( gun.m_y - y ) <= sqr( gun.m_airReach + HELIX_GUN_MARGIN );
+}
+
+/** How far past a known defence's reach a pile still counts as under it for a truck: the truck stands on the
+	* pile's near side to load, and the China trucks a turtle's Fire Bases killed (reach 272) were loading at a
+	* pile 288 from the gun, 225 to 257 from it when shot. */
+static const Real GROUND_DOCK_GUN_MARGIN = 60.0f;
+
+Bool AIPlayer::gathererShunsDock( const Object *gatherer, const Object *dock )
+{
+	if( !runsOwnAI() || aiRatingLerp( m_rating, AIR_SHUNS_KNOWN_GUNS ) <= 0.0f )
+		return FALSE;
+	if( !gatherer->isKindOf( KINDOF_AIRCRAFT ) )
+	{
+		// A truck or worker shuns a pile a known defence covers: in 12 turtle bench matches 176 of the 1,607 the AI
+		// lost to defences were China trucks shot loading beside the turtle's guns.  Never its own side's center.
+		const Player *owner = dock->getControllingPlayer();
+		if( owner == m_player || ( owner && m_player->getRelationship( owner->getDefaultTeam() ) == ALLIES ) )
+			return FALSE;
+		std::vector<KnownDefence> defences;
+		collectKnownDefences( m_player, &defences );
+		return dropCovered( defences, dock->getPosition(), GROUND_DOCK_GUN_MARGIN );
+	}
+	std::vector<AIKnownGun> guns;
+	readKnownGuns( &guns );
+	const Coord3D *from = gatherer->getPosition();
+	const Coord3D *to = dock->getPosition();
+	// a gun that reaches where the gatherer already is and not the dock is one it gets away from by going: it
+	// held a Chinook that had just unloaded under a Stinger Site, every pile shunned, until it was shot there
+	for( size_t g = guns.size(); g-- > 0; )
+		if( airGunReaches( guns[ g ], from->x, from->y ) && !airGunReaches( guns[ g ], to->x, to->y ) )
+			guns.erase( guns.begin() + g );
+	return gunsOverFlight( guns, from->x, from->y, to->x, to->y ) > 0;
+}
+
+/** A known anti-air gun reaches this supply center: a Chinook unloads there landed for three seconds, and 98 of
+	* the 120 that a Hard USA lost to a Medium GLA by frame 7,200 (seeds 400-419, both seat orders) were shot doing
+	* it, a Stinger Site or a Quad Cannon 80 to 430 away, while the center bought another for 1,200 every time. */
+Bool AIPlayer::supplyCenterUnderAirGuns( const Object *center )
+{
+	if( !runsOwnAI() || aiRatingLerp( m_rating, AIR_SHUNS_KNOWN_GUNS ) <= 0.0f )
+		return FALSE;
+	std::vector<AIKnownGun> guns;
+	readKnownGuns( &guns );
+	for( size_t g = 0; g < guns.size(); ++g )
+		if( airGunReaches( guns[ g ], center->getPosition()->x, center->getPosition()->y ) )
+			return TRUE;
+	return FALSE;
+}
+
+/// the template's undamaged top speed on its normal locomotors, a frame; a landed Chinook taxis
+static Real normalTopSpeed( const ThingTemplate *tmpl )
+{
+	Real fastest = 0.0f;
+	const ModuleInfo &modules = tmpl->getBehaviorModuleInfo();
+	for( Int m = 0; m < modules.getCount(); ++m )
+	{
+		const ModuleData *data = modules.getNthData( m );
+		if( data == NULL || !data->isAiModuleData() )
+			continue;
+		const LocomotorTemplateVector *set = static_cast< const AIUpdateModuleData * >( data )->findLocomotorTemplateVector( LOCOMOTORSET_NORMAL );
+		for( size_t i = 0; set != NULL && i < set->size(); ++i )
+			fastest = max( fastest, ( *set )[ i ]->getMaxSpeed() );
+		break;
+	}
+	return fastest;
+}
+
+/** How much farther a pile counts for a gatherer of ours for the line at it.  A pile docks one at a time, and
+	* a Chinook holds it for its whole load, eight boxes at 1.25 s, so a Hard USA's Chinooks queued at the
+	* nearest pile while others stood free in their reach: its home pile was picked every 196 to 252 frames
+	* all match, the time one load takes.  Each docker ahead costs that load's wait, worth half of it flown
+	* there and back; a GLA Worker's box takes three frames and its line costs next to nothing. */
+Real AIPlayer::gathererLineDistance( Object *gatherer, Object *pile )
+{
+	if( !runsOwnAI() )
+		return 0.0f;
+	AIUpdateInterface *ai = gatherer->getAI();
+	SupplyTruckAIInterface *truck = ai ? ai->getSupplyTruckAIInterface() : NULL;
+	DockUpdateInterface *dock = pile->getDockUpdateInterface();
+	if( truck == NULL || dock == NULL )
+		return 0.0f;
+	const Int ahead = dock->countDockersOtherThan( gatherer );
+	if( ahead <= 0 )
+		return 0.0f;
+	return ahead * normalTopSpeed( gatherer->getTemplate() ) * 0.5f * truck->getActionDelayForDock( pile );
+}
+
 static Bool carriesWeapon( const Object *obj )
 {
 	for( Int slot = PRIMARY_WEAPON; slot < WEAPONSLOT_COUNT; ++slot )
@@ -14708,6 +17483,7 @@ static Bool carriesWeapon( const Object *obj )
 void AIPlayer::readKnownGuns( std::vector<AIKnownGun> *guns ) const
 {
 	const Int me = m_player->getPlayerIndex();
+	const Bool layers = layersHere();
 	for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
 	{
 		// not a superweapon: a Scud Storm's weapon reaches 999999, and once one was known every healer saw
@@ -14715,6 +17491,11 @@ void AIPlayer::readKnownGuns( std::vector<AIKnownGun> *guns ) const
 		// Unarmed reaches nothing and is left before whether it is known, which walks the cells it covers.
 		if( obj->isEffectivelyDead() || obj->isKindOf( KINDOF_PROJECTILE ) || obj->isKindOf( KINDOF_FS_SUPERWEAPON ) ||
 				m_player->getRelationship( obj->getTeam() ) != ENEMIES || !carriesWeapon( obj ) || !observerKnowsAbout( obj, me ) )
+			continue;
+		// with the map layers a building's gun that is going up, sold, out of power, EMP'd or hacked is no gun, as
+		// on the map (shapeObject)
+		if( layers && (obj->isKindOf( KINDOF_STRUCTURE ) || obj->isKindOf( KINDOF_IMMOBILE )) &&
+				(obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || obj->testStatus( OBJECT_STATUS_SOLD ) || obj->isDisabled()) )
 			continue;
 		AIKnownGun gun;
 		gun.m_x = obj->getPosition()->x;
@@ -14741,7 +17522,10 @@ void AIPlayer::readKnownGuns( std::vector<AIKnownGun> *guns ) const
 //----------------------------------------------------------------------------------------------------------
 /** How often each rung looks at its aircraft's strikes: an Easy jet is half way into a Stinger Site's
 	* reach before it turns. */
-#define AIR_STEER_RATE( skill ) ((UnsignedInt)( (skill) == 0 ? 2 * LOGICFRAMES_PER_GAME_SECOND : (skill) == 1 ? LOGICFRAMES_PER_GAME_SECOND : LOGICFRAMES_PER_GAME_SECOND / 2 ))
+static const AIRungReal AIR_STEER_SECONDS = { { 2.0f, 1.0f, 0.5f }, AIKNOB_OPEN };
+/** truncated, so Hard's half second is the whole frames it always was at an odd tick rate; a modulus, so a
+	* rating far past Hard still steers every frame rather than dividing by 0 */
+#define AIR_STEER_RATE( rating ) max<UnsignedInt>( 1, (UnsignedInt)( aiRatingLerp( rating, AIR_STEER_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ) )
 /** A helicopter's goal this near the base centre is the way home steerAircraft sent it on. */
 static const Real AIR_HOME_SLACK = 300.0f;
 
@@ -14770,7 +17554,7 @@ static Bool airStrikeKills( Object *aircraft, const Object *gun )
 		return TRUE;
 	if( !endless )
 		return FALSE;
-	const Real mine = templateFramesToKill( aircraft->getTemplate(), gun->getTemplate() );
+	const Real mine = templateFramesToKill( aircraft->getTemplate(), gun->getTemplate(), aiCreditsManual( aircraft->getControllingPlayer() ) );
 	const Real theirs = templateFramesToKill( gun->getTemplate(), aircraft->getTemplate() );
 	return mine >= 0.0f && (theirs < 0.0f || mine < theirs);
 }
@@ -14799,9 +17583,15 @@ static void collectKnownEnemies( const Player *player, std::vector<Object *> *kn
 			known->push_back( obj );
 }
 
+/** A cell worth this much of the enemy's (the worth layer) brings a target in to half its distance. */
+static const Real AIR_TARGET_WORTH_PULL = 1500.0f;
+
 /** The nearest of the known enemies that the aircraft can attack with a clear strike (airStrikeIsClear), the
-	* first in the object list of two as near; NULL for none. */
-static Object *pickAirTarget( Object *aircraft, const std::vector<Object *> &known, const std::vector<AIKnownGun> &guns )
+	* first in the object list of two as near; NULL for none.  With worth, the map's worth layer, a target's distance
+	* is cut by the enemy's worth round it, so a jet off a called-off strike takes his supply centre over a tank a
+	* little nearer. */
+static Object *pickAirTarget( Object *aircraft, const std::vector<Object *> &known, const std::vector<AIKnownGun> &guns,
+															const AIInfluenceMap *worth )
 {
 	const Coord3D *pos = aircraft->getPosition();
 	Object *best = NULL;
@@ -14809,7 +17599,9 @@ static Object *pickAirTarget( Object *aircraft, const std::vector<Object *> &kno
 	for( size_t k = 0; k < known.size(); ++k )
 	{
 		Object *obj = known[ k ];
-		const Real distSqr = sqr( obj->getPosition()->x - pos->x ) + sqr( obj->getPosition()->y - pos->y );
+		Real distSqr = sqr( obj->getPosition()->x - pos->x ) + sqr( obj->getPosition()->y - pos->y );
+		if( worth )
+			distSqr /= sqr( 1.0f + worth->valueAt( obj->getPosition()->x, obj->getPosition()->y ) / AIR_TARGET_WORTH_PULL );
 		if( (best && distSqr >= bestSqr) ||
 				aircraft->getAbleToAttackSpecificObject( ATTACK_NEW_TARGET, obj, CMD_FROM_AI ) < ATTACKRESULT_POSSIBLE_AFTER_MOVING ||
 				!airStrikeIsClear( aircraft, obj, obj->getPosition(), guns ) )
@@ -14833,9 +17625,10 @@ static Object *pickAirTarget( Object *aircraft, const std::vector<Object *> &kno
 void AIPlayer::steerAircraft( void )
 {
 	const UnsignedInt now = TheGameLogic->getFrame();
-	const UnsignedInt rate = AIR_STEER_RATE( m_skillLevel );
+	const UnsignedInt rate = AIR_STEER_RATE( m_rating );
 	if( !m_baseCenterSet || (now + computeUpdatePhase( m_player->getPlayerIndex(), rate )) % rate != 0 )
 		return;
+	flyStrikeRoutes();
 
 	std::vector<AIKnownGun> guns;
 	Bool gunsRead = FALSE;
@@ -14847,12 +17640,30 @@ void AIPlayer::steerAircraft( void )
 	{
 		Object *aircraft = owned[ o ];
 		AIUpdateInterface *ai = aircraft->getAI();
+		// one flying the long way round to a strike is flyStrikeRoutes'
+		Bool routed = FALSE;
+		for( size_t r = 0; r < m_strikeRoutes.size() && !routed; ++r )
+			routed = m_strikeRoutes[ r ].aircraft == aircraft->getID();
+		if( routed )
+			continue;
 		// a jet or a helicopter of the army: not a power's cargo plane or gunship, whose own update flies it
 		if( !aircraft->isKindOf( KINDOF_AIRCRAFT ) || aircraft->isKindOf( KINDOF_HARVESTER ) || aircraft->isKindOf( KINDOF_DRONE ) ||
 				ai == NULL || ai->getJetAIUpdate() == NULL || aircraft->isEffectivelyDead() || !aircraft->isAirborneTarget() ||
 				!aircraft->isAbleToAttack() || isDutyHelix( aircraft ) || (aircraft->getContain() && aircraft->getContain()->getContainCount() > 0) )
 			continue;
 		const JetAIUpdate *jet = ai->getJetAIUpdate();
+		// on its own way back to land, the straight line from wherever the strike left it: home round the guns.  27
+		// of the 43 jets the Air Force lost to Gattling Cannons in eight Hard matches on Tournament Desert died so
+		if( jet->isReturningForLanding() && aiRatingLerp( m_rating, AIR_SHUNS_KNOWN_GUNS ) > 0.0f )
+		{
+			if( !gunsRead )
+			{
+				collectKnownGuns( &guns );
+				gunsRead = TRUE;
+			}
+			routeHome( aircraft, guns );
+			continue;
+		}
 		const TacticalStep *row = findTacticalStep( aircraft->getID() );
 		if( jet->isOutOfSpecialReloadAmmo() || jet->friend_isTakeoffOrLandingInProgress() ||
 				(row && (row->fallingBack || now < row->leaveAloneUntil)) )
@@ -14872,6 +17683,9 @@ void AIPlayer::steerAircraft( void )
 		const Coord3D *at = target ? target->getPosition() : ai->getCurrentVictimPos();
 		if( at == NULL )
 			continue;
+		// a superweapon is worth the aircraft its guns cost (huntSuperweapon sent them knowing)
+		if( target && target->isKindOf( KINDOF_FS_SUPERWEAPON ) )
+			continue;
 
 		if( !gunsRead )
 		{
@@ -14880,13 +17694,16 @@ void AIPlayer::steerAircraft( void )
 		}
 		if( airStrikeIsClear( aircraft, target, at, guns ) )
 			continue;
+		// the long way round, by the air layer, before calling it off (map layers)
+		if( routeStrike( aircraft, target, at, guns ) )
+			continue;
 
 		if( !knownRead )
 		{
 			collectKnownEnemies( m_player, &known );
 			knownRead = TRUE;
 		}
-		Object *other = pickAirTarget( aircraft, known, guns );
+		Object *other = pickAirTarget( aircraft, known, guns, layersHere() && hasTacticalMap() ? &m_influence : NULL );
 		DEBUG_LOG(("AI AIR frame %d player %d '%s' %d calls off its strike at '%s' (%.0f,%.0f), %d known anti-air guns over it, for %s\n",
 			now, m_player->getPlayerIndex(), aircraft->getTemplate()->getName().str(), aircraft->getID(),
 			target ? target->getTemplate()->getName().str() : "a place", at->x, at->y,
@@ -14900,8 +17717,284 @@ void AIPlayer::steerAircraft( void )
 		{
 			Coord3D home = m_baseCenter;
 			home.z = TheTerrainLogic->getGroundHeight( home.x, home.y );
-			ai->aiMoveToPosition( &home, CMD_FROM_AI );
+			aiOrderMove( ai, &home );
 		}
+	}
+}
+
+/** How often each rung sends its aircraft at a known enemy superweapon, and the share of its armed aircraft
+	* it sends.  Before, nothing aimed a plane at one: in 36 turtle bench runs of 2026-11-23 against a player
+	* firing a superweapon on its cooldown, every silo that died fell to tanks and infantry. */
+static const AIRungReal SUPERWEAPON_AIR_SECONDS = { { 60.0f, 30.0f, 15.0f }, AIKNOB_OPEN };
+static const AIRungReal SUPERWEAPON_AIR_SHARE = { { 0.34f, 0.67f, 1.0f }, AIKNOB_SHARE };
+
+/** The enemy superweapon this player knows of nearest its base, the first in the object list of two as
+	* near; NULL for none.  Only what it has seen: the game tells every player a superweapon went up, not
+	* where. */
+static Object *nearestKnownSuperweapon( const Player *player, const Coord3D *from )
+{
+	const Int me = player->getPlayerIndex();
+	Object *best = NULL;
+	Real bestSqr = 0.0f;
+	for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
+	{
+		if( !obj->isKindOf( KINDOF_FS_SUPERWEAPON ) || obj->isEffectivelyDead() ||
+				player->getRelationship( obj->getTeam() ) != ENEMIES || !observerKnowsAbout( obj, me ) )
+			continue;
+		const Real distSqr = sqr( obj->getPosition()->x - from->x ) + sqr( obj->getPosition()->y - from->y );
+		if( best == NULL || distSqr < bestSqr )
+		{
+			best = obj;
+			bestSqr = distSqr;
+		}
+	}
+	return best;
+}
+
+/** The rung's share of its armed aircraft, parked or flying, at the enemy superweapon it knows of: an
+	* Aurora's bomb or a MiG's rockets on the silo, again each time they are back and loaded.  steerAircraft
+	* leaves such a strike alone, guns or not.  Left out as steerAircraft leaves them: the duty helicopters, a
+	* transport with riders, one the retreat pulled out, one flying a routed strike, a jet out of ammo or on its
+	* runway. */
+void AIPlayer::huntSuperweapon( void )
+{
+	if( TheApocalypseDirector != NULL && TheApocalypseDirector->isActive() )
+		return;		// an Apocalypse seat plays as it did
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const UnsignedInt rate = max<UnsignedInt>( 1, (UnsignedInt)( aiRatingLerp( m_rating, SUPERWEAPON_AIR_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ) );
+	if( !m_baseCenterSet || (now + computeUpdatePhase( m_player->getPlayerIndex(), rate )) % rate != 0 )
+		return;
+	Object *silo = nearestKnownSuperweapon( m_player, &m_baseCenter );
+	if( silo == NULL )
+		return;
+
+	std::vector<Object *> owned;
+	m_player->iterateObjects( collectOwned, &owned );
+	std::vector<Object *> free;
+	Int onIt = 0;
+	for( size_t o = 0; o < owned.size(); ++o )
+	{
+		Object *aircraft = owned[ o ];
+		AIUpdateInterface *ai = aircraft->getAI();
+		if( !aircraft->isKindOf( KINDOF_AIRCRAFT ) || aircraft->isKindOf( KINDOF_HARVESTER ) || aircraft->isKindOf( KINDOF_DRONE ) ||
+				ai == NULL || aircraft->isEffectivelyDead() || !aircraft->isAbleToAttack() || isDutyHelix( aircraft ) ||
+				(aircraft->getContain() && aircraft->getContain()->getContainCount() > 0) ||
+				aircraft->getAbleToAttackSpecificObject( ATTACK_NEW_TARGET, silo, CMD_FROM_AI ) < ATTACKRESULT_POSSIBLE_AFTER_MOVING )
+			continue;
+		const JetAIUpdate *jet = ai->getJetAIUpdate();
+		if( jet && (jet->isOutOfSpecialReloadAmmo() || jet->friend_isTakeoffOrLandingInProgress()) )
+			continue;
+		Bool routed = FALSE;
+		for( size_t r = 0; r < m_strikeRoutes.size() && !routed; ++r )
+			routed = m_strikeRoutes[ r ].aircraft == aircraft->getID();
+		const TacticalStep *row = findTacticalStep( aircraft->getID() );
+		if( routed || (row && row->fallingBack) )
+			continue;
+		if( ai->getCurrentVictim() == silo || ai->getGoalObject() == silo )
+			++onIt;
+		else
+			free.push_back( aircraft );
+	}
+	const Int armed = onIt + (Int)free.size();
+	const Int send = min( (Int)free.size(), REAL_TO_INT_CEIL( aiRatingLerp( m_rating, SUPERWEAPON_AIR_SHARE ) * armed ) - onIt );
+	if( send <= 0 )
+		return;
+	for( Int s = 0; s < send; ++s )
+		free[ s ]->getAI()->aiAttackObject( silo, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+	DEBUG_LOG(("AI SWHUNT frame %d player %d sends %d aircraft at '%s' %d (%.0f,%.0f), %d already on it, %d armed\n", now,
+		m_player->getPlayerIndex(), send, silo->getTemplate()->getName().str(), silo->getID(), silo->getPosition()->x,
+		silo->getPosition()->y, onIt, armed));
+}
+
+/** How near its turn point a routed aircraft has to be to strike, and the longest it flies the detour before
+	* striking from wherever it is. */
+static const Real STRIKE_ROUTE_SLACK = 150.0f;
+#define STRIKE_ROUTE_MAX_FRAMES ((UnsignedInt)(20 * LOGICFRAMES_PER_GAME_SECOND))
+
+/** How far past aiDetourWaypoint's turn point, as shares of its offset from the straight flight, a route looks for
+	* one whose legs clear every gun by HELIX_GUN_MARGIN: the air layer goes quiet at a gun's bare reach, so the first
+	* quiet turn point grazes it. */
+static const Real STRIKE_ROUTE_WIDEN[] = { 1.0f, 1.5f, 2.0f };
+
+/** The turn point aiDetourWaypoint finds for a flight from from to to by summing the air layer along both legs,
+	* pushed out from the straight flight (STRIKE_ROUTE_WIDEN) until neither leg crosses a known anti-air gun but
+	* ignored.  FALSE when the map has no quieter way or none clears the guns. */
+Bool AIPlayer::turnPointRound( const Coord3D *from, const Coord3D *to, ObjectID ignored, const std::vector<AIKnownGun> &guns,
+															 Coord3D *via, Real *straight, Real *round )
+{
+	if( !layersHere() || !hasTacticalMap() )
+		return FALSE;
+	Region3D extent;
+	TheTerrainLogic->getExtent( &extent );
+	const Real bounds[ 4 ] = { extent.lo.x, extent.lo.y, extent.hi.x, extent.hi.y };
+	Coord3D turn;
+	if( !aiDetourWaypoint( from->x, from->y, to->x, to->y, INFLUENCE_CELL_SIZE, bounds, &m_influence, readMix( AITHREAT_AIR_MIX ),
+			&turn.x, &turn.y, straight, round ) )
+		return FALSE;
+	// the turn point's foot on the straight flight, and its offset square to it
+	const Real lineX = to->x - from->x;
+	const Real lineY = to->y - from->y;
+	const Real lineSqr = lineX * lineX + lineY * lineY;
+	const Real along = lineSqr > 0.0f ? ((turn.x - from->x) * lineX + (turn.y - from->y) * lineY) / lineSqr : 0.0f;
+	const Real footX = from->x + lineX * along;
+	const Real footY = from->y + lineY * along;
+	for( Int w = 0; w < (Int)(sizeof( STRIKE_ROUTE_WIDEN ) / sizeof( STRIKE_ROUTE_WIDEN[ 0 ] )); ++w )
+	{
+		via->x = footX + (turn.x - footX) * STRIKE_ROUTE_WIDEN[ w ];
+		via->y = footY + (turn.y - footY) * STRIKE_ROUTE_WIDEN[ w ];
+		if( via->x >= bounds[ 0 ] && via->y >= bounds[ 1 ] && via->x <= bounds[ 2 ] && via->y <= bounds[ 3 ] &&
+				gunsOverFlight( guns, from->x, from->y, via->x, via->y ) == 0 && gunsOverFlight( guns, via->x, via->y, to->x, to->y, ignored ) == 0 )
+		{
+			via->z = TheTerrainLogic->getGroundHeight( via->x, via->y );
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/** A strike the straight flight cannot make, flown round the anti-air instead (map layers, Hard's air layer), by
+	* turnPointRound, when the target, if it is a gun, dies to the strike (airStrikeKills).  The aircraft flies to
+	* the turn point and flyStrikeRoutes sends it in from there. */
+Bool AIPlayer::routeStrike( Object *aircraft, Object *target, const Coord3D *at, const std::vector<AIKnownGun> &guns )
+{
+	if( !layersHere() || !hasTacticalMap() )
+		return FALSE;
+	const ObjectID id = target ? target->getID() : INVALID_ID;
+	for( size_t g = 0; target && g < guns.size(); ++g )
+		if( guns[ g ].m_id == id && guns[ g ].m_airReach > 0.0f && !airStrikeKills( aircraft, target ) )
+			return FALSE;
+	Coord3D via;
+	Real straight = 0.0f, round = -1.0f;
+	if( !turnPointRound( aircraft->getPosition(), at, id, guns, &via, &straight, &round ) )
+		return FALSE;
+	StrikeRoute route;
+	route.aircraft = aircraft->getID();
+	route.target = id;
+	route.at = *at;
+	route.via = via;
+	route.frame = TheGameLogic->getFrame();
+	route.struck = FALSE;
+	m_strikeRoutes.push_back( route );
+	aiOrderMove( aircraft->getAI(), &via );
+	DEBUG_LOG(("AI AIR frame %d player %d '%s' %d flies round to '%s' (%.0f,%.0f) by (%.0f,%.0f): air threat %.0f straight, %.0f round\n",
+		route.frame, m_player->getPlayerIndex(), aircraft->getTemplate()->getName().str(), aircraft->getID(),
+		target ? target->getTemplate()->getName().str() : "a place", at->x, at->y, via.x, via.y, straight, round));
+	return TRUE;
+}
+
+/** An empty jet whose flight home crosses a known anti-air gun flies home round it, to the turn point
+	* turnPointRound finds between it and where it lands.  At the turn point it is idle and empty, and JetAIUpdate
+	* flies it home from there.  Where it lands is its airfield, else our nearest one, else the spot it took off from
+	* with no airfield (JetAIUpdate's return).
+	* ponytail: nearest airfield by straight distance; JetAIUpdate's findSuitableAirfield also wants a free space. */
+void AIPlayer::routeHome( Object *aircraft, const std::vector<AIKnownGun> &guns )
+{
+	const Coord3D *pos = aircraft->getPosition();
+	Coord3D home = *aircraft->getAI()->getJetAIUpdate()->friend_getProducerLocation();
+	const Object *producer = TheGameLogic->findObjectByID( aircraft->getProducerID() );
+	if( producer && !producer->isEffectivelyDead() && producer->isKindOf( KINDOF_FS_AIRFIELD ) )
+		home = *producer->getPosition();
+	else
+	{
+		std::vector<Object *> owned;
+		m_player->iterateObjects( collectOwned, &owned );
+		Real nearest = -1.0f;
+		for( size_t o = 0; o < owned.size(); ++o )
+		{
+			const Object *field = owned[ o ];
+			if( !field->isKindOf( KINDOF_FS_AIRFIELD ) || field->isEffectivelyDead() || field->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) )
+				continue;
+			const Real distSqr = sqr( field->getPosition()->x - pos->x ) + sqr( field->getPosition()->y - pos->y );
+			if( nearest < 0.0f || distSqr < nearest )
+			{
+				nearest = distSqr;
+				home = *field->getPosition();
+			}
+		}
+	}
+	if( gunsOverFlight( guns, pos->x, pos->y, home.x, home.y ) == 0 )
+		return;
+	Coord3D via;
+	Real straight = 0.0f, round = -1.0f;
+	if( !turnPointRound( pos, &home, INVALID_ID, guns, &via, &straight, &round ) )
+		return;
+	aiOrderMove( aircraft->getAI(), &via );
+	DEBUG_LOG(("AI AIR frame %d player %d '%s' %d flies home to (%.0f,%.0f) round by (%.0f,%.0f): air threat %.0f straight, %.0f round\n",
+		TheGameLogic->getFrame(), m_player->getPlayerIndex(), aircraft->getTemplate()->getName().str(), aircraft->getID(),
+		home.x, home.y, via.x, via.y, straight, round));
+}
+
+/** Every routed aircraft at its turn point, or out of time, strikes: its target if that still stands and is known,
+	* the ground it was going for if it stands unseen or was a place.  Its route is kept, struck, until it is empty
+	* or out of time again, so steerAircraft does not judge the strike afresh from wherever the jet turned in.  One
+	* empty is sent home round the guns (routeHome) and let go, and one dead or landed is let go. */
+void AIPlayer::flyStrikeRoutes( void )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Int me = m_player->getPlayerIndex();
+	std::vector<AIKnownGun> guns;
+	Bool gunsRead = FALSE;
+	for( size_t r = 0; r < m_strikeRoutes.size(); )
+	{
+		StrikeRoute &route = m_strikeRoutes[ r ];
+		Object *aircraft = TheGameLogic->findObjectByID( route.aircraft );
+		AIUpdateInterface *ai = aircraft ? aircraft->getAI() : NULL;
+		const JetAIUpdate *jet = ai ? ai->getJetAIUpdate() : NULL;
+		if( jet == NULL || aircraft->isEffectivelyDead() || !aircraft->isAirborneTarget() )
+		{
+			m_strikeRoutes.erase( m_strikeRoutes.begin() + r );
+			continue;
+		}
+		if( jet->isOutOfSpecialReloadAmmo() )
+		{
+			if( !route.struck )
+				DEBUG_LOG(("AI AIR frame %d player %d '%s' %d is out of ammo before its turn point, its route to (%.0f,%.0f) ends\n", now, me,
+					aircraft->getTemplate()->getName().str(), aircraft->getID(), route.at.x, route.at.y));
+			if( !gunsRead )
+			{
+				collectKnownGuns( &guns );
+				gunsRead = TRUE;
+			}
+			routeHome( aircraft, guns );
+			m_strikeRoutes.erase( m_strikeRoutes.begin() + r );
+			continue;
+		}
+		const Coord3D *pos = aircraft->getPosition();
+		if( route.struck )
+		{
+			if( now < route.frame + STRIKE_ROUTE_MAX_FRAMES )
+				++r;
+			else
+				m_strikeRoutes.erase( m_strikeRoutes.begin() + r );
+			continue;
+		}
+		if( sqr( pos->x - route.via.x ) + sqr( pos->y - route.via.y ) > sqr( STRIKE_ROUTE_SLACK ) && now < route.frame + STRIKE_ROUTE_MAX_FRAMES )
+		{
+			++r;
+			continue;
+		}
+		Object *target = TheGameLogic->findObjectByID( route.target );
+		Bool strikes = TRUE;
+		if( target && !target->isEffectivelyDead() && observerKnowsAbout( target, me ) )
+			ai->aiAttackObject( target, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+		else if( route.target == INVALID_ID || (target && !target->isEffectivelyDead()) )
+			ai->aiAttackPosition( &route.at, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+		else
+		{
+			strikes = FALSE;
+			if( jet->friend_needsRunway() )
+				ai->aiIdle( CMD_FROM_AI );
+		}
+		DEBUG_LOG(("AI AIR frame %d player %d '%s' %d turns in on its strike at (%.0f,%.0f)\n", now, me,
+			aircraft->getTemplate()->getName().str(), aircraft->getID(), route.at.x, route.at.y));
+		if( strikes )
+		{
+			route.struck = TRUE;
+			route.frame = now;
+			++r;
+		}
+		else
+			m_strikeRoutes.erase( m_strikeRoutes.begin() + r );
 	}
 }
 
@@ -15250,7 +18343,7 @@ void AIPlayer::steerHealer( Int slot, const std::vector<AIKnownGun> &guns )
 			patient ? patient->getTemplate()->getName().str() : "",
 			out, nearest ? (Real)sqrt( nearestSqr ) : 0.0f, nearest ? nearest->m_reach : 0.0f));
 	}
-	ai->aiMoveToPosition( &spot, CMD_FROM_AI );
+	aiOrderMove( ai, &spot );
 	duty.spot = spot;
 	duty.phase = phase;
 	duty.target = patientID;
@@ -15328,13 +18421,13 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 			if( (lastHit != 0 && now - lastHit < HEALER_HIT_FRAMES) || deepestReach( guns, pos->x, pos->y, TRUE ) > -HELIX_GUN_MARGIN )
 			{
 				const Coord3D clear = rearOf( pos, guns, HELIX_GUN_MARGIN );
-				ai->aiMoveToPosition( &clear, CMD_FROM_AI );
+				aiOrderMove( ai, &clear );
 				break;
 			}
 			if( !isAtHome( pos ) )
 			{
 				if( ai->isIdle() )
-					ai->aiMoveToPosition( &home, CMD_FROM_AI );
+					aiOrderMove( ai, &home );
 				break;
 			}
 			if( !bomb->isReady() || health < RAID_DEPART_HEALTH || isBaseUnderAttack() )
@@ -15353,7 +18446,7 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 			duty.targetHealth = -1.0f;
 			duty.phase = RAID_OUT;
 			duty.frame = now;
-			ai->aiMoveToPosition( &entry, CMD_FROM_AI );
+			aiOrderMove( ai, &entry );
 			break;
 		}
 
@@ -15376,14 +18469,14 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 					duty.target = pick->getID();
 					duty.spot = entry;
 					duty.frame = now;
-					ai->aiMoveToPosition( &entry, CMD_FROM_AI );
+					aiOrderMove( ai, &entry );
 					break;
 				}
 				abort = "the way in turned hot";
 			}
 			if( abort )
 			{
-				ai->aiMoveToPosition( &home, CMD_FROM_AI );
+				aiOrderMove( ai, &home );
 				break;
 			}
 			if( ai->isIdle() || sqr( pos->x - duty.spot.x ) + sqr( pos->y - duty.spot.y ) <= sqr( HELIX_REORDER_DISTANCE ) )
@@ -15394,7 +18487,7 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 			}
 			else if( now - duty.frame > RAID_LEG_FRAMES )
 			{
-				ai->aiMoveToPosition( &duty.spot, CMD_FROM_AI );
+				aiOrderMove( ai, &duty.spot );
 				duty.frame = now;
 			}
 			break;
@@ -15408,7 +18501,7 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 					now, m_player->getPlayerIndex(), helix->getTemplate()->getName().str(), duty.id,
 					targetGone ? "nothing" : target->getTemplate()->getName().str(), duty.target, pos->x, pos->y, (now - duty.frame) / LOGICFRAMES_PER_GAME_SECOND,
 					duty.targetHealth, targetGone ? 0.0f : target->getBodyModule()->getMaxHealth()));
-				ai->aiMoveToPosition( &duty.spot, CMD_FROM_AI );
+				aiOrderMove( ai, &duty.spot );
 				duty.phase = RAID_BACK;
 				duty.frame = now;
 			}
@@ -15419,7 +18512,7 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 			else if( now - duty.frame > RAID_RUN_FRAMES )
 				abort = "the run took too long";
 			if( abort )
-				ai->aiMoveToPosition( &duty.spot, CMD_FROM_AI );
+				aiOrderMove( ai, &duty.spot );
 			// The bomb is a persistent ability: it drops again under the Helix every time it recharges, and
 			// an aborted one flies back to its spot the moment the Helix is idle.  Only an order from
 			// outside the AI ends it, and these are all the AI's own, so a raider bombed its way home and
@@ -15439,7 +18532,7 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 				duty.frame = now;
 			}
 			else if( ai->isIdle() || now - duty.frame > RAID_LEG_FRAMES )
-				ai->aiMoveToPosition( &home, CMD_FROM_AI );
+				aiOrderMove( ai, &home );
 			break;
 	}
 	if( abort )
@@ -15454,7 +18547,7 @@ void AIPlayer::flyRaid( Int slot, const std::vector<AIKnownGun> &guns )
 
 void AIPlayer::doHelixes( void )
 {
-	if( !runsOwnAI() || !m_baseCenterSet || m_skillLevel == AISKILL_EASY || measuringWithoutTactics() )
+	if( !runsOwnAI() || !m_baseCenterSet || !aiRatingReaches( m_rating, AISKILL_MEDIUM ) || measuringWithoutTactics() )
 		return;
 	if( (TheGameLogic->getFrame() + computeUpdatePhase( m_player->getPlayerIndex(), HELIX_CHECK_RATE )) % HELIX_CHECK_RATE != 0 )
 		return;
@@ -15535,7 +18628,7 @@ void AIPlayer::doHelixes( void )
 	* AMBULANCE_REPAIR_HEALTH it goes to be repaired.
 	* Before that it parked 150 from the middle of the army and kept cleaning the toxins of the fight it
 	* stood in: 90 of 112 bought in eight 2v2 matches died, each bought again once the bank allowed.
-	* A lost one is now replaced after AMBULANCE_REBUY_FRAMES.
+	* A lost one is now replaced after AMBULANCE_REBUY_SECONDS.
 	*
 	* A patient leaves its team for the default one until it is let out, as a pulled-out veteran does
 	* (pullOutRanked): left in its team, the team's next script order walked it away from the door, and
@@ -15548,6 +18641,8 @@ static const Int AMBULANCE_FIRST_ARMY = 8;
 static const Int AMBULANCE_SECOND_ARMY = 20;
 static const Real AMBULANCE_PATIENT_HEALTH = 0.5f;
 static const Real AMBULANCE_CALL_REACH = 900.0f;
+/** A patient standing this near its Ambulance in its enter order is at the door (doAmbulances). */
+static const Real AMBULANCE_DOOR_REACH = 80.0f;
 #define AMBULANCE_PATIENT_QUIET ((UnsignedInt)(2 * LOGICFRAMES_PER_GAME_SECOND))
 static const Real AMBULANCE_BEHIND = 300.0f;
 static const Real AMBULANCE_HAZARD_REACH = 1500.0f;
@@ -15560,52 +18655,55 @@ static const Real AMBULANCE_REORDER_DISTANCE = 100.0f;
 	* where its own base stood that close to known enemy guns: no ground was clear, and on 32 such matches
 	* the Hard USA pulled back 312 times against 116, at full health and unhit for minutes, cycling between
 	* its wait spot and its base.  On Twilight Flame the share reaches the cap. */
-#define AMBULANCE_HIT_FRAMES( skill ) ((UnsignedInt)( ( 4 + 2 * (skill) ) * LOGICFRAMES_PER_GAME_SECOND ))	///< 4, 6 and 8 seconds
-static const Real AMBULANCE_MARGIN_SHARE[ AISKILL_COUNT ] = { 0.04f, 0.06f, 0.08f };
-static const Real AMBULANCE_MARGIN_MIN[ AISKILL_COUNT ] = { 40.0f, 60.0f, 80.0f };
-static const Real AMBULANCE_MARGIN_MAX[ AISKILL_COUNT ] = { 120.0f, 160.0f, 200.0f };
+static const AIRungInt AMBULANCE_HIT_SECONDS = { { 4, 6, 8 }, AIKNOB_OPEN };
+#define AMBULANCE_HIT_FRAMES( rating ) ((UnsignedInt)( aiRatingLerp( rating, AMBULANCE_HIT_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ))
+static const AIRungReal AMBULANCE_MARGIN_SHARE = { { 0.04f, 0.06f, 0.08f }, AIKNOB_SHARE };
+static const AIRungReal AMBULANCE_MARGIN_MIN = { { 40.0f, 60.0f, 80.0f }, AIKNOB_OPEN };
+static const AIRungReal AMBULANCE_MARGIN_MAX = { { 120.0f, 160.0f, 200.0f }, AIKNOB_OPEN };
 /** A spot it waits at stands this share of the margin farther clear again, so a gun a step closer does
 	* not send it back the moment it gets there. */
 static const Real AMBULANCE_WAIT_SLACK = 0.5f;
 static const Real AMBULANCE_PULLBACK = 400.0f;
 static const Real AMBULANCE_REPAIR_HEALTH = 0.5f;
-#define AMBULANCE_REBUY_FRAMES ((UnsignedInt)(90 * LOGICFRAMES_PER_GAME_SECOND))
 /** Medium keeps one at a time, waits twice as long to replace it and buys half as many in a match.
 	* Each lost one was bought again on Hard every 90 seconds: eight came out of two USA seats in one
 	* 16-minute match (ambA4_700), and a player counted dozens over a long game. */
-static const Int AMBULANCE_MATCH_CAP[ AISKILL_COUNT ] = { 0, 3, 6 };
+static const AIRungInt AMBULANCE_REBUY_SECONDS = { { 180, 180, 90 }, AIKNOB_OPEN };
+static const AIRungInt AMBULANCE_MATCH_CAP = { { 0, 3, 6 }, AIKNOB_OPEN };
 
-Int AIAmbulance_wanted( Int army, Int skill )
+/** By rating, as every knob here: Easy fields none, and a second one is Hard's alone. */
+Int AIAmbulance_wanted( Int army, Real rating )
 {
-	if( skill == AISKILL_EASY )
+	if( !aiRatingReaches( rating, AISKILL_MEDIUM ) )
 		return 0;
-	if( army >= AMBULANCE_SECOND_ARMY && skill >= AISKILL_BRUTAL )
+	if( army >= AMBULANCE_SECOND_ARMY && aiRatingReaches( rating, AISKILL_BRUTAL ) )
 		return 2;
 	return army >= AMBULANCE_FIRST_ARMY ? 1 : 0;
 }
 
-Bool AIAmbulance_rebuyWaits( UnsignedInt now, UnsignedInt lost, Int skill )
+Bool AIAmbulance_rebuyWaits( UnsignedInt now, UnsignedInt lost, Real rating )
 {
-	const UnsignedInt wait = skill >= AISKILL_BRUTAL ? AMBULANCE_REBUY_FRAMES : 2 * AMBULANCE_REBUY_FRAMES;
+	const UnsignedInt wait = (UnsignedInt)( aiRatingLerp( rating, AMBULANCE_REBUY_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND );
 	return lost != 0 && now - lost < wait;
 }
 
-Bool AIAmbulance_mayBuyMore( Int bought, Int skill )
+Bool AIAmbulance_mayBuyMore( Int bought, Real rating )
 {
-	return bought < AMBULANCE_MATCH_CAP[ skill ];
+	return bought < aiRatingLerp( rating, AMBULANCE_MATCH_CAP );
 }
 
 /** How far clear of every known gun it keeps, for bases baseDistance apart. */
-Real AIAmbulance_gunMargin( Real baseDistance, Int skill )
+Real AIAmbulance_gunMargin( Real baseDistance, Real rating )
 {
-	return clamp( AMBULANCE_MARGIN_MIN[ skill ], AMBULANCE_MARGIN_SHARE[ skill ] * baseDistance, AMBULANCE_MARGIN_MAX[ skill ] );
+	return clamp( aiRatingLerp( rating, AMBULANCE_MARGIN_MIN ), aiRatingLerp( rating, AMBULANCE_MARGIN_SHARE ) * baseDistance,
+		aiRatingLerp( rating, AMBULANCE_MARGIN_MAX ) );
 }
 
 /** Hit lately, or a known gun within the margin.  clear is how far outside the reach of the gun that
 	* reaches deepest it stands, below zero when inside it. */
-Bool AIAmbulance_pullsBack( UnsignedInt now, UnsignedInt lastHit, Real clear, Real margin, Int skill )
+Bool AIAmbulance_pullsBack( UnsignedInt now, UnsignedInt lastHit, Real clear, Real margin, Real rating )
 {
-	return clear < margin || (lastHit != 0 && now - lastHit < AMBULANCE_HIT_FRAMES( skill ));
+	return clear < margin || (lastHit != 0 && now - lastHit < AMBULANCE_HIT_FRAMES( rating ));
 }
 
 /** Whether a pull-back moves it to ground clear by spotClear from where it stands clear by hereClear.
@@ -15728,7 +18826,7 @@ void AIPlayer::followPatients( void )
 
 void AIPlayer::doAmbulances( void )
 {
-	if( !runsOwnAI() || !m_baseCenterSet || m_skillLevel == AISKILL_EASY || measuringWithoutTactics() )
+	if( !runsOwnAI() || !m_baseCenterSet || !aiRatingReaches( m_rating, AISKILL_MEDIUM ) || measuringWithoutTactics() )
 		return;
 	if( (TheGameLogic->getFrame() + computeUpdatePhase( m_player->getPlayerIndex(), AMBULANCE_CHECK_RATE )) % AMBULANCE_CHECK_RATE != 0 )
 		return;
@@ -15754,11 +18852,11 @@ void AIPlayer::doAmbulances( void )
 	releaseMended();
 	followPatients();
 
-	const Int wanted = AIAmbulance_wanted( tallyBase( m_player ).army, m_skillLevel );
+	const Int wanted = AIAmbulance_wanted( tallyBase( m_player ).army, m_rating );
 	// no cash hoard to clear: an Ambulance is 600, and a USA at war banks under the hoard all match long.
 	// queueSupportUnit still waits for twice its price
-	if( owned < wanted && AIAmbulance_mayBuyMore( m_ambulancesBought, m_skillLevel ) &&
-			!AIAmbulance_rebuyWaits( TheGameLogic->getFrame(), m_ambulanceLost, m_skillLevel ) && !isBaseUnderAttack() && !scoutInQueue() )
+	if( owned < wanted && AIAmbulance_mayBuyMore( m_ambulancesBought, m_rating ) &&
+			!AIAmbulance_rebuyWaits( TheGameLogic->getFrame(), m_ambulanceLost, m_rating ) && !isBaseUnderAttack() && !scoutInQueue() )
 	{
 		std::vector<Object *> factories;
 		m_player->iterateObjects( collectFactories, &factories );
@@ -15828,6 +18926,29 @@ void AIPlayer::steerAmbulance( Int slot, const std::vector<AIKnownGun> &guns )
 		rider->getAI()->aiExit( ambulance, CMD_FROM_AI );
 	}
 
+	// One that walked up to the door and stands there in its enter order never gets in: six Hard USA
+	// mirrors on Twilight Flame had patients 25 to 56 from their Ambulance for 19 to 84 seconds until the
+	// order lapsed, and one called again from there was inside a second later.  So it is called again
+	// from the door, whatever the Ambulance is doing (a cleanup or a pull-back skips the call below).
+	std::vector<Object *> waiting;
+	m_player->iterateObjects( collectOwned, &waiting );
+	for( size_t w = 0; w < waiting.size(); ++w )
+	{
+		Object *obj = waiting[ w ];
+		AIUpdateInterface *walkerAI = obj->getAI();
+		if( obj->isEffectivelyDead() || obj->isContained() || walkerAI == NULL || walkerAI->getCurrentStateID() != AI_ENTER ||
+				walkerAI->getGoalObject() != ambulance )
+			continue;
+		const Real doorSqr = sqr( obj->getPosition()->x - pos->x ) + sqr( obj->getPosition()->y - pos->y );
+		// not only the ones standing still: a stuck one reads as moving, jogging on the spot
+		if( doorSqr <= sqr( AMBULANCE_DOOR_REACH ) && hold->isValidContainerFor( obj, TRUE ) )
+		{
+			walkerAI->aiEnter( ambulance, CMD_FROM_AI );
+			DEBUG_LOG(("AI AMBULANCE frame %d player %d '%s' %d calls '%s' %d in again from its door, %.0f away\n", now, m_player->getPlayerIndex(),
+				ambulance->getTemplate()->getName().str(), duty.id, obj->getTemplate()->getName().str(), obj->getID(), (Real)sqrt( doorSqr )));
+		}
+	}
+
 	const StateID state = ai->getCurrentStateID();
 	const BodyModuleInterface *body = ambulance->getBodyModule();
 
@@ -15843,12 +18964,12 @@ void AIPlayer::steerAmbulance( Int slot, const std::vector<AIKnownGun> &guns )
 	Coord3D enemyPos;
 	const Bool enemyPlaced = enemy && enemyStartGuess( enemy->getPlayerIndex(), &enemyPos );
 	const Real margin = enemyPlaced ?
-		AIAmbulance_gunMargin( (Real)sqrt( sqr( enemyPos.x - m_baseCenter.x ) + sqr( enemyPos.y - m_baseCenter.y ) ), m_skillLevel ) :
-		AMBULANCE_MARGIN_MAX[ m_skillLevel ];
+		AIAmbulance_gunMargin( (Real)sqrt( sqr( enemyPos.x - m_baseCenter.x ) + sqr( enemyPos.y - m_baseCenter.y ) ), m_rating ) :
+		aiRatingLerp( m_rating, AMBULANCE_MARGIN_MAX );
 	const Real spotMargin = margin * (1.0f + AMBULANCE_WAIT_SLACK);
 	const Real hereClear = -reach;
 	const UnsignedInt lastHit = body->getLastDamageTimestamp();
-	if( AIAmbulance_pullsBack( now, lastHit, hereClear, margin, m_skillLevel ) )
+	if( AIAmbulance_pullsBack( now, lastHit, hereClear, margin, m_rating ) )
 	{
 		const Bool hitSinceLook = lastHit != 0 && now - lastHit < (UnsignedInt)AMBULANCE_CHECK_RATE;
 		const Real sentClear = -deepestReach( guns, duty.spot.x, duty.spot.y, FALSE );
@@ -16109,6 +19230,15 @@ static const Real RANK_RATIO_STEP = 0.25f;
 static const Real RANK_UNHURT = 0.9f;
 /** How near a unit's own goal has to be to where pullOutRanked would send it to count as on its way. */
 static const Real RANK_GOAL_SLACK = 50.0f;
+/** Medium and up leave a hurt ranked unit where it fights while the map shows an enemy reach on it. */
+static const AIRungReal RANK_PULL_WAITS_FOR_CLEAR = { { 0.0f, 1.0f, 1.0f }, AIKNOB_GATED };
+/** A dear unit is worth keeping at any rank: an Overlord, a Paladin, a Tomahawk or a Scud Launcher at rank 0 fought
+	* to its death where a human pulls it out to be mended.  One that cost DEAR_UNIT_COST or more leaves below this
+	* share of its health, from Medium up, rising past Hard and never above DEAR_PULL_HEALTH_MOST. */
+static const Int DEAR_UNIT_COST = 1000;
+static const AIRungReal DEAR_PULL_HEALTH = { { 0.0f, 0.25f, 0.3f }, AIKNOB_GATED };
+static const Real DEAR_PULL_HEALTH_MOST = 0.4f;
+static const Real DEAR_STAYS_WINNING = 2.0f;	///< a team's fight this far in its favour keeps its dear units (-aiknobsoff dearstay)
 
 Bool AIRetreat_rankPullsOut( Int rank, Real healthFraction, Bool inFight, Real ratio, Real retreatRatio )
 {
@@ -16119,8 +19249,42 @@ Bool AIRetreat_rankPullsOut( Int rank, Real healthFraction, Bool inFight, Real r
 	return inFight && healthFraction < RANK_UNHURT && ratio < min( retreatRatio * (1.0f + RANK_RATIO_STEP * rank), 1.0f );
 }
 
-/** Ties go to the first in the object list. */
-Object *aiFindMender( Player *player, Object *unit, CommandSourceType cmdSource )
+/** How far a finished building of ours mends the units round it (a Propaganda Tower and its kin), 0 for none. */
+Real aiMendRadius( const Object *building )
+{
+	static const NameKeyType key_tower = NAMEKEY("PropagandaTowerBehavior");
+	if( building->isEffectivelyDead() || building->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) )
+		return 0.0f;
+	const PropagandaTowerBehavior *tower = (const PropagandaTowerBehavior *)building->findUpdateModule( key_tower );
+	return tower ? tower->getMendRadius() : 0.0f;
+}
+
+/** A finished tunnel of ours with room for the unit: the network mends a rider whole in TimeForFullHeal. */
+static Bool tunnelMends( const Object *unit, const Object *building, CommandSourceType cmdSource )
+{
+	ContainModuleInterface *contain = building->getContain();
+	return contain && contain->isTunnelContain() && !building->isEffectivelyDead() && !building->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) &&
+		TheActionManager->canEnterObject( unit, building, cmdSource, CHECK_CAPACITY );
+}
+
+/** The order into a dock that repairs or heals it, or into a tunnel; FALSE when the mender takes it neither way
+	* (a heal aura, which it stands in). */
+static Bool sendToMender( Object *unit, Object *mender )
+{
+	if( TheActionManager->canGetRepairedAt( unit, mender, CMD_FROM_AI ) )
+		unit->getAI()->aiGetRepaired( mender, CMD_FROM_SCRIPT );
+	else if( TheActionManager->canGetHealedAt( unit, mender, CMD_FROM_AI ) )
+		unit->getAI()->aiGetHealed( mender, CMD_FROM_SCRIPT );
+	else if( tunnelMends( unit, mender, CMD_FROM_AI ) )
+		unit->getAI()->aiEnter( mender, CMD_FROM_SCRIPT );
+	else
+		return FALSE;
+	return TRUE;
+}
+
+/** Ties go to the first in the object list.  With auras, a heal aura (stood in) and a tunnel (ridden) count
+	* too: before them a hurt GLA vehicle had nowhere to go and a China one only its War Factory. */
+Object *aiFindMender( Player *player, Object *unit, CommandSourceType cmdSource, Bool auras )
 {
 	std::vector<Object *> owned;
 	player->iterateObjects( collectOwned, &owned );
@@ -16128,8 +19292,10 @@ Object *aiFindMender( Player *player, Object *unit, CommandSourceType cmdSource 
 	Real bestSqr = 0.0f;
 	for( std::vector<Object *>::const_iterator o = owned.begin(); o != owned.end(); ++o )
 	{
-		if( !(*o)->isKindOf( KINDOF_STRUCTURE ) ||
-				!(TheActionManager->canGetRepairedAt( unit, *o, cmdSource ) || TheActionManager->canGetHealedAt( unit, *o, cmdSource )) )
+		if( !(*o)->isKindOf( KINDOF_STRUCTURE ) )
+			continue;
+		if( !(TheActionManager->canGetRepairedAt( unit, *o, cmdSource ) || TheActionManager->canGetHealedAt( unit, *o, cmdSource )) &&
+				!( auras && ( aiMendRadius( *o ) > 0.0f || tunnelMends( unit, *o, cmdSource ) ) ) )
 			continue;
 		const Real distSqr = sqr( (*o)->getPosition()->x - unit->getPosition()->x ) + sqr( (*o)->getPosition()->y - unit->getPosition()->y );
 		if( best == NULL || distSqr < bestSqr )
@@ -16153,11 +19319,18 @@ void AIPlayer::pullOutRanked( Team *team, Bool inFight, Real ratio )
 {
 	const UnsignedInt now = TheGameLogic->getFrame();
 	std::vector<Object *> pulled;
+	Int waitsForClear = -1;		// RANK_PULL_WAITS_FOR_CLEAR, read once a candidate needs it
+	const Real dearHealth = runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_DEAR_PULL ) != 0 ) ?
+		min( aiRatingLerp( m_rating, DEAR_PULL_HEALTH ), DEAR_PULL_HEALTH_MOST ) : 0.0f;
 	for( DLINK_ITERATOR<Object> objIter = team->iterate_TeamMemberList(); !objIter.done(); objIter.advance() )
 	{
 		Object *obj = objIter.cur();
 		const Int rank = (Int)obj->getVeterancyLevel();
-		if( rank <= LEVEL_REGULAR || obj->isEffectivelyDead() || obj->isContained() || !retreatCanOrderHome( obj ) ||
+		const Real unitDearHealth = identityOn() ? m_identity->pullHealth( obj, dearHealth ) : dearHealth;
+		// a dozer or a gatherer has a job of its own, and pulled it stopped building: 18 of the first 60 sent
+		const Bool dear = rank <= LEVEL_REGULAR && unitDearHealth > 0.0f && !obj->isKindOf( KINDOF_DOZER ) && !obj->isKindOf( KINDOF_HARVESTER ) &&
+			obj->getTemplate()->calcCostToBuild( m_player ) >= DEAR_UNIT_COST;
+		if( (rank <= LEVEL_REGULAR && !dear) || obj->isEffectivelyDead() || obj->isContained() || !retreatCanOrderHome( obj ) ||
 				obj->getBodyModule() == NULL || obj->getAI()->hasTunnelTrip() )
 			continue;
 		const TacticalStep *row = findTacticalStep( obj->getID() );
@@ -16175,26 +19348,58 @@ void AIPlayer::pullOutRanked( Team *team, Bool inFight, Real ratio )
 		if( state == AI_DOCK || state == AI_ENTER || state >= 1000 )
 			continue;
 		const Real health = obj->getBodyModule()->getHealth() / obj->getBodyModule()->getMaxHealth();
-		if( !AIRetreat_rankPullsOut( rank, health, inFight, ratio, getSkillProfile()->m_retreatTtkRatio ) )
+		// a ranked one leaves on its health at the rule's share, or at the general's own when that is higher
+		// (AIIdentity::rankPullHealth)
+		if( dear ? health >= unitDearHealth :
+				!( AIRetreat_rankPullsOut( rank, health, inFight, ratio, getSkillProfile()->m_retreatTtkRatio ) ||
+					 ( identityOn() && health < m_identity->rankPullHealth( obj, RANK_HEALTH_BASE + RANK_HEALTH_STEP * rank ) ) ) )
 			continue;
-		Object *mender = aiFindMender( m_player, obj, CMD_FROM_AI );
+		// a dear one in a fight its team is winning stays in it: walked out alone it died on the way, two Overlords
+		// of an 8-seat Twilight Flame match pulled at 19 and 26 to 1, 900 and 1,150 from their War Factory, one
+		// to a Tomahawk 1.6 s later.  The fight is over soon and the team round it is its cover
+		if( dear && inFight && ratio >= DEAR_STAYS_WINNING && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_DEAR_STAY ) != 0 ) )
+			continue;
+		// one standing inside a reach the map shows for its class fights on where it is, and goes once it is clear.
+		// Walked out hurt, it died on the way: in eight Hard Air Force against China matches on Tournament Desert
+		// 867 of China's pulled veterans and 510 of the Air Force's died within 15 s, nearly all inside 3 s and
+		// 100 feet of where they were pulled, shooting nothing
+		if( waitsForClear < 0 )
+		{
+			waitsForClear = aiRatingLerp( m_rating, RANK_PULL_WAITS_FOR_CLEAR ) > 0.0f && !measuringWithoutTactics() ? 1 : 0;
+			if( waitsForClear )
+				ensureInfluence();
+		}
+		if( waitsForClear && m_influence.enemyAt( obj->getPosition()->x, obj->getPosition()->y, unitMix( obj ) ) > 0.0f )
+			continue;
+		Object *mender = aiFindMender( m_player, obj, CMD_FROM_AI, mendersHere() );
 		if( mender == NULL && isAtHome( obj->getPosition() ) )
 			continue;		// home already, and nothing there mends it
+		const Bool docks = mender && ( TheActionManager->canGetRepairedAt( obj, mender, CMD_FROM_AI ) || TheActionManager->canGetHealedAt( obj, mender, CMD_FROM_AI ) );
+		const Bool tunnel = mender && !docks && tunnelMends( obj, mender, CMD_FROM_AI );
 		// one already walking there from an earlier pass whose row has since gone
 		const Coord3D *to = mender ? mender->getPosition() : &m_baseCenter;
 		const Coord3D *goal = obj->getAI()->getGoalPosition();
 		if( obj->getAI()->isMoving() && goal && sqr( goal->x - to->x ) + sqr( goal->y - to->y ) < sqr( RANK_GOAL_SLACK ) )
 			continue;
+		if( !takeAttention() )
+			continue;		// no attention left for it this turn: the next pass pulls it
 		leaveTacticsAlone( obj->getID() );
 		TacticalStep *step = tacticalStepFor( obj->getID() );
 		step->fallingBack = FALSE;
 		step->fallbackFrom = *obj->getPosition();
 		step->fallbackFrame = now;
-		stepCalmly( obj, step, to );
-		if( mender && TheActionManager->canGetRepairedAt( obj, mender, CMD_FROM_AI ) )
-			obj->getAI()->aiGetRepaired( mender, CMD_FROM_SCRIPT );
-		else if( mender )
-			obj->getAI()->aiGetHealed( mender, CMD_FROM_SCRIPT );
+		step->hurtAt = health;
+		step->hurtTeam = team != m_player->getDefaultTeam() ? team->getID() : TEAM_ID_INVALID;
+		// to a dock or a tunnel it walks round the reach the map shows first and is sent in once it stands there
+		// (releaseMended).  Sent in at once, the dock's own path went straight through it: in 12 Elo 4200
+		// Twilight Flame 4v4 games Overlords and Emperors died on the walk home from losing fights 38 times
+		const Bool roundFirst = ( docks || tunnel ) && routeHomeHere() && walkCalmlyRound( obj, step, to, TRUE );
+		if( !roundFirst && ( docks || tunnel ) )
+			stepCalmly( obj, step, to );		// the dock or enter order below takes the walk over
+		else if( !roundFirst )
+			walkCalmlyRound( obj, step, to );		// home, or into a heal aura, where it stands (releaseMended)
+		if( !roundFirst && ( docks || tunnel ) )
+			sendToMender( obj, mender );
 		DEBUG_LOG(("AI VETERAN frame %d player %d pulls '%s' %d rank %d out at %.0f%% health, fight %.2f%s, state %d, %.0f from %s, now state %d\n", now,
 			m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), obj->getID(), rank, health * 100.0f,
 			inFight ? ratio : 0.0f, inFight ? "" : " (none)", (Int)state,
@@ -16214,24 +19419,81 @@ void AIPlayer::pullOutRanked( Team *team, Bool inFight, Real ratio )
 	* to being recruitable.  A patient still inside stays out of reach.
 	* ponytail: any ranked or infantry default-team unit not recruitable counts as one of ours; a script that
 	* marks such a unit unrecruitable would see it undone. */
+Bool AIRetreat_mendedEnough( Real healthFraction, Real hurtAt );
+static const Real TUNNEL_MENDED_HEALTH = 0.99f;	///< a rider mended this far leaves the tunnel it was sent into
+static const Real MEND_DOCK_REACH = 300.0f;	///< one that walked round to its mender is sent in when it stands this near
+static const UnsignedInt MEND_WALK_SECONDS = 120;	///< ... and no later after the pull, in game seconds: a dock that will not take it frees it
+
+/** Within the reach of a heal aura of this player's. */
+static Bool standsInMendAura( Player *player, const Object *obj )
+{
+	std::vector<Object *> owned;
+	player->iterateObjects( collectOwned, &owned );
+	for( size_t o = 0; o < owned.size(); ++o )
+	{
+		if( !owned[ o ]->isKindOf( KINDOF_STRUCTURE ) )
+			continue;
+		const Real reach = aiMendRadius( owned[ o ] );
+		if( reach > 0.0f && sqr( owned[ o ]->getPosition()->x - obj->getPosition()->x ) + sqr( owned[ o ]->getPosition()->y - obj->getPosition()->y ) <= sqr( reach ) )
+			return TRUE;
+	}
+	return FALSE;
+}
+
 void AIPlayer::releaseMended( void )
 {
 	for( DLINK_ITERATOR<Object> m = m_player->getDefaultTeam()->iterate_TeamMemberList(); !m.done(); m.advance() )
 	{
 		Object *obj = m.cur();
 		AIUpdateInterface *ai = obj->getAI();
-		if( ai == NULL || ai->isRecruitable() || obj->isEffectivelyDead() || obj->isContained() ||
-				(obj->getVeterancyLevel() <= LEVEL_REGULAR && !obj->isKindOf( KINDOF_INFANTRY )) )
+		if( ai == NULL || ai->isRecruitable() || obj->isEffectivelyDead() )
 			continue;
+		// a dear one at rank 0 that pullOutRanked sent out: before this it was never let go, and a mended
+		// Overlord stood beside its War Factory for the rest of the match
+		const TacticalStep *row = findTacticalStep( obj->getID() );
+		const Bool dear = mendersHere() && obj->getTemplate()->calcCostToBuild( m_player ) >= DEAR_UNIT_COST;	// ponytail: as the ranked, any such unrecruitable one
+		if( obj->getVeterancyLevel() <= LEVEL_REGULAR && !obj->isKindOf( KINDOF_INFANTRY ) && !dear )
+			continue;
+		const BodyModuleInterface *body = obj->getBodyModule();
+		const Real health = body ? body->getHealth() / body->getMaxHealth() : 1.0f;
+		if( obj->isContained() )
+		{
+			// sent into a tunnel to be mended, and whole: out by the mouth it went in at
+			Object *tunnel = obj->getContainedBy();
+			if( row && row->hurtAt > 0.0f && health >= TUNNEL_MENDED_HEALTH && tunnel && tunnel->getContain() &&
+					tunnel->getContain()->isTunnelContain() && !ai->isMoving() )
+			{
+				DEBUG_LOG(("AI VETERAN frame %d player %d lets '%s' %d out of '%s' %d mended, %.0f%% health\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
+					obj->getTemplate()->getName().str(), obj->getID(), tunnel->getTemplate()->getName().str(), tunnel->getID(), health * 100.0f));
+				ai->aiExit( tunnel, CMD_FROM_AI );
+			}
+			continue;
+		}
 		// never the capturer: mid-capture it reads as idle, and a script team recruited it off the derrick
-		if( obj->getID() == m_capturerID )
+		if( isCapturer( obj->getID() ) )
 			continue;
 		const StateID state = ai->getCurrentStateID();
 		if( state == AI_DOCK || state == AI_ENTER || state >= 1000 || ai->isMoving() )
 			continue;
+		// standing in a heal aura short of mended: a while yet
+		if( mendersHere() && !AIRetreat_mendedEnough( health, row ? row->hurtAt : 0.0f ) && standsInMendAura( m_player, obj ) )
+			continue;
+		// walked round to a dock or a tunnel short of mended (pullOutRanked): sent in now, while the pull is fresh
+		if( row && row->hurtAt > 0.0f && row->fallbackFrame != 0 && TheGameLogic->getFrame() - row->fallbackFrame < MEND_WALK_SECONDS * LOGICFRAMES_PER_GAME_SECOND &&
+				!AIRetreat_mendedEnough( health, row->hurtAt ) && routeHomeHere() )
+		{
+			Object *mender = aiFindMender( m_player, obj, CMD_FROM_AI, mendersHere() );
+			if( mender && sqr( mender->getPosition()->x - obj->getPosition()->x ) + sqr( mender->getPosition()->y - obj->getPosition()->y ) <= sqr( MEND_DOCK_REACH ) &&
+					sendToMender( obj, mender ) )
+			{
+				DEBUG_LOG(("AI VETERAN frame %d player %d sends '%s' %d into '%s' %d after the walk round, %.0f%% health\n", TheGameLogic->getFrame(),
+					m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), obj->getID(), mender->getTemplate()->getName().str(), mender->getID(), health * 100.0f));
+				continue;
+			}
+		}
 		ai->setIsRecruitable( TRUE );
 		DEBUG_LOG(("AI VETERAN frame %d player %d frees '%s' %d at %.0f%% health\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
-			obj->getTemplate()->getName().str(), obj->getID(), obj->getBodyModule()->getHealth() / obj->getBodyModule()->getMaxHealth() * 100.0f));
+			obj->getTemplate()->getName().str(), obj->getID(), health * 100.0f));
 	}
 }
 
@@ -16351,9 +19613,10 @@ void AIPlayer::doRetreats( void )
 			TheTerrainLogic->getExtent( &map );
 			const Real bounds[ 4 ] = { map.lo.x, map.lo.y, map.hi.x, map.hi.y };
 			ensureInfluence();
+			const AIThreatMix retreating = teamMix( team );
 			const Bool shortOfHome = !measuringWithoutTactics() &&
 				aiRetreatFallbackPoint( centre.x, centre.y, m_baseCenter.x, m_baseCenter.y, INFLUENCE_CELL_SIZE,
-					enemyGuns.empty() ? NULL : &enemyGuns[ 0 ], (Int)enemyGuns.size() / 3, bounds, &fallback.x, &fallback.y, &m_influence );
+					enemyGuns.empty() ? NULL : &enemyGuns[ 0 ], (Int)enemyGuns.size() / 3, bounds, &fallback.x, &fallback.y, &m_influence, &retreating );
 			if( shortOfHome )
 				fallback.z = TheTerrainLogic->getGroundHeight( fallback.x, fallback.y );
 			const Real homeX = m_baseCenter.x - centre.x;
@@ -16415,7 +19678,10 @@ void AIPlayer::doRetreats( void )
 					step->fallingBack = shortOfHome;
 					step->fallbackFrom = centre;
 					step->fallbackFrame = TheGameLogic->getFrame();
-					stepCalmly( obj, step, &fallback );
+					// one sent on its own exchange is one too hurt to stay, and comes back when it has mended
+					const BodyModuleInterface *body = obj->getBodyModule();
+					step->hurtAt = !profile->m_retreatTeams && body ? body->getHealth() / body->getMaxHealth() : 0.0f;
+					walkCalmlyRound( obj, step, &fallback );
 				}
 			}
 			if( ordered > 0 )
@@ -16482,6 +19748,10 @@ static Real fixedGunPower( const Object *obj, Real *reach )
 	return power;
 }
 
+static Bool lowerObjectID( const Object *a, const Object *b );
+
+/** Walked in ObjectID order: the partition's own order differs after a load, and the sums, the armies
+	* and the gun list built here come out of it. */
 void AIPlayer::measureFight( const Coord3D *centre, Bool countHolders, Real *myHealth, Real *myPower,
 														 Real *enemyHealth, Real *enemyPower, std::vector<Real> *enemyGuns, Real *advantage, Real *defencePower )
 {
@@ -16499,10 +19769,14 @@ void AIPlayer::measureFight( const Coord3D *centre, Bool countHolders, Real *myH
 	SimpleObjectIterator *nearby = ThePartitionManager->iterateObjectsInRange(
 			centre, RETREAT_ENGAGEMENT_RADIUS, FROM_CENTER_2D, filters );
 	hold.hold( nearby );
+	std::vector<Object *> met;
 	for( Object *e = nearby->first(); e; e = nearby->next() )
+		if( !e->isKindOf( KINDOF_PROJECTILE ) )
+			met.push_back( e );
+	std::sort( met.begin(), met.end(), lowerObjectID );
+	for( size_t m = 0; m < met.size(); ++m )
 	{
-		if( e->isKindOf( KINDOF_PROJECTILE ) )
-			continue;
+		Object *e = met[ m ];
 		const Bool fixed = e->isKindOf( KINDOF_STRUCTURE ) || e->isKindOf( KINDOF_IMMOBILE );
 
 		if( e->getControllingPlayer() == m_player )
@@ -16628,7 +19902,7 @@ void AIPlayer::measureFight( const Coord3D *centre, Bool countHolders, Real *myH
 		}
 	}
 	if( advantage )
-		*advantage = armyAdvantage( mine, theirs );
+		*advantage = armyAdvantage( mine, theirs, aiCreditsManual( m_player ) );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -16728,6 +20002,8 @@ Bool AIPlayer::doFallback( Team *team )
 			continue;
 		step->fallingBack = FALSE;
 		step->fallbackFrame = 0;		// free to be pulled out of the next fight, unless it is walked home below
+		const Real hurtAt = step->hurtAt;		// and still hurt only on that walk
+		step->hurtAt = 0.0f;
 		if( obj->isEffectivelyDead() || obj->getAI() == NULL )
 			continue;
 		// One that is already on its way somewhere was given that by its script, the home guard or a
@@ -16755,7 +20031,8 @@ Bool AIPlayer::doFallback( Team *team )
 		{
 			leaveTacticsAlone( obj->getID() );
 			step->fallbackFrame = now;		// the walk home doRetreats leaves alone
-			stepCalmly( obj, step, &m_baseCenter );
+			step->hurtAt = hurtAt;
+			walkCalmlyRound( obj, step, &m_baseCenter );
 		}
 	}
 	return TRUE;
@@ -16814,6 +20091,41 @@ static Real groundAttackRange( const Object *obj )
 	{
 		const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)slot );
 		if( weapon == NULL || (weapon->getTemplate()->getAntiMask() & WEAPON_ANTI_GROUND) == 0 )
+			continue;
+		const Real range = weapon->getAttackRange( obj );
+		if( range > best )
+			best = range;
+	}
+	return best;
+}
+
+/** ... and with riders who shoot out of it, the longest of theirs too: a Humvee of missile men reaches as far as
+	* their missiles, past its own gun. */
+static Real groundAttackRangeWithRiders( const Object *obj )
+{
+	Real best = groundAttackRange( obj );
+	const ContainModuleInterface *contain = obj->getContain();
+	if( contain == NULL || contain->getContainCount() == 0 || contain->isGarrisonable() )
+		return best;
+	const ContainedItemsList *riders = contain->getContainedItemsList();
+	if( riders == NULL )
+		return best;
+	for( ContainedItemsList::const_iterator it = riders->begin(); it != riders->end(); ++it )
+	{
+		if( contain->isPassengerAllowedToFire( (*it)->getID() ) )
+			best = max( best, groundAttackRange( *it ) );
+	}
+	return best;
+}
+
+/** ... and the longest that can hit an aircraft, for the influence map's air layer. */
+static Real airAttackRange( const Object *obj )
+{
+	Real best = 0.0f;
+	for( Int slot = PRIMARY_WEAPON; slot < WEAPONSLOT_COUNT; ++slot )
+	{
+		const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)slot );
+		if( weapon == NULL || (weapon->getTemplate()->getAntiMask() & WEAPON_ANTI_AIRBORNE_VEHICLE) == 0 )
 			continue;
 		const Real range = weapon->getAttackRange( obj );
 		if( range > best )
@@ -16890,6 +20202,15 @@ void AIPlayer::keepSiegeBehind( void )
 		spot.z = TheTerrainLogic->getGroundHeight( spot.x, spot.y );
 		if( sqr( gun->getPosition()->x - spot.x ) + sqr( gun->getPosition()->y - spot.y ) <= sqr( SIEGE_SLACK ) )
 			continue;
+		// one behind the front and already driving to within a trail of its place keeps its order, and is sent
+		// again once it gets there or gets ahead.  Every order is a new path and a stop while it comes: in six
+		// eight-seat Insane matches 48,439 of 64,770 of these orders went to a gun whose last one, under three
+		// seconds old, was within 40 of the same spot, the rest mostly a front's two seconds of walk further on,
+		// and the guns rolled forward in jerks
+		const Bool gunAhead = sqr( gun->getPosition()->x - base.x ) + sqr( gun->getPosition()->y - base.y ) > frontSqr;
+		const Coord3D *goal = gun->getAI()->getGoalPosition();
+		if( !gunAhead && !gun->getAI()->isIdle() && goal && sqr( goal->x - spot.x ) + sqr( goal->y - spot.y ) <= sqr( max( trail, SIEGE_SLACK ) ) )
+			continue;
 		gun->getAI()->aiAttackMoveToPosition( &spot, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
 		++sent;
 		if( sqr( gun->getPosition()->x - base.x ) + sqr( gun->getPosition()->y - base.y ) > frontSqr )
@@ -16905,7 +20226,7 @@ void AIPlayer::keepSiegeBehind( void )
 	* quickest ground unit covers between two looks: at 45 an idle unit that picked the defence as its next
 	* target was past the edge before the next look, and the Air Force lost more of those than before. */
 #define EDGE_RATE ((Int)(LOGICFRAMES_PER_GAME_SECOND))
-static const Real EDGE_ODDS[ AISKILL_COUNT ] = { 0.0f, 1.0f, 1.25f };
+static const AIRungReal EDGE_ODDS = { { 0.0f, 1.0f, 1.25f }, AIKNOB_OPEN };
 static const Real EDGE_LOOKAHEAD = 120.0f;
 static const Real EDGE_WAIT = 90.0f;
 /** A wait spot another gun covers moves out by EDGE_WAIT, this many times at most before the unit goes home. */
@@ -16921,6 +20242,17 @@ static const Real RESUME_GOAL_SLACK = 30.0f;
 	* garrisoned warehouse, and stood plinking at it 97 times in four matches.  A gun already walking to
 	* within this of its spot is left to walk. */
 static const Real SHELL_WALK = 200.0f;
+/** ... and a siege gun (isSiegeGun) this far while it waits at home, or while known guns hold the attacks
+	* back (attackBeatsGuns): its team waits at the gathering point, up to three minutes for the guns, and
+	* its SCUD Launchers and Inferno Cannons waited with it, a long walk from any defence and never in reach
+	* of one.  Not one gun fired a shell in 54 matches of the turtle bench. */
+static const Real SIEGE_SHELL_WALK = 1500.0f;
+/** The siege lead (-aiknobsoff siegelead): above Hard a siege gun out with a wave walks this much further a rating
+	* point past Hard for a known defence, from SHELL_WALK up to SIEGE_SHELL_WALK (417 at 2200, 1,500 by 4200).  Nothing
+	* past Hard bought fighting: the extra rating went into money and tempo, and Elo 2800 killed fewer defences than
+	* 1800 on the turtle bench (7.5 against 8.8).  Not a rated table: it is SHELL_WALK at Hard and below, where a
+	* table's slope would have to come from Medium. */
+static const Real SIEGE_LEAD_PER_RATING = 0.542f;
 static const Real SHELL_INSET = 10.0f;
 #define SHELL_MAX_FRAMES ((Real)(60.0f * LOGICFRAMES_PER_GAME_SECOND))
 static const Real SHELL_SPOT_SLACK = 60.0f;
@@ -16938,10 +20270,10 @@ static Bool otherDefenceCovers( const std::vector<KnownDefence> &defences, size_
 }
 
 /** A unit with nothing to shoot goes after the nearest known defence its primary gun outreaches, up to
-	* SHELL_WALK past its range, that it would bring down alone within SHELL_MAX_FRAMES, from a spot inside its
+	* walk past its range, that it would bring down alone within SHELL_MAX_FRAMES, from a spot inside its
 	* range that no other known gun covers.  It walks to that spot first and opens fire from there: told to
 	* attack from afar, it took its own way in and could stop under the next gun.  The defence's index, or -1. */
-static Int shellDefence( const Player *player, Object *obj, Real range, const std::vector<KnownDefence> &defences )
+static Int shellDefence( const Player *player, Object *obj, Real range, Real walk, const std::vector<KnownDefence> &defences )
 {
 	const Coord3D *pos = obj->getPosition();
 	Int best = -1;
@@ -16952,10 +20284,10 @@ static Int shellDefence( const Player *player, Object *obj, Real range, const st
 	{
 		const Coord3D *at = defences[ d ].m_object->getPosition();
 		const Real distSqr = sqr( at->x - pos->x ) + sqr( at->y - pos->y );
-		if( range < defences[ d ].m_reach + DEFENCE_FIGHT_SLACK || distSqr > sqr( range + SHELL_WALK ) || (best >= 0 && distSqr >= bestSqr) )
+		if( range < defences[ d ].m_reach + DEFENCE_FIGHT_SLACK || distSqr > sqr( range + walk ) || (best >= 0 && distSqr >= bestSqr) )
 			continue;
 		// a map lookup, so after the distances: every unit of every seat asked it of every known gun on the map
-		const Real framesToKill = templateFramesToKill( obj->getTemplate(), defences[ d ].m_object->getTemplate() );
+		const Real framesToKill = templateFramesToKill( obj->getTemplate(), defences[ d ].m_object->getTemplate(), aiCreditsManual( player ) );
 		if( framesToKill < 0.0f || framesToKill > SHELL_MAX_FRAMES )
 			continue;
 		const Real dist = (Real)sqrt( distSqr );
@@ -16985,7 +20317,7 @@ static Int shellDefence( const Player *player, Object *obj, Real range, const st
 	else
 	{
 		fire.z = TheTerrainLogic->getGroundHeight( fire.x, fire.y );
-		ai->aiMoveToPosition( &fire, CMD_FROM_AI );
+		aiOrderMove( ai, &fire );
 	}
 	return best;
 }
@@ -17008,22 +20340,28 @@ static Int shellDefence( const Player *player, Object *obj, Real range, const st
 //----------------------------------------------------------------------------------------------------------
 Bool AIPlayer::edgeTurnNow( void )
 {
-	return runsOwnAI() && m_baseCenterSet && EDGE_ODDS[ m_skillLevel ] > 0.0f && !measuringWithoutTactics() &&
+	return runsOwnAI() && m_baseCenterSet && aiRatingLerp( m_rating, EDGE_ODDS ) > 0.0f && !measuringWithoutTactics() &&
 		(TheGameLogic->getFrame() + computeUpdatePhase( m_player->getPlayerIndex(), EDGE_RATE )) % EDGE_RATE == 0;
 }
 
 void AIPlayer::holdAtDefences( void )
 {
 	const UnsignedInt now = TheGameLogic->getFrame();
-	const Real odds = EDGE_ODDS[ m_skillLevel ];
+	const Real odds = aiRatingLerp( m_rating, EDGE_ODDS );
 	if( !edgeTurnNow() )
 		return;
+	// a siege gun out with a wave above Hard: the siege lead, else SHELL_WALK as before
+	const Real siegeLeadWalk = runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_SIEGE_LEAD ) != 0 ) ?
+		min( SIEGE_SHELL_WALK, SHELL_WALK + max( 0.0f, m_rating - AI_RATING_HARD ) * SIEGE_LEAD_PER_RATING ) : SHELL_WALK;
 	AI_SUB_START( holdStart );
-	std::vector<KnownDefence> defences;
-	if( m_lookDefencesFrame == now + 1 )
-		defences.swap( m_lookDefences );
-	else
-		collectKnownDefences( m_player, &defences );
+	// read in place, never swapped out: a swap left the look an empty vector to grow again on a worker
+	// every edge turn, a pool allocation inside the job (THREADING-ROADMAP 1.1)
+	const std::vector<KnownDefence> &defences = m_lookDefences;
+	if( m_lookDefencesFrame != now + 1 )
+	{
+		m_lookDefences.clear();
+		collectKnownDefences( m_player, &m_lookDefences );
+	}
 	if( defences.empty() )
 		return;
 	std::vector<Real> edgeRatios( defences.size(), -1.0f );		// the fight at each one's edge, measured once a look
@@ -17067,7 +20405,8 @@ void AIPlayer::holdAtDefences( void )
 			if( defences[ d ].m_object == victim && shellRange >= defences[ d ].m_reach + DEFENCE_FIGHT_SLACK )
 				shelled = (Int)d;
 		if( victim == NULL && !walkingHome && (step == NULL || now >= step->leaveAloneUntil) )
-			shelled = shellDefence( m_player, obj, shellRange, defences );
+			shelled = shellDefence( m_player, obj, shellRange,
+				isSiegeGun( obj ) && (m_gunHoldSince != 0 || isAtHome( pos )) ? SIEGE_SHELL_WALK : isSiegeGun( obj ) ? siegeLeadWalk : SHELL_WALK, defences );
 
 		if( !ai->isMoving() )
 		{
@@ -17189,6 +20528,9 @@ void AIPlayer::holdAtDefences( void )
 			}
 		}
 		spot.z = TheTerrainLogic->getGroundHeight( spot.x, spot.y );
+		// one already walking to that wait keeps its walk: sent again, it stopped for a new path every look
+		if( goal && sqr( goal->x - spot.x ) + sqr( goal->y - spot.y ) <= sqr( EDGE_ROUND ) )
+			continue;
 		leaveTacticsAlone( obj->getID() );
 		stepCalmly( obj, tacticalStepFor( obj->getID() ), &spot );
 		++held;
@@ -17227,40 +20569,336 @@ static Real firingHeight( const Object *obj )
 /** B4, the map itself.  Every armed thing this player knows about is stamped onto the cells its guns
 	* reach: the enemy's into one layer, this player's and its allies' into the other.  Known means
 	* observerKnowsAbout, the same line every other decision here draws, so a gun it has never seen
-	* does not steer it and a bunker it saw once keeps doing so. */
+	* does not steer it and a bunker it saw once keeps doing so.
+	*
+	* A stamp in two halves: its shape (shapeObject), what the object stamps whoever is looking, worked out once
+	* for every seat sharing a turn, then each seat's adding (applyShape), by what the object is to it.  With the
+	* map layers the shape carries a gun's minimum-range hole and its weaker edge, a moving gun's lead, whether it
+	* stands still, what it is worth and what it burns; without them it is the class map's plain stamp, cell for
+	* cell. */
 //----------------------------------------------------------------------------------------------------------
-void AIPlayer::stampInfluence( AIInfluenceMap &map, const Object *obj )
+struct StampShape
 {
+	Bool armed;		///< power and ground reach both above nothing: the cost map's stamp and the friendly layer's
+	Bool fixed;		///< it stands still, a defence or a gun firing out of a building: the still layer (map layers)
+	Real power;		///< aiCombatPower, the cost map's figure
+	Real threat[ AITHREAT_COUNT ];		///< aiClassPower, the class map's
+	Int first;		///< into the turn's cells: the ground reach's count full cells, then its edge cells
+	Int count;
+	Int edge;
+	Int airFirst;	///< ... the air reach's, the ground's own when the two reaches are one
+	Int airCount;
+	Int airEdge;
+	Real value;		///< what it is worth to the enemy of its owner, over valueCount cells from valueFirst (map layers)
+	Int valueFirst;
+	Int valueCount;
+	Real hazard;	///< what standing in it costs, over hazardCount cells from hazardFirst (map layers)
+	Bool hazardAnyone;	///< a field burns its owner's side too; a mine does not
+	Int hazardFirst;
+	Int hazardCount;
+};
+
+static void blankShape( StampShape *shape )
+{
+	shape->armed = FALSE;
+	shape->fixed = FALSE;
+	shape->power = 0.0f;
+	for( Int c = 0; c < AITHREAT_COUNT; ++c )
+		shape->threat[ c ] = 0.0f;
+	shape->first = shape->count = shape->edge = 0;
+	shape->airFirst = shape->airCount = shape->airEdge = 0;
+	shape->value = 0.0f;
+	shape->valueFirst = shape->valueCount = 0;
+	shape->hazard = 0.0f;
+	shape->hazardAnyone = FALSE;
+	shape->hazardFirst = shape->hazardCount = 0;
+}
+
+/** Past this share of its reach an anti-air gun counts half, so a flight's sum peaks over the gun itself and
+	* aiDetourWaypoint turns round its middle, not round the first cell of a flat reach.  Ground reach has no edge:
+	* at half, a hurt Crusader 140 from a Battlemaster read itself half covered, stayed and was killed where it
+	* pulled out without the layers (maplayers_hazard, 2026-11-17). */
+static const Real STAMP_EDGE_SHARE = 0.75f;
+/** A moving gun stamps from where it will be this many game seconds on, no further ahead than two cells. */
+static const Real STAMP_LEAD_SECONDS = 1.0f;
+static const Real STAMP_MAX_LEAD = 2.0f * INFLUENCE_CELL_SIZE;
+/** A hazard on the map counts as this much threat a cell: half a Battlemaster's 50 on the class map, enough to walk
+	* round a fire field and not enough to make a column turn back from one.  At 400 a Poison Field read eight
+	* Battlemasters, and a hurt Crusader pulled out sideways inside a real one's reach rather than back through the
+	* poison, ending at 103 of 480 where backing through it left 157 (maplayers_hazard, 2026-11-17). */
+static const Real HAZARD_FIGURE = 25.0f;
+/** The cells round a building or a gatherer that its worth goes on, so a raid aimed near it reads it. */
+static const Real VALUE_RADIUS = 2.0f * INFLUENCE_CELL_SIZE;
+
+/** What it stands in: itself, or the building it fires out of. */
+static const Object *standsIn( const Object *obj )
+{
+	while( obj->getContainedBy() )
+		obj = obj->getContainedBy();
+	return obj;
+}
+
+/** The nearest any of its guns of that kind can shoot: the hole the stamp leaves.  0 when one of them shoots point
+	* blank, or it has none. */
+static Real minimumReach( const Object *obj, Int antiMask )
+{
+	Real least = -1.0f;
+	for( Int slot = PRIMARY_WEAPON; slot < WEAPONSLOT_COUNT; ++slot )
+	{
+		const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)slot );
+		if( weapon == NULL || (weapon->getTemplate()->getAntiMask() & antiMask) == 0 )
+			continue;
+		const Real reach = weapon->getTemplate()->getMinimumAttackRange();
+		if( least < 0.0f || reach < least )
+			least = reach;
+	}
+	return least > 0.0f ? least : 0.0f;
+}
+
+/** Worth on the map, as a share of its price: income first (the enemy's money is what a raid takes away), then
+	* what it builds with and what unlocks the rest, its power least.  0 for anything else. */
+static Real valueShare( const Object *obj )
+{
+	if( obj->isKindOf( KINDOF_FS_SUPPLY_CENTER ) || obj->isKindOf( KINDOF_FS_SUPPLY_DROPZONE ) || obj->isKindOf( KINDOF_FS_BLACK_MARKET ) ||
+			obj->isKindOf( KINDOF_FS_INTERNET_CENTER ) || obj->isKindOf( KINDOF_CASH_GENERATOR ) ||
+			((obj->isKindOf( KINDOF_HARVESTER ) || obj->isKindOf( KINDOF_DOZER )) && !obj->isKindOf( KINDOF_AIRCRAFT )) )
+		return 1.5f;
+	if( obj->isKindOf( KINDOF_FS_BARRACKS ) || obj->isKindOf( KINDOF_FS_WARFACTORY ) || obj->isKindOf( KINDOF_FS_AIRFIELD ) ||
+			obj->isKindOf( KINDOF_FS_TECHNOLOGY ) || obj->isKindOf( KINDOF_FS_ADVANCED_TECH ) || obj->isKindOf( KINDOF_FS_SUPERWEAPON ) )
+		return 1.0f;
+	if( obj->isKindOf( KINDOF_FS_POWER ) )
+		return 0.5f;
+	return 0.0f;
+}
+
+/** How far round itself something hurts whoever stands there: a known mine its body, a fire, toxin or radiation
+	* field the reach of the weapon it fires at its own feet.  0 for anything else.  The template's own module
+	* list, read and never cached, since the seats' workers run this. */
+static Real hazardReach( const Object *obj )
+{
+	if( obj->isKindOf( KINDOF_MINE ) )
+		return obj->getGeometryInfo().getMajorRadius();
+	if( !obj->isKindOf( KINDOF_IMMOBILE ) || !obj->isKindOf( KINDOF_NO_COLLIDE ) || obj->isKindOf( KINDOF_STRUCTURE ) )
+		return 0.0f;
+	const ModuleInfo &modules = obj->getTemplate()->getBehaviorModuleInfo();
+	Real reach = 0.0f;
+	for( Int m = 0; m < modules.getCount(); ++m )
+	{
+		if( modules.getNthName( m ).compareNoCase( "FireWeaponUpdate" ) != 0 )
+			continue;
+		const FireWeaponUpdateModuleData *data = (const FireWeaponUpdateModuleData *)modules.getNthData( m );
+		if( data && data->m_weaponTemplate )
+			reach = max( reach, data->m_weaponTemplate->getPrimaryDamageRadius( WeaponBonus() ) );
+	}
+	return reach;
+}
+
+/** The shape of what obj stamps, its cells appended to cells (scratch holds a reach's edge meanwhile).  Reads the
+	* object and the map's grid and heights, and nothing of any seat's. */
+static void shapeObject( const Object *obj, const AIInfluenceMap &map, Bool layers, std::vector<Int> &cells,
+												 std::vector<Int> &scratch, StampShape *shape )
+{
+	blankShape( shape );
+	shape->first = shape->airFirst = (Int)cells.size();
 	if( obj->isEffectivelyDead() || obj->isKindOf( KINDOF_PROJECTILE ) )
 		return;
-	const Bool mine = obj->getControllingPlayer() == m_player;
-	const Relationship relation = m_player->getRelationship( obj->getTeam() );
-	// the friendly layer is for the tactics alone, so the rungs below Hard do not pay for it
-	if( (mine || relation == ALLIES) ? !getSkillProfile()->m_tacticalMicro : relation != ENEMIES )
-		return;
-	const Real power = aiCombatPower( obj );
-	if( power <= 0.0f )
-		return;
-	const Real range = groundAttackRange( obj );
-	if( range <= 0.0f )
-		return;
 	const Coord3D *pos = obj->getPosition();
-	if( mine || relation == ALLIES )
-		map.stampFriend( pos->x, pos->y, firingHeight( obj ), range, power );
-	else if( observerKnowsAbout( obj, m_player->getPlayerIndex() ) )
-		map.stampEnemy( pos->x, pos->y, firingHeight( obj ), range, power );
+	Real x = pos->x, y = pos->y;
+	const Real z = firingHeight( obj );
+	shape->power = aiCombatPower( obj );
+	Real range = shape->power > 0.0f ? groundAttackRange( obj ) : 0.0f;
+	Real airRange = shape->power > 0.0f ? airAttackRange( obj ) : 0.0f;
+	Real minGround = 0.0f, minAir = 0.0f, edgeShare = 1.0f;
+	if( layers )
+	{
+		const Object *carrier = standsIn( obj );
+		shape->fixed = carrier->isKindOf( KINDOF_STRUCTURE ) || carrier->isKindOf( KINDOF_IMMOBILE );
+		// a building's guns are silent while it goes up, is sold, out of power, EMP'd or hacked, and its riders' are
+		// when it lets nobody fire out (fixedGunPower's rule)
+		const ContainModuleInterface *contain = carrier->getContain();
+		if( shape->fixed && (carrier->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || carrier->testStatus( OBJECT_STATUS_SOLD ) ||
+				carrier->isDisabled() || (carrier != obj && (contain == NULL || !contain->isPassengerAllowedToFire()))) )
+			range = airRange = 0.0f;
+		if( !shape->fixed && carrier == obj && obj->getPhysics() )
+		{
+			const Coord3D *vel = obj->getPhysics()->getVelocity();
+			AIInfluence_projectedCentre( pos->x, pos->y, vel->x, vel->y, STAMP_LEAD_SECONDS * LOGICFRAMES_PER_GAME_SECOND, STAMP_MAX_LEAD, &x, &y );
+		}
+		minGround = range > 0.0f ? minimumReach( obj, WEAPON_ANTI_GROUND ) : 0.0f;
+		minAir = airRange > 0.0f ? minimumReach( obj, WEAPON_ANTI_AIRBORNE_VEHICLE ) : 0.0f;
+		edgeShare = STAMP_EDGE_SHARE;
+	}
+	shape->armed = range > 0.0f;
+	if( shape->armed )
+		map.cellsBanded( x, y, z, range, minGround, 1.0f, cells, scratch, &shape->edge );
+	shape->count = (Int)cells.size() - shape->first - shape->edge;
+	// the air reach for every turn, Hard's seat or not: a turn is shaped once for whoever shares it
+	if( shape->armed || airRange > 0.0f )
+		aiClassPower( obj, shape->threat );
+	shape->airFirst = shape->first;
+	if( airRange > 0.0f && shape->threat[ AITHREAT_AIR ] > 0.0f )
+	{
+		if( airRange == range && minAir == minGround && edgeShare == 1.0f )
+		{
+			shape->airCount = shape->count;
+			shape->airEdge = shape->edge;
+		}
+		else
+		{
+			shape->airFirst = (Int)cells.size();
+			map.cellsBanded( x, y, z, airRange, minAir, edgeShare, cells, scratch, &shape->airEdge );
+			shape->airCount = (Int)cells.size() - shape->airFirst - shape->airEdge;
+		}
+	}
+	if( !layers )
+		return;
+	const Real share = valueShare( obj );
+	if( share > 0.0f )
+	{
+		// the list price: calcCostToBuild asks the template's lazy name key, which a seat's worker may not fill
+		shape->value = quarterOf( share * INT_TO_REAL( obj->getTemplate()->friend_getBuildCost() ) );
+		shape->valueFirst = (Int)cells.size();
+		if( shape->value > 0.0f )
+			map.cellsInDisc( pos->x, pos->y, VALUE_RADIUS, cells );
+		shape->valueCount = (Int)cells.size() - shape->valueFirst;
+	}
+	const Real burns = hazardReach( obj );
+	if( burns > 0.0f )
+	{
+		shape->hazard = HAZARD_FIGURE;
+		shape->hazardAnyone = !obj->isKindOf( KINDOF_MINE );
+		shape->hazardFirst = (Int)cells.size();
+		map.cellsInDisc( pos->x, pos->y, burns, cells );
+		shape->hazardCount = (Int)cells.size() - shape->hazardFirst;
+	}
+}
+
+/** What one object's shape adds to this seat's map, by what it is to the seat: the friendly layer for its own and
+	* its allies' guns (Hard alone), the enemy layer for an enemy's it knows of, the still layer beside it for a still
+	* one, the worth of an enemy's it knows of, and a hazard it knows of.  The same sums in the same order for a seat
+	* stamping alone and seats sharing the turn's shapes. */
+void AIPlayer::applyShape( AIInfluenceMap &map, const Object *obj, const StampShape &shape, const Int *cells )
+{
+	const Bool micro = getSkillProfile()->m_tacticalMicro;
+	const Bool costMap = costMapHere();
+	const Bool layers = layersHere();
+	const Bool ground = shape.armed && shape.count + shape.edge > 0;
+	const Bool air = micro && !costMap && shape.airCount + shape.airEdge > 0;
+	const Bool marks = shape.valueCount > 0 || shape.hazardCount > 0;
+	// what stamps nothing is skipped before the relationship's two map lookups, which would skip it anyway
+	if( (!ground && !air && !marks) || obj->isEffectivelyDead() )
+		return;
+	const Int me = m_player->getPlayerIndex();
+	const Relationship relation = m_player->getRelationship( obj->getTeam() );
+	const Bool friendly = obj->getControllingPlayer() == m_player || relation == ALLIES;
+	if( marks && layers && observerKnowsAbout( obj, me ) )
+	{
+		if( shape.hazardCount > 0 && (shape.hazardAnyone || relation == ENEMIES) )
+			map.addHazard( cells + shape.hazardFirst, shape.hazardCount, shape.hazard );
+		if( shape.valueCount > 0 && relation == ENEMIES )
+			map.addValue( cells + shape.valueFirst, shape.valueCount, shape.value );
+	}
+	if( (!ground && !air) || (friendly ? !micro : relation != ENEMIES) )
+		return;
+	const Real *threat = shape.threat;
+	// the edge's half, in quarters like every stamp
+	Real half[ AITHREAT_COUNT ];
+	for( Int c = 0; c < AITHREAT_COUNT; ++c )
+		half[ c ] = quarterOf( 0.5f * threat[ c ] );
+	const Int *full = cells + shape.first;
+	const Int *edge = full + shape.count;
+	const Int *airFull = cells + shape.airFirst;
+	const Int *airEdge = airFull + shape.airCount;
+	if( friendly )
+	{
+		if( ground )
+		{
+			if( costMap )
+				map.addFriend( full, shape.count, shape.power, 0.0f );
+			else
+			{
+				map.addFriend( full, shape.count, threat[ AITHREAT_VEHICLE ], threat[ AITHREAT_INFANTRY ] );
+				map.addFriend( edge, shape.edge, half[ AITHREAT_VEHICLE ], half[ AITHREAT_INFANTRY ] );
+			}
+		}
+		if( air && layers )
+		{
+			map.addFriendAir( airFull, shape.airCount, threat[ AITHREAT_AIR ] );
+			map.addFriendAir( airEdge, shape.airEdge, half[ AITHREAT_AIR ] );
+		}
+		return;
+	}
+	if( !observerKnowsAbout( obj, me ) )
+		return;
+	if( costMap )
+	{
+		if( ground )
+			map.addEnemy( full, shape.count, shape.power, 0.0f );
+		return;
+	}
+	const Bool still = layers && shape.fixed;
+	if( ground && (threat[ AITHREAT_VEHICLE ] > 0.0f || threat[ AITHREAT_INFANTRY ] > 0.0f) )
+	{
+		map.addEnemy( full, shape.count, threat[ AITHREAT_VEHICLE ], threat[ AITHREAT_INFANTRY ] );
+		map.addEnemy( edge, shape.edge, half[ AITHREAT_VEHICLE ], half[ AITHREAT_INFANTRY ] );
+		if( still )
+		{
+			map.addStatic( full, shape.count, threat[ AITHREAT_VEHICLE ], threat[ AITHREAT_INFANTRY ] );
+			map.addStatic( edge, shape.edge, half[ AITHREAT_VEHICLE ], half[ AITHREAT_INFANTRY ] );
+		}
+	}
+	if( air )
+	{
+		map.addEnemyAir( airFull, shape.airCount, threat[ AITHREAT_AIR ] );
+		map.addEnemyAir( airEdge, shape.airEdge, half[ AITHREAT_AIR ] );
+		if( still )
+		{
+			map.addStaticAir( airFull, shape.airCount, threat[ AITHREAT_AIR ] );
+			map.addStaticAir( airEdge, shape.airEdge, half[ AITHREAT_AIR ] );
+		}
+	}
+}
+
+void AIPlayer::stampInfluence( AIInfluenceMap &map, const Object *obj )
+{
+	StampShape shape;
+	m_stampCells.clear();
+	shapeObject( obj, map, layersHere(), m_stampCells, m_stampEdge, &shape );
+	if( !m_stampCells.empty() )
+		applyShape( map, obj, shape, &m_stampCells[ 0 ] );
+}
+
+/** One gun known by its shells, at where it stood (at, reaching reach on the ground).  The cost map stamps
+	* the report's price; otherwise the shooter's threat by class, the air layer's reach its own. */
+static void stampShooter( AIInfluenceMap &map, const Coord3D *at, Real reach, Real power, const Object *shooter, Bool costMap, Bool air )
+{
+	if( costMap )
+	{
+		const Real cost[ AITHREAT_COUNT ] = { power, 0.0f, 0.0f };
+		map.stampEnemy( at->x, at->y, at->z, reach, 0.0f, cost );
+		return;
+	}
+	Real threat[ AITHREAT_COUNT ];
+	aiClassPower( shooter, threat );
+	// it has just fired on the ground, so a table that says it cannot (a gun its class rates miss) is wrong
+	// here: its price goes on both ground slots rather than nothing
+	if( threat[ AITHREAT_VEHICLE ] <= 0.0f && threat[ AITHREAT_INFANTRY ] <= 0.0f )
+		threat[ AITHREAT_VEHICLE ] = threat[ AITHREAT_INFANTRY ] = quarterOf( power );
+	map.stampEnemy( at->x, at->y, at->z, reach, air ? airAttackRange( shooter ) : 0.0f, threat );
 }
 
 /** The guns it knows of only by their shells, where they stood at the last one. */
 void AIPlayer::stampFireReports( AIInfluenceMap &map )
 {
 	const Int me = m_player->getPlayerIndex();
+	const Bool costMap = costMapHere();
+	const Bool air = getSkillProfile()->m_tacticalMicro;
 	for( size_t r = 0; r < m_fireReports.size(); ++r )
 	{
 		const FireReport &report = m_fireReports[ r ];
 		Object *shooter = reportedShooter( report );
 		if( shooter && !observerKnowsAbout( gunCarrier( shooter ), me ) )
-			map.stampEnemy( report.at.x, report.at.y, report.at.z, report.reach, report.power );
+			stampShooter( map, &report.at, report.reach, report.power, shooter, costMap, air );
 	}
 }
 
@@ -17268,22 +20906,15 @@ void AIPlayer::stampFireReports( AIInfluenceMap &map )
 	* seat stamping on rounds of one length reads the same share, so the list is walked once a frame for all of
 	* them, where 32 seats each walked all of it for a sixtieth: 137000 steps a frame at minute 9.  IDs and not
 	* pointers, let go of with the match (forgetStampTurns); an object made after the frame's first reader waits
-	* for its next turn. */
-/** What every seat stamping one object of the turn needs whatever it is to that object: its power, and the
-	* cells its reach covers.  Worked out for the whole turn by the first seat to prepare (prepareInfluence) and
-	* only read by the seats' stamping, which runs side by side on the world as the players' update found it. */
-struct StampShape
-{
-	Bool armed;		///< power and reach both above nothing
-	Real power;
-	Int first;		///< into StampTurn::cells
-	Int count;
-};
-
+	* for its next turn.  Each id's StampShape is worked out for the whole turn by the first seat to prepare
+	* (prepareInfluence) and only read by the seats' stamping, which runs side by side on the world as the players'
+	* update found it.  A turn is shaped with the map layers or without, so a batch with some seats knobbed off
+	* keeps a turn of each. */
 struct StampTurn
 {
 	UnsignedInt frame;	///< the frame read, plus one; 0 for never
 	Int round;
+	Bool layers;				///< the shapes are the map layers'
 	std::vector<ObjectID> ids;
 	std::vector<StampShape> shapes;		///< one per id
 	std::vector<Int> cells;
@@ -17292,17 +20923,17 @@ struct StampTurn
 	Int rows;
 	Real originX, originY, cellSize;
 };
-// a round is the rung's alone (influenceRound), so one frame asks for at most AISKILL_COUNT; something that
-// gave two seats of one rung different rounds would need a slot for each
-enum { STAMP_TURN_SLOTS = AISKILL_COUNT + 1 };
+// a round is the rating's alone (influenceRound), and every seat may have a rating of its own, so one frame asks
+// for at most one round a player, twice over when some seats play without the map layers
+enum { STAMP_TURN_SLOTS = 2 * MAX_PLAYER_COUNT + 1 };
 static StampTurn theStampTurns[ STAMP_TURN_SLOTS ];
 
-static StampTurn &stampTurn( Int round )
+static StampTurn &stampTurn( Int round, Bool layers )
 {
 	StampTurn *turn = &theStampTurns[ 0 ];
 	for( Int i = 0; i < STAMP_TURN_SLOTS; ++i )
 	{
-		if( theStampTurns[ i ].round == round )
+		if( theStampTurns[ i ].round == round && theStampTurns[ i ].layers == layers )
 		{
 			turn = &theStampTurns[ i ];
 			break;
@@ -17311,7 +20942,7 @@ static StampTurn &stampTurn( Int round )
 			turn = &theStampTurns[ i ];
 	}
 	const UnsignedInt now = TheGameLogic->getFrame();
-	if( turn->frame != now + 1 || turn->round != round )
+	if( turn->frame != now + 1 || turn->round != round || turn->layers != layers )
 	{
 		turn->ids.clear();
 		const UnsignedInt share = now % (UnsignedInt)round;
@@ -17337,11 +20968,9 @@ static StampTurn &stampTurn( Int round )
 		}
 		turn->frame = now + 1;
 		turn->round = round;
+		turn->layers = layers;
 		StampShape blank;
-		blank.armed = FALSE;
-		blank.power = 0.0f;
-		blank.first = 0;
-		blank.count = 0;
+		blankShape( &blank );
 		turn->shapes.assign( turn->ids.size(), blank );
 		turn->cells.clear();
 		turn->shaped = FALSE;
@@ -17360,6 +20989,7 @@ static StampTurn &stampTurn( Int round )
 	{
 		theStampTurns[ i ].frame = 0;
 		theStampTurns[ i ].round = 0;
+		theStampTurns[ i ].layers = FALSE;
 		theStampTurns[ i ].ids.clear();
 		theStampTurns[ i ].shapes.clear();
 		theStampTurns[ i ].cells.clear();
@@ -17379,8 +21009,9 @@ static Int influenceRound( const AIDifficultyProfile *profile )
 
 /** prepareInfluence's shapes in runs of the turn's IDs, a run to a job, each run writing its shapes and cells
 	* of its own.  As many runs whatever the pool, so the cells' order never depends on the threads. */
-enum { SHAPE_RUNS = 16, SHAPE_RUN_IDS = 32 };
+enum { SHAPE_RUNS = 16, SHAPE_RUN_IDS = 32, SHAPE_CELLS_PER_OBJECT = 256 };
 static std::vector<Int> theShapeRunCells[ SHAPE_RUNS ];
+static std::vector<Int> theShapeRunEdge[ SHAPE_RUNS ];
 struct ShapeRuns
 {
 	StampTurn *turn;
@@ -17398,16 +21029,8 @@ static void shapeRun( Int run, void *context )
 	for( Int i = run * runs->perRun; i < end; ++i )
 	{
 		const Object *obj = TheGameLogic->findObjectByID( turn.ids[ i ] );
-		if( obj == NULL || obj->isEffectivelyDead() || obj->isKindOf( KINDOF_PROJECTILE ) )
-			continue;
-		StampShape &shape = turn.shapes[ i ];
-		shape.power = aiCombatPower( obj );
-		const Real range = shape.power > 0.0f ? groundAttackRange( obj ) : 0.0f;
-		shape.armed = range > 0.0f;
-		shape.first = (Int)cells.size();
-		if( shape.armed )
-			runs->map->cellsReached( obj->getPosition()->x, obj->getPosition()->y, firingHeight( obj ), range, cells );
-		shape.count = (Int)cells.size() - shape.first;
+		if( obj != NULL )
+			shapeObject( obj, *runs->map, turn.layers, cells, theShapeRunEdge[ run ], &turn.shapes[ i ] );
 	}
 }
 
@@ -17436,7 +21059,7 @@ void AIPlayer::prepareInfluence( void )
 		m_influenceNext.markUnbuilt();
 	}
 
-	StampTurn &turn = stampTurn( influenceRound( getSkillProfile() ) );
+	StampTurn &turn = stampTurn( influenceRound( getSkillProfile() ), layersHere() );
 	if( turn.cols == 0 )
 	{
 		turn.cols = m_influenceNext.getCols();
@@ -17457,13 +21080,26 @@ void AIPlayer::prepareInfluence( void )
 	const Int count = (Int)turn.ids.size();
 	const Int runCount = min<Int>( SHAPE_RUNS, ( count + SHAPE_RUN_IDS - 1 ) / SHAPE_RUN_IDS );
 	runs.perRun = runCount > 0 ? ( count + runCount - 1 ) / runCount : 0;
+	// the runs' cells grow here on the logic thread, not in the job: room for SHAPE_CELLS_PER_OBJECT cells
+	// for each of its share of the turn, a no-op once a vector has it (THREADING-ROADMAP 1.1).
+	// ponytail: a floor, not a measure; a run of long-reach guns past it still grows once on a worker
+	for( Int run = 0; run < runCount; ++run )
+	{
+		theShapeRunCells[ run ].reserve( SHAPE_CELLS_PER_OBJECT * runs.perRun );
+		theShapeRunEdge[ run ].reserve( SHAPE_CELLS_PER_OBJECT );
+	}
 	JobSystem::parallel_for( runCount, 1, shapeRun, &runs );
 	for( Int run = 0; run < runCount; ++run )
 	{
 		const Int base = (Int)turn.cells.size();
 		const Int end = min<Int>( count, ( run + 1 ) * runs.perRun );
 		for( Int i = run * runs.perRun; i < end; ++i )
+		{
 			turn.shapes[ i ].first += base;
+			turn.shapes[ i ].airFirst += base;
+			turn.shapes[ i ].valueFirst += base;
+			turn.shapes[ i ].hazardFirst += base;
+		}
 		turn.cells.insert( turn.cells.end(), theShapeRunCells[ run ].begin(), theShapeRunCells[ run ].end() );
 	}
 }
@@ -17472,32 +21108,18 @@ void AIPlayer::stampInfluenceTurn( void )
 {
 	const UnsignedInt now = TheGameLogic->getFrame();
 	const Int round = influenceRound( getSkillProfile() );
-	const StampTurn &turn = stampTurn( round );
+	const StampTurn &turn = stampTurn( round, layersHere() );
 	const Bool shared = turn.shaped && m_influenceNext.sameGrid( turn.cols, turn.rows, turn.originX, turn.originY, turn.cellSize );
-	const Bool micro = getSkillProfile()->m_tacticalMicro;
-	const Int me = m_player->getPlayerIndex();
+	const Int *cells = turn.cells.empty() ? NULL : &turn.cells[ 0 ];
 	for( size_t i = 0; i < turn.ids.size(); ++i )
 	{
 		const Object *obj = TheGameLogic->findObjectByID( turn.ids[ i ] );
 		if( obj == NULL )
 			continue;
 		if( !shared )
-		{
 			stampInfluence( m_influenceNext, obj );
-			continue;
-		}
-		const StampShape &shape = turn.shapes[ i ];
-		// what stamps nothing is skipped before the relationship's two map lookups, which would skip it anyway
-		if( !shape.armed || shape.count == 0 || obj->isEffectivelyDead() )
-			continue;
-		const Relationship relation = m_player->getRelationship( obj->getTeam() );
-		const Bool friendly = obj->getControllingPlayer() == m_player || relation == ALLIES;
-		if( friendly ? !micro : relation != ENEMIES )
-			continue;
-		if( friendly )
-			m_influenceNext.addFriend( &turn.cells[ shape.first ], shape.count, shape.power );
-		else if( observerKnowsAbout( obj, me ) )
-			m_influenceNext.addEnemy( &turn.cells[ shape.first ], shape.count, shape.power );
+		else if( cells != NULL )
+			applyShape( m_influenceNext, obj, turn.shapes[ i ], cells );
 	}
 
 	if( (now + computeUpdatePhase( m_player->getPlayerIndex(), round )) % round == 0 )
@@ -17505,6 +21127,8 @@ void AIPlayer::stampInfluenceTurn( void )
 		if( m_influenceNext.isBuilt() )
 		{
 			stampFireReports( m_influenceNext );
+			if( layersHere() )
+				stampMemory( m_influenceNext );
 			std::swap( m_influence, m_influenceNext );
 			m_influence.markBuilt( now );
 		}
@@ -17536,7 +21160,49 @@ void AIPlayer::rebuildInfluence( void )
 	for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
 		stampInfluence( m_influence, obj );
 	stampFireReports( m_influence );
+	if( layersHere() )
+		stampMemory( m_influence );
 	m_influence.markBuilt( TheGameLogic->getFrame() );
+}
+
+/** How long an enemy that walked out of sight stays on the map, fading, in game seconds: a column that went into
+	* the fog a breath ago is still about where it went, one gone half a minute could be anywhere. */
+static const Real MEMORY_SECONDS = 15.0f;
+
+/** The ledger's enemies this player no longer sees, where it last saw them, their figures falling evenly to
+	* nothing over MEMORY_SECONDS.  The first round and a ledger turn after it went out of sight are left out, since
+	* the round may still have stamped it where it stood; so is one a fire report already puts on the map.  The
+	* ledger in ID order, so every machine adds the same stamps in the same order, in quarters. */
+void AIPlayer::stampMemory( AIInfluenceMap &map )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Int me = m_player->getPlayerIndex();
+	const Bool micro = getSkillProfile()->m_tacticalMicro;
+	const UnsignedInt quiet = (UnsignedInt)( influenceRound( getSkillProfile() ) + LEDGER_RATE );
+	const UnsignedInt fade = (UnsignedInt)rungFrames( MEMORY_SECONDS );
+	for( std::map<ObjectID, SeenEnemy>::const_iterator it = m_seenEnemies.begin(); it != m_seenEnemies.end(); ++it )
+	{
+		const SeenEnemy &row = it->second;
+		if( now < row.seen + quiet )
+			continue;
+		const Real share = AIInfluence_memoryShare( now - row.seen - quiet, fade );
+		if( share <= 0.0f )
+			continue;
+		const Object *obj = TheGameLogic->findObjectByID( it->first );
+		if( obj == NULL || obj->isEffectivelyDead() || obj->isContained() || observerKnowsAbout( obj, me ) )
+			continue;
+		Bool reported = FALSE;
+		for( size_t r = 0; r < m_fireReports.size() && !reported; ++r )
+			reported = m_fireReports[ r ].shooter == it->first;
+		if( reported )
+			continue;
+		Real threat[ AITHREAT_COUNT ];
+		aiClassPower( obj, threat );
+		for( Int c = 0; c < AITHREAT_COUNT; ++c )
+			threat[ c ] = quarterOf( threat[ c ] * share );
+		const Real z = obj->isKindOf( KINDOF_AIRCRAFT ) ? TheTerrainLogic->getGroundHeight( row.pos.x, row.pos.y ) : row.pos.z;
+		map.stampEnemy( row.pos.x, row.pos.y, z, groundAttackRange( obj ), micro ? airAttackRange( obj ) : 0.0f, threat );
+	}
 }
 
 /** Every rung stamps its map over the frames of its clock (updateInfluence), so this draws it whole only for
@@ -17561,11 +21227,107 @@ Bool AIPlayer::hasTacticalMap( void ) const
 	return getSkillProfile()->m_tacticalMicro && m_influence.isBuilt();
 }
 
+/** -aiknobsoff ... costmap: this seat's map is the one before the classes, build cost into the vehicle slot
+	* and read from it alone, so an A/B plays the old map in the new exe. */
+Bool AIPlayer::costMapHere( void ) const
+{
+	return knobsOffHere() && (TheGlobalData->m_aiKnobsOffMask & AIKNOB_COST_MAP) != 0;
+}
+
+/** The map layers: everything source 45a11258's class map did not have.  -aiknobsoff ... maplayers takes them off
+	* this seat, and so does costmap, which is the map before the classes. */
+Bool AIPlayer::layersHere( void ) const
+{
+	return !costMapHere() && !(knobsOffHere() && (TheGlobalData->m_aiKnobsOffMask & AIKNOB_MAP_LAYERS) != 0);
+}
+
+/** The army this AI remembers (the ledger), by class and worth: what the friendly layer's guns have to answer, so
+	* a cell full of tank guns is not held against an army of helicopters.  Worked out once a frame. */
+AIThreatMix AIPlayer::foeMix( void ) const
+{
+	const UnsignedInt stamp = TheGameLogic->getFrame() + 1;
+	if( m_foeMixFrame == stamp )
+		return m_foeMix;
+	AIThreatMix sum = { { 0.0f, 0.0f, 0.0f } };
+	for( std::map<ObjectID, SeenEnemy>::const_iterator it = m_seenEnemies.begin(); it != m_seenEnemies.end(); ++it )
+		sum.w[ threatClassOf( it->second.tmpl ) ] += templateCombatPower( it->second.tmpl, ThePlayerList->getNthPlayer( it->second.owner ) );
+	m_foeMix = shareMix( sum );
+	m_foeMixFrame = stamp;
+	return m_foeMix;
+}
+
+/** How this seat reads its friendly layer: against the army it remembers with the map layers, as the ground mix
+	* reads it without them (the cost map's one slot when that is the map). */
+AIThreatMix AIPlayer::friendReadMix( void ) const
+{
+	return layersHere() ? foeMix() : readMix( AITHREAT_GROUND_MIX );
+}
+
+/** The weights this seat reads the map with for a reader that moves wanted.  The cost map has one slot;
+	* below Hard there is no air layer, so an aircraft reads the ground guns as a vehicle does, which is what
+	* the map told every reader before it had classes. */
+AIThreatMix AIPlayer::readMix( const AIThreatMix &wanted ) const
+{
+	if( costMapHere() )
+		return AITHREAT_COST_MIX;
+	AIThreatMix mix = wanted;
+	if( !getSkillProfile()->m_tacticalMicro )
+	{
+		mix.w[ AITHREAT_VEHICLE ] += mix.w[ AITHREAT_AIR ];
+		mix.w[ AITHREAT_AIR ] = 0.0f;
+	}
+	return mix;
+}
+
+/** One unit's own class, as readMix wants it. */
+AIThreatMix AIPlayer::unitMix( const Object *obj ) const
+{
+	AIThreatMix mix = { { 0.0f, 0.0f, 0.0f } };
+	mix.w[ threatClassOf( obj->getTemplate() ) ] = 1.0f;
+	return readMix( mix );
+}
+
+/** What a force moves, by the share of its combat power in each class, summed in the order handed over;
+	* a force with no power reads as AITHREAT_GROUND_MIX. */
+static void addToMix( AIThreatMix *sum, const Object *obj )
+{
+	if( obj != NULL && !obj->isEffectivelyDead() )
+		sum->w[ threatClassOf( obj->getTemplate() ) ] += aiCombatPower( obj );
+}
+
+AIThreatMix AIPlayer::shareMix( const AIThreatMix &sum ) const
+{
+	const Real total = sum.w[ AITHREAT_VEHICLE ] + sum.w[ AITHREAT_INFANTRY ] + sum.w[ AITHREAT_AIR ];
+	if( total <= 0.0f )
+		return readMix( AITHREAT_GROUND_MIX );
+	AIThreatMix mix;
+	for( Int c = 0; c < AITHREAT_COUNT; ++c )
+		mix.w[ c ] = sum.w[ c ] / total;
+	return readMix( mix );
+}
+
+AIThreatMix AIPlayer::groupMix( const AIGroup *group ) const
+{
+	AIThreatMix sum = { { 0.0f, 0.0f, 0.0f } };
+	const VecObjectID &ids = group->getAllIDs();
+	for( VecObjectID::const_iterator it = ids.begin(); it != ids.end(); ++it )
+		addToMix( &sum, TheGameLogic->findObjectByID( *it ) );
+	return shareMix( sum );
+}
+
+AIThreatMix AIPlayer::teamMix( Team *team ) const
+{
+	AIThreatMix sum = { { 0.0f, 0.0f, 0.0f } };
+	for( DLINK_ITERATOR<Object> iter = team->iterate_TeamMemberList(); !iter.done(); iter.advance() )
+		addToMix( &sum, iter.cur() );
+	return shareMix( sum );
+}
+
 /** The first ground towards home that the map has no gun on and this gun, when given (x, y, reach), does not
 	* reach, by aiRetreatFallbackPoint.  From home, where the road home goes nowhere, the way out is straight
 	* away from the gun.  FALSE, with home or that far from the gun in spot, when nothing nearer is quiet, which
 	* is no reason for a group busy with something else to walk home on one hit. */
-Bool AIPlayer::quietGround( const Coord3D *from, const Real *gun, Coord3D *spot )
+Bool AIPlayer::quietGround( const Coord3D *from, const Real *gun, Coord3D *spot, const AIThreatMix &mix )
 {
 	ensureInfluence();
 	Region3D map;
@@ -17581,7 +21343,7 @@ Bool AIPlayer::quietGround( const Coord3D *from, const Real *gun, Coord3D *spot 
 			toward.y = from->y + (from->y - gun[ 1 ]) / away * 2.0f * gun[ 2 ];
 		}
 	}
-	const Bool found = aiRetreatFallbackPoint( from->x, from->y, toward.x, toward.y, INFLUENCE_CELL_SIZE, gun, gun ? 1 : 0, bounds, &spot->x, &spot->y, &m_influence );
+	const Bool found = aiRetreatFallbackPoint( from->x, from->y, toward.x, toward.y, INFLUENCE_CELL_SIZE, gun, gun ? 1 : 0, bounds, &spot->x, &spot->y, &m_influence, &mix );
 	spot->z = TheTerrainLogic->getGroundHeight( spot->x, spot->y );
 	return found;
 }
@@ -17626,6 +21388,8 @@ AIPlayer::TacticalStep *AIPlayer::tacticalStepFor( ObjectID unit )
 	step.fallbackFrom.zero();
 	step.fallbackFrame = 0;
 	step.answerFrame = 0;
+	step.hurtAt = 0.0f;
+	step.hurtTeam = TEAM_ID_INVALID;
 	const Bool indexed = m_tacticsRowOf.size() == m_tactics.size();
 	m_tactics.push_back( step );
 	if( indexed )
@@ -17644,7 +21408,7 @@ void AIPlayer::leaveTacticsAlone( ObjectID unit )
 	* an attack move (AIMoveToState::update): the kite, the climb and the walk out of a lost fight would
 	* turn round at the first enemy in reach and go back to shooting.  So the step is taken calm, and the
 	* mood comes back when the step is over. */
-void AIPlayer::stepCalmly( Object *obj, TacticalStep *step, const Coord3D *spot )
+void AIPlayer::stepCalmly( Object *obj, TacticalStep *step, const Coord3D *spot, const Coord3D *via )
 {
 	AIUpdateInterface *ai = obj->getAI();
 	if( step->savedAttitude == AI_INVALID )
@@ -17663,7 +21427,45 @@ void AIPlayer::stepCalmly( Object *obj, TacticalStep *step, const Coord3D *spot 
 	// and given as an order rather than an AI's aside: a CMD_FROM_AI move to a unit that is busy is laid
 	// over its attack as a temporary state (privateMoveToPosition), and the attack carries on under it
 	// - the buggy that was told to back away drove on towards the tank it was shooting
-	ai->aiMoveToPosition( spot, CMD_FROM_SCRIPT );
+	if( via )
+	{
+		std::vector<Coord3D> path;
+		path.push_back( *via );
+		path.push_back( *spot );
+		ai->aiFollowPath( &path, NULL, CMD_FROM_SCRIPT );
+	}
+	else
+		ai->aiMoveToPosition( spot, CMD_FROM_SCRIPT );
+}
+
+/** The walk out of a fight or home from one, round what the map shows on the straight line (aiDetourWaypoint)
+	* and read with the walker's own class.  Straight, the walk home of a unit with the enemy between it and home
+	* went through the enemy.  -notactics walks straight, as its map is never drawn. */
+Bool AIPlayer::walkCalmlyRound( Object *obj, TacticalStep *step, const Coord3D *spot, Bool onlyRound )
+{
+	const Coord3D *pos = obj->getPosition();
+	Coord3D via;
+	Real straight = 0.0f, round = -1.0f;
+	Bool detour = FALSE;
+	if( !measuringWithoutTactics() )
+	{
+		ensureInfluence();
+		Region3D map;
+		TheTerrainLogic->getExtent( &map );
+		const Real bounds[ 4 ] = { map.lo.x, map.lo.y, map.hi.x, map.hi.y };
+		detour = aiDetourWaypoint( pos->x, pos->y, spot->x, spot->y, INFLUENCE_CELL_SIZE, bounds, &m_influence, unitMix( obj ),
+			&via.x, &via.y, &straight, &round );
+	}
+	if( detour )
+	{
+		via.z = TheTerrainLogic->getGroundHeight( via.x, via.y );
+		DEBUG_LOG(("AI ROUTE frame %d player %d '%s' %d (%.0f,%.0f) to (%.0f,%.0f) round (%.0f,%.0f): threat %.0f straight, %.0f round\n",
+			TheGameLogic->getFrame(), m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), obj->getID(),
+			pos->x, pos->y, spot->x, spot->y, via.x, via.y, straight, round));
+	}
+	if( detour || !onlyRound )
+		stepCalmly( obj, step, spot, detour ? &via : NULL );
+	return detour;
 }
 
 void AIPlayer::restoreMood( Object *obj, TacticalStep *step )
@@ -17672,6 +21474,91 @@ void AIPlayer::restoreMood( Object *obj, TacticalStep *step )
 		return;
 	obj->getAI()->setAttitude( (AttitudeType)step->savedAttitude );
 	step->savedAttitude = AI_INVALID;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** One pulled out hurt (by the tactics, by its rank, or alone by the retreat) turns back once it has mended to
+	* MENDED_HEALTH_SHARE on the way, and never on less than MENDED_HEALTH_GAIN over the share it left at.  Well
+	* over the 35% that pulls one out, so the first volley on the way back does not pull it straight out again;
+	* well short of whole, since a heal aura or a heroic rank's mending that has given that much back has made it
+	* worth more at the front than on the road.  The gain is for a ranked unit, which
+	* leaves a losing fight at up to 90%.  Before this nothing looked at its health until it stood still: a unit
+	* sent home drove all the way home, mended or not.
+	*
+	* Only while it is still on the move, and only out of every reach the map shows for its class: one standing
+	* still has arrived, is at the pad, or is in an Ambulance, and turned round under a gun it is back in the
+	* fight it left on the spot.  Back to the middle of its team, attack-moving, or, for one with no team to go
+	* to, to the fight it left.  A ranked one gets its team back if that team still stands.  On doTactics' clock
+	* over its rows, so every rung but -notactics, which never pulls one out this way. */
+static const Real MENDED_HEALTH_SHARE = 0.65f;
+static const Real MENDED_HEALTH_GAIN = 0.25f;
+
+/** Split out with plain values so the rule is testable without a running game. */
+Bool AIRetreat_mendedEnough( Real healthFraction, Real hurtAt )
+{
+	return healthFraction >= min( 1.0f, max( MENDED_HEALTH_SHARE, hurtAt + MENDED_HEALTH_GAIN ) );
+}
+
+Bool AIPlayer::turnBackMended( Object *obj, TacticalStep *step )
+{
+	AIUpdateInterface *ai = obj->getAI();
+	const BodyModuleInterface *body = obj->getBodyModule();
+	if( ai == NULL || body == NULL || obj->isContained() || !ai->isMoving() || ai->hasTunnelTrip() )
+		return FALSE;
+	const Real health = body->getHealth() / body->getMaxHealth();
+	if( !AIRetreat_mendedEnough( health, step->hurtAt ) )
+		return FALSE;
+	ensureInfluence();
+	const Coord3D *pos = obj->getPosition();
+	if( m_influence.enemyAt( pos->x, pos->y, unitMix( obj ) ) > 0.0f )
+		return FALSE;
+
+	const Real hurtAt = step->hurtAt;
+	step->hurtAt = 0.0f;
+	step->fallingBack = FALSE;
+	step->fallbackFrame = 0;
+	step->rejoin = FALSE;
+	step->resumeFrame = 0;
+	step->leaveAloneUntil = TheGameLogic->getFrame();
+	restoreMood( obj, step );
+	// a ranked one out to be mended: its team again, or any team's once it is recruitable
+	if( isOutToMend( obj ) )
+	{
+		Team *team = step->hurtTeam != TEAM_ID_INVALID ? TheTeamFactory->findTeamByID( step->hurtTeam ) : NULL;
+		if( team && team != obj->getTeam() && team->getControllingPlayer() == m_player )
+			obj->setTeam( team );
+		ai->setIsRecruitable( TRUE );
+	}
+	step->hurtTeam = TEAM_ID_INVALID;
+
+	Coord3D goal = step->fallbackFrom;
+	Team *team = obj->getTeam();
+	if( team && team != m_player->getDefaultTeam() )
+	{
+		Real count = 0.0f;
+		Coord3D centre;
+		centre.zero();
+		for( DLINK_ITERATOR<Object> iter = team->iterate_TeamMemberList(); !iter.done(); iter.advance() )
+		{
+			const Object *mate = iter.cur();
+			if( mate == NULL || mate == obj || mate->isEffectivelyDead() || mate->isContained() )
+				continue;
+			centre.x += mate->getPosition()->x;
+			centre.y += mate->getPosition()->y;
+			count += 1.0f;
+		}
+		if( count > 0.0f )
+		{
+			goal.x = centre.x / count;
+			goal.y = centre.y / count;
+		}
+	}
+	goal.z = TheTerrainLogic->getGroundHeight( goal.x, goal.y );
+	DEBUG_LOG(("AI MENDED frame %d player %d '%s' %d turns back at %.0f%% health, pulled out at %.0f%%, at (%.0f,%.0f) to (%.0f,%.0f)\n",
+		TheGameLogic->getFrame(), m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), obj->getID(),
+		health * 100.0f, hurtAt * 100.0f, pos->x, pos->y, goal.x, goal.y));
+	ai->aiAttackMoveToPosition( &goal, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+	return TRUE;
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -17703,6 +21590,7 @@ Bool AIPlayer::pickTacticalSpot( const Object *obj, const Coord3D *from, const C
 	Bool found = FALSE;
 	Real bestThreat = 0.0f;
 	Real bestZ = 0.0f;
+	const AIThreatMix mix = unitMix( obj );
 	for( Int i = 0; i < CANDIDATES; ++i )
 	{
 		const Real c = Cos( TURN[ i ] );
@@ -17720,7 +21608,8 @@ Bool AIPlayer::pickTacticalSpot( const Object *obj, const Coord3D *from, const C
 			if( sqr( at.x - mustReach->x ) + sqr( at.y - mustReach->y ) > sqr( reachFromThere ) )
 				continue;
 		}
-		const Real threat = m_influence.enemyAt( at.x, at.y );
+		// a still gun twice and a burning field beside it with the map layers (routeAt), the enemy layer without
+		const Real threat = m_influence.routeAt( at.x, at.y, mix );
 		// about as quiet: within a tenth, or both nothing
 		const Bool quieter = !found || threat < bestThreat * 0.9f;
 		const Bool asQuietAndHigher = found && threat <= bestThreat * 1.1f && at.z > bestZ;
@@ -17795,6 +21684,8 @@ void AIPlayer::doTactics( void )
 	const Bool unitsLook = tactics && m_baseCenterSet;
 	if( unitsLook && m_lookTurnFrame != now + 1 )
 		AI_TAC( TAC_UNITS, collectLookTurn( m_player, TACTICS_RATE, &m_lookTurn ) );
+	if( unitsLook )
+		m_tacticsTurnFrame = now + 1;
 	const Bool sameLook = unitsLook && rungFrames( getSkillProfile()->m_fireLookSeconds ) == TACTICS_RATE;
 
 	AI_TAC( TAC_FIRE, answerFire( sameLook ? &m_lookTurn : NULL ) );
@@ -17822,7 +21713,13 @@ void AIPlayer::doTactics( void )
 	for( size_t i = 0; i < m_tactics.size(); )
 	{
 		Object *unit = TheGameLogic->findObjectByID( m_tactics[ i ].unit );
+		if( unit && !unit->isEffectivelyDead() && m_tactics[ i ].hurtAt > 0.0f )
+			turnBackMended( unit, &m_tactics[ i ] );
 		const TacticalStep &row = m_tactics[ i ];
+		// one pulled out hurt that the tactics do not look at (out to be mended) keeps its row while it walks,
+		// or its mending is never seen
+		const Bool walkingHurt = row.hurtAt > 0.0f && unit && unit->getAI() && unit->getAI()->isMoving() &&
+			now < row.leaveAloneUntil + WALK_HOME_MAX_FRAMES;
 		// with the tactics running a row goes when the unit has not been looked at for a while; without
 		// them the only rows are walks home from a retreat, which end when the walk does.  One holding
 		// after a retreat is doFallback's until it sends it back or home, and doFallback does that by the
@@ -17834,7 +21731,7 @@ void AIPlayer::doTactics( void )
 			row.fallingBack ? aiHolderLetGo( getSkillProfile()->m_retreatTtkRatio > 0.0f && unit->getTeam() != m_player->getDefaultTeam(),
 				now - row.fallbackFrame, unit->getAI() && unit->getAI()->isMoving(), FIRE_HOLD_FRAMES, FALLBACK_STALE_FRAMES ) :
 			row.answerFrame != 0 ? FALSE :		// finishAnswers ends these
-			tactics ? now - row.lastSeenFrame > TACTICAL_ROW_EXPIRY_FRAMES :
+			tactics ? now - row.lastSeenFrame > TACTICAL_ROW_EXPIRY_FRAMES && !walkingHurt :
 			now >= row.leaveAloneUntil && (unit->getAI() == NULL || !unit->getAI()->isMoving() || now >= row.leaveAloneUntil + WALK_HOME_MAX_FRAMES);
 		if( done )
 		{
@@ -17861,10 +21758,1416 @@ void AIPlayer::doTactics( void )
 }
 
 //----------------------------------------------------------------------------------------------------------
+/** The units' own buttons.  The skirmish AI left every one of them to the map scripts, which press a few in
+	* a hunt and nothing else: a Missile Defender never lased, a Comanche carried its rocket pods home unfired,
+	* Jarmen Kell walked past tanks he could have emptied.  Each unit whose turn comes up (Hard's tactics'
+	* turn, or the rung's own look) is read for buttons by abilitiesOf and each button weighed by its kind's
+	* rule, the first that pays ordered.  UnitAbilities 1 (Medium) has the laser lock, the manual shot, an area
+	* weapon at the unit's own target and the toggles; 2 (Hard) has the area weapons anywhere in reach, the
+	* walk-up specials and the suicides as well.
+	*
+	* Thresholds, each a named number with its reason:
+	* A manual shot or a volley sits out a long reload (Kell's snipe 30 s, the pods 30 s, the Kargu 45 s), so
+	* it goes on what is worth ABILITY_WORTH_FLOOR_SHARE of the shooter at least: a Comanche's pods on two
+	* soldiers, not one.  A walk-up takes the unit out of the fight for the whole walk, and the target has to
+	* be worth ABILITY_WALKUP_SHARE of it.  A toggle switches only on ABILITY_TOGGLE_MARGIN more kill rate
+	* than the slot it is on, so two near-equal slots do not swap every look.  A suicide goes off below
+	* ABILITY_SUICIDE_HURT of its health (it is going to die there anyway) or on ABILITY_SUICIDE_TRADE times
+	* its own price in enemies.  ABILITY_WALKUPS_IN_FLIGHT caps how many units walk to a target at once,
+	* the owner's limit on the walk-ups. */
+//----------------------------------------------------------------------------------------------------------
+static const Int ABILITY_SCANS_PER_FRAME = 8;						///< units with buttons weighed a frame; the rest wait for their next turn
+static const Real ABILITY_WORTH_FLOOR_SHARE = 0.3f;
+static const Real ABILITY_AREA_FRIEND_SHARE = 0.25f;		///< our own worth under a volley, against what it takes from the enemy
+static const Real ABILITY_AREA_AIR_THREAT = 1.0f;				///< an aircraft fires from a spot whose anti-air is worth at most this much of it
+static const Int ABILITY_STREAM_SHOTS = 10;							///< a clipless area weapon (a spray, a flame) is weighed as this many shots
+static const Real ABILITY_MELEE_RANGE = 30.0f;					///< a manual weapon this short is a knife: walking a hero into it is a walk-up without a walk-up's checks
+static const Real ABILITY_TOGGLE_MARGIN = 1.25f;
+static const Real ABILITY_TOGGLE_ROUND = 80.0f;					///< the enemies round a toggle's target it weighs, past the Nuke Cannon's 70 neutron blast
+static const Real ABILITY_WALKUP_SHARE = 0.5f;				///< a hack or a capture, which leave no blast to weigh, takes a target worth this much of the unit
+static const Real ABILITY_WALKUP_TEAM_RADIUS = 300.0f;	///< our units this near a walk-up's target count as the guns already on it
+/** A hero (Burton, Black Lotus, Jarmen Kell) works through the enemy's buildings as a job: it looks this far
+	* for one, past its own sight, and weighs each by its worth over the time it takes, walk and set-up,
+	* ABILITY_HERO_TIME_SCALE_SECONDS of it halving the worth, so it goes on to the next building near rather
+	* than across the map. */
+static const Real ABILITY_HERO_LEASH = 1500.0f;
+static const Real ABILITY_HERO_TIME_SCALE_SECONDS = 20.0f;
+static const Real ABILITY_HERO_STICK = 0.5f;						///< a charged building still above this share of its health was only scratched
+static const Real ABILITY_HERO_CHARGE_MEMORY_SECONDS = 60.0f;	///< ... and is left alone this long, game time, before a hero tries it again
+static const Real ABILITY_HERO_THREAT_LOOK = 600.0f;		///< the widest reach an enemy gun is looked for within, past an Overlord's
+static const Real ABILITY_HERO_THREAT_STEP = 50.0f;			///< an enemy this far past its reach is still a threat: one step and it fires
+static const Real ABILITY_HERO_HIT_MEMORY_SECONDS = 2.0f;	///< a hero hit this lately, game time, is in a fight
+static const Real ABILITY_HERO_RETREAT_STEP = 300.0f;		///< how far a hero pulls back from a fight it loses
+static const Real ABILITY_CASH_HACK_TAKE = 1000.0f;			///< SpecialAbilityUpdate's steal-cash case takes this, or what the owner has
+static const Real ABILITY_GUARD_RADIUS = 300.0f;				///< enemy guns this near a building take a capture back
+static const Real ABILITY_GUARDED_CAPTURE_SHARE = 0.25f;	///< ... so a guarded capture is worth this share of the building
+static const Real ABILITY_TECH_WORTH = 1000.0f;				///< a tech building, which costs nothing to read a price off
+static const Real ABILITY_DETECTOR_REACH = 450.0f;		///< the widest sight a stealth detector is looked for within
+static const Real ABILITY_KNIFE_STEP = 30.0f;					///< a hero's knife goes for a soldier this far past its reach
+static const Real ABILITY_DETONATE_CLEAR = 90.0f;		///< remote charges go off once the planter stands this far from every one: past C4's 75 blast, inside Burton's 100 flee
+static const Int ABILITY_WALKUPS_IN_FLIGHT = 2;
+static const Real ABILITY_WALKUP_FAR = 2000.0f;					///< a special with no StartAbilityRange (the module's huge default) reads as this
+static const Real ABILITY_SUICIDE_HURT = 0.3f;
+static const Real ABILITY_SUICIDE_TRADE = 1.5f;
+/** The blast a suicide is weighed by.  The button's weapon is a dummy: the damage is the unit's death
+	* weapons, upgrade by upgrade (FireWeaponWhenDead), so it is read as the bomb truck's outer ring. */
+static const Real ABILITY_SUICIDE_RADIUS = 65.0f;
+
+/** A manual shot is worth taking: it kills, it kills sooner than the unit's own guns, and the target is
+	* worth the reload it costs.  Frames are AI_CANNOT_KILL (below zero) for a weapon that cannot. */
+Bool AIAbility_pays( Real manualFrames, Real defaultFrames, Real value, Real floor )
+{
+	if( manualFrames < 0.0f || value < floor )
+		return FALSE;
+	return defaultFrames < 0.0f || manualFrames < defaultFrames;
+}
+
+/** Frames until a target of health dies when a blast of damage lands on it detonateFrames from now, while
+	* the rest of our guns take teamRate a frame off it all along and the planter's own guns add ownRate once
+	* it has planted.  The guns alone when they finish it before the blast; AI_CANNOT_KILL when nothing does. */
+Real AIAbility_walkUpKillFrames( Real health, Real damage, Real detonateFrames, Real teamRate, Real ownRate )
+{
+	if( teamRate > 0.0f && teamRate * detonateFrames >= health )
+		return health / teamRate;
+	const Real left = health - damage - teamRate * detonateFrames;
+	if( left <= 0.0f )
+		return detonateFrames;
+	const Real after = teamRate + ownRate;
+	return after > 0.0f ? detonateFrames + left / after : AI_CANNOT_KILL;
+}
+
+/** Where a volley takes the most.  Each point i is an enemy at (xs[i], ys[i]); values[i] is what the volley
+	* takes from it standing within radius of the aim, centreValues[i] what it takes from it as the aim itself,
+	* below zero for one that cannot be aimed at (out of reach).  The aim is the point whose own centre value
+	* and the values of the others within radius sum highest, the lowest index on a tie; -1 for none.
+	* onlyIndex >= 0 weighs that one aim alone. */
+Int AIAbility_bestAreaAim( const Real *xs, const Real *ys, const Real *values, const Real *centreValues, Int n, Real radius,
+													 Int onlyIndex, Real *score )
+{
+	Int best = -1;
+	Real bestScore = 0.0f;
+	const Real radiusSqr = radius * radius;
+	for( Int i = 0; i < n; ++i )
+	{
+		if( centreValues[ i ] < 0.0f || (onlyIndex >= 0 && i != onlyIndex) )
+			continue;
+		Real sum = centreValues[ i ];
+		for( Int j = 0; j < n; ++j )
+		{
+			if( j == i )
+				continue;
+			const Real dx = xs[ j ] - xs[ i ];
+			const Real dy = ys[ j ] - ys[ i ];
+			if( dx * dx + dy * dy <= radiusSqr )
+				sum += values[ j ];
+		}
+		if( best < 0 || sum > bestScore )
+		{
+			best = i;
+			bestScore = sum;
+		}
+	}
+	if( score )
+		*score = best >= 0 ? bestScore : 0.0f;
+	return best;
+}
+
+static Bool aiAbilityByID( const Object *a, const Object *b )
+{
+	return a->getID() < b->getID();
+}
+
+/** A slot of any of the template's weapon sets that only a button fires. */
+static Bool slotIsManualAnywhere( const ThingTemplate *tmpl, WeaponSlotType slot )
+{
+	const WeaponTemplateSetVector &sets = tmpl->getWeaponTemplateSets();
+	for( size_t s = 0; s < sets.size(); ++s )
+		if( sets[ s ].getNth( slot ) != NULL && isManualSlot( &sets[ s ], slot ) )
+			return TRUE;
+	return FALSE;
+}
+
+/** ... that goes off where the unit stands, the suicide bomber's mark. */
+static Bool slotIsSuicide( const ThingTemplate *tmpl, WeaponSlotType slot )
+{
+	const WeaponTemplateSetVector &sets = tmpl->getWeaponTemplateSets();
+	for( size_t s = 0; s < sets.size(); ++s )
+	{
+		const WeaponTemplate *weapon = sets[ s ].getNth( slot );
+		if( weapon != NULL && weapon->getDamageDealtAtSelfPosition() )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/** The unit's buttons the AI has a rule for. */
+const std::vector<AIAbilityButton> &AIAbility_buttonsOf( const Object *obj )
+{
+	static const std::vector<AIAbilityButton> none;
+	const ThingTemplate *tmpl = obj->getTemplate();
+	if( tmpl == NULL || tmpl->isKindOf( KINDOF_STRUCTURE ) )
+		return none;
+	const AsciiString &name = obj->getCommandSetString();
+	const UnsignedInt id = tmpl->getTemplateID();
+	if( id >= theAbilityClasses.size() )
+		theAbilityClasses.resize( id + 1 );
+	std::vector<AIAbilityClass> &seen = theAbilityClasses[ id ];
+	for( size_t s = 0; s < seen.size(); ++s )
+		if( strcmp( seen[ s ].name.c_str(), name.str() ) == 0 )
+			return seen[ s ].buttons;
+	const CommandSet *set = TheCommandStore->findCommandSet( name );
+	seen.push_back( AIAbilityClass() );
+	AIAbilityClass &entry = seen.back();
+	entry.name = name.str();
+	Int toggles = 0;
+	for( Int i = 0; set && i < MAX_COMMANDS_PER_SET; ++i )
+	{
+		const CommandButton *button = set->getCommandButton( i );
+		if( button == NULL )
+			continue;
+		const UnsignedInt options = button->getOptions();
+		AIAbilityButton ability;
+		ability.button = button;
+		ability.kind = -1;
+		ability.index = i;
+		ability.slot = button->getWeaponSlot();
+		ability.power = SPECIAL_INVALID;
+		switch( button->getCommandType() )
+		{
+			case GUI_COMMAND_FIRE_WEAPON:
+				// a slot the AI picks by itself already fires (the ECM's jammer, the MiG's napalm)
+				if( options & (USES_MINE_CLEARING_WEAPONSET | SCRIPT_ONLY) )
+					break;
+				if( options & NEED_TARGET_POS )
+					ability.kind = slotIsManualAnywhere( tmpl, ability.slot ) ? AIABILITY_AREA : -1;
+				else if( options & NEED_TARGET_ENEMY_OBJECT )
+					ability.kind = slotIsManualAnywhere( tmpl, ability.slot ) ? AIABILITY_SHOT : -1;
+				else if( (options & (NEED_TARGET_NEUTRAL_OBJECT | NEED_TARGET_ALLY_OBJECT)) == 0 && slotIsSuicide( tmpl, ability.slot ) )
+					ability.kind = AIABILITY_SUICIDE;
+				break;
+			case GUI_COMMAND_SPECIAL_POWER:
+			{
+				const SpecialPowerTemplate *power = button->getSpecialPowerTemplate();
+				if( power == NULL || (options & SCRIPT_ONLY) )
+					break;
+				ability.power = power->getSpecialPowerType();
+				if( obj->findSpecialAbilityUpdate( ability.power ) == NULL )
+					break;
+				// the remote charges' second button, the same special at nothing, sets off what the first planted
+				if( (options & NEED_TARGET_ENEMY_OBJECT) == 0 )
+				{
+					if( ability.power == SPECIAL_REMOTE_CHARGES && (options & (NEED_TARGET_POS | NEED_TARGET_NEUTRAL_OBJECT | NEED_TARGET_ALLY_OBJECT)) == 0 )
+						ability.kind = AIABILITY_DETONATE;
+					break;
+				}
+				switch( ability.power )
+				{
+					case SPECIAL_MISSILE_DEFENDER_LASER_GUIDED_MISSILES:
+						ability.kind = AIABILITY_LASER;
+						break;
+					// the Helix's bomb is doHelixes', the infantry capture doCapture's, the disguise and the booby
+					// trap weigh nothing that can be read
+					case SPECIAL_TIMED_CHARGES:
+					case SPECIAL_REMOTE_CHARGES:
+					case SPECIAL_TANKHUNTER_TNT_ATTACK:
+					case SPECIAL_HACKER_DISABLE_BUILDING:
+					case SPECIAL_BLACKLOTUS_CAPTURE_BUILDING:
+					case SPECIAL_BLACKLOTUS_STEAL_CASH_HACK:
+						ability.kind = AIABILITY_WALKUP;
+						break;
+					case SPECIAL_BLACKLOTUS_DISABLE_VEHICLE_HACK:
+						ability.kind = AIABILITY_HACK;
+						break;
+					default:
+						break;
+				}
+				break;
+			}
+			case GUICOMMANDMODE_SABOTAGE_BUILDING:
+				ability.kind = AIABILITY_WALKUP;
+				break;
+			case GUI_COMMAND_SWITCH_WEAPON:
+				ability.kind = AIABILITY_TOGGLE;
+				++toggles;
+				break;
+			default:
+				break;
+		}
+		if( ability.kind >= 0 )
+			entry.buttons.push_back( ability );
+	}
+	// one switch alone has nothing to switch between
+	if( toggles < 2 )
+		for( size_t b = entry.buttons.size(); b-- > 0; )
+			if( entry.buttons[ b ].kind == AIABILITY_TOGGLE )
+				entry.buttons.erase( entry.buttons.begin() + b );
+	DEBUG_LOG(( "AI ABILITY BUTTONS '%s' set '%s': %d\n", tmpl->getName().str(), obj->getCommandSetString().str(), (Int)entry.buttons.size() ));
+	return entry.buttons;
+}
+
+/** What a unit is worth to the AI, rank counted, never nothing. */
+static Real abilityWorth( const Object *obj )
+{
+	const Real power = aiCombatPower( obj );
+	return power > 1.0f ? power : 1.0f;
+}
+
+/** A button's NEED_UPGRADE met: the player's upgrade or the unit's own. */
+static Bool abilityUpgradeReady( const Object *obj, const CommandButton *button )
+{
+	if( (button->getOptions() & NEED_UPGRADE) == 0 || button->getUpgradeTemplate() == NULL )
+		return TRUE;
+	const UpgradeTemplate *upgrade = button->getUpgradeTemplate();
+	if( upgrade->getUpgradeType() == UPGRADE_TYPE_PLAYER )
+		return obj->getControllingPlayer() && obj->getControllingPlayer()->hasUpgradeComplete( upgrade );
+	return obj->hasUpgrade( upgrade );
+}
+
+/** A weapon there, loaded, and with its whole clip: a volley half spent is not the volley weighed. */
+static Bool abilityWeaponReady( const Weapon *weapon )
+{
+	if( weapon == NULL || weapon->getStatus() != READY_TO_FIRE )
+		return FALSE;
+	const Int clip = weapon->getClipSize();
+	return clip <= 0 || (Int)weapon->getRemainingAmmo() >= clip;
+}
+
+/** The special the button fires, charged and allowed (its science bought). */
+static Bool abilitySpecialReady( Object *obj, const CommandButton *button )
+{
+	const SpecialPowerTemplate *power = button->getSpecialPowerTemplate();
+	SpecialPowerModuleInterface *mod = power ? obj->getSpecialPowerModule( power ) : NULL;
+	return mod != NULL && mod->isReady() && TheSpecialPowerStore->canUseSpecialPower( obj, power );
+}
+
+/** Frames the unit's live weapon in one slot takes to kill the target, or with the best of the slots the AI
+	* fires by itself when slot is below zero. */
+static Real abilityFramesToKill( const Object *obj, const Object *target, Int slot )
+{
+	const Real health = target->getBodyModule() ? target->getBodyModule()->getHealth() : 0.0f;
+	Real best = AI_CANNOT_KILL;
+	for( Int s = PRIMARY_WEAPON; s < WEAPONSLOT_COUNT; ++s )
+	{
+		if( slot >= 0 ? s != slot : (obj->getWeaponInWeaponSlotCommandSourceMask( (WeaponSlotType)s ) & (1 << CMD_FROM_AI)) == 0 )
+			continue;
+		const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)s );
+		AIShotPattern shots;
+		if( weapon == NULL || !shotPatternAgainst( weapon->getTemplate(), target->getTemplate(), health, &shots ) )
+			continue;
+		const Real frames = aiFramesToKill( health, shots );
+		if( frames >= 0.0f && (best < 0.0f || frames < best) )
+			best = frames;
+	}
+	return best;
+}
+
+/** One weapon's damage on one target's armour. */
+static Real abilityArmoured( const WeaponTemplate *weapon, const ThingTemplate *target, Real damage )
+{
+	const ArmorTemplateSet *armorSet = target->findArmorTemplateSet( ArmorSetFlags() );
+	const Armor armor = TheArmorStore->makeArmor( armorSet ? armorSet->getArmorTemplate() : NULL );
+	return armor.adjustDamage( weapon->getDamageType(), damage );
+}
+
+/** Enemies the player knows of within radius of a point, in ObjectID order; with neutralTech the neutral tech
+	* buildings too, which a capture takes as well. */
+static void abilityEnemiesNear( const Player *player, const Coord3D *at, Real radius, std::vector<Object *> *out,
+																Bool neutralTech = FALSE )
+{
+	out->clear();
+	PartitionFilterPlayerAffiliation enemies( player, neutralTech ? (ALLOW_ENEMIES | ALLOW_NEUTRAL) : ALLOW_ENEMIES, true );
+	PartitionFilterAlive alive;
+	PartitionFilter *filters[] = { &enemies, &alive, NULL };
+	ObjectIterator *iter = ThePartitionManager->iterateObjectsInRange( at, radius, FROM_BOUNDINGSPHERE_2D, filters );
+	MemoryPoolObjectHolder hold( iter );
+	for( Object *obj = iter->first(); obj; obj = iter->next() )
+	{
+		if( obj->isKindOf( KINDOF_PROJECTILE ) || obj->isEffectivelyDead() || !observerKnowsAbout( obj, player->getPlayerIndex() ) )
+			continue;
+		const Relationship r = player->getRelationship( obj->getTeam() );
+		if( r != ENEMIES && !(neutralTech && r == NEUTRAL && obj->isKindOf( KINDOF_TECH_BUILDING )) )
+			continue;
+		out->push_back( obj );
+	}
+	std::sort( out->begin(), out->end(), aiAbilityByID );
+}
+
+/** An enemy that sees through stealth watches a point: a stealthed walk there is no longer unseen.  The
+	* detector has to be switched on: one that waits for an upgrade or a power is in the template all match, and
+	* reading the template kept Burton out of a base nothing in it could see him in.  It has to see the walker's
+	* kind too: a USA Dozer's detector finds mines, and it kept Black Lotus off every Supply Center. */
+static Bool abilityDetectorWatches( const Player *player, const Coord3D *at, const Object *walker )
+{
+	static const NameKeyType detectorKey = NAMEKEY( "StealthDetectorUpdate" );
+	std::vector<Object *> watchers;
+	abilityEnemiesNear( player, at, ABILITY_DETECTOR_REACH, &watchers );
+	for( size_t w = 0; w < watchers.size(); ++w )
+	{
+		Object *watcher = watchers[ w ];
+		const StealthDetectorUpdate *detector = (const StealthDetectorUpdate *)watcher->findUpdateModule( detectorKey );
+		if( detector == NULL || !detector->isSDEnabled() )
+			continue;
+		Real reach = watcher->getVisionRange();
+		Bool seesWalker = TRUE;
+		const ModuleInfo &modules = watcher->getTemplate()->getBehaviorModuleInfo();
+		for( Int m = 0; m < modules.getCount(); ++m )
+		{
+			if( modules.getNthName( m ).compareNoCase( "StealthDetectorUpdate" ) != 0 )
+				continue;
+			const StealthDetectorUpdateModuleData *data = static_cast<const StealthDetectorUpdateModuleData *>( modules.getNthData( m ) );
+			seesWalker = walker->isKindOfMulti( data->m_extraDetectKindof, data->m_extraDetectKindofNot );
+			if( data->m_detectionRange > 0.0f )
+				reach = data->m_detectionRange;
+			break;
+		}
+		if( seesWalker && sqr( watcher->getPosition()->x - at->x ) + sqr( watcher->getPosition()->y - at->y ) <= sqr( reach ) )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/** What of ours and our allies' stands within radius of a point, by worth; the unit itself left out. */
+static Real abilityFriendsNear( const Player *player, const Object *self, const Coord3D *at, Real radius )
+{
+	PartitionFilterPlayerAffiliation friends( player, ALLOW_ALLIES, true );
+	PartitionFilterAlive alive;
+	PartitionFilter *filters[] = { &friends, &alive, NULL };
+	ObjectIterator *iter = ThePartitionManager->iterateObjectsInRange( at, radius, FROM_BOUNDINGSPHERE_2D, filters );
+	MemoryPoolObjectHolder hold( iter );
+	// summed in ObjectID order: a float sum in the partition's cell order is not one every machine shares
+	std::vector<Object *> nearby;
+	for( Object *obj = iter->first(); obj; obj = iter->next() )
+	{
+		if( obj == self || obj->isKindOf( KINDOF_PROJECTILE ) || obj->isEffectivelyDead() )
+			continue;
+		if( obj->getControllingPlayer() == player || player->getRelationship( obj->getTeam() ) == ALLIES )
+			nearby.push_back( obj );
+	}
+	std::sort( nearby.begin(), nearby.end(), aiAbilityByID );
+	Real worth = 0.0f;
+	for( size_t n = 0; n < nearby.size(); ++n )
+		worth += abilityWorth( nearby[ n ] );
+	return worth;
+}
+
+static void logAbility( const AIPlayer *ai, const Player *player, const Object *obj, const AIAbilityButton &entry,
+												const Object *target, const Coord3D *at, const char *why )
+{
+	DEBUG_LOG(( "AI ABILITY frame %d player %d '%s' %d %s %s at '%s' %d (%.0f,%.0f): %s\n", TheGameLogic->getFrame(), player->getPlayerIndex(),
+		obj->getTemplate()->getName().str(), obj->getID(), theAIAbilityKindName[ entry.kind ], entry.button->getName().str(),
+		target ? target->getTemplate()->getName().str() : "ground", target ? target->getID() : INVALID_ID, at->x, at->y, why ));
+}
+
+// the statics above, for a caller with no AIPlayer (DirectStrikeDirector's wave units)
+Bool AIAbility_unitBusy( const Object *obj ) { return obj->testStatus( OBJECT_STATUS_IS_USING_ABILITY ) || aiAbilityWeaponHeld( obj ); }
+void AIAbility_enemiesNear( const Player *player, const Coord3D *at, Real radius, std::vector<Object *> *out ) { abilityEnemiesNear( player, at, radius, out ); }
+Bool AIAbility_specialReady( Object *obj, const CommandButton *button ) { return abilitySpecialReady( obj, button ); }
+Bool AIAbility_slotIsManual( const ThingTemplate *tmpl, WeaponSlotType slot ) { return slotIsManualAnywhere( tmpl, slot ); }
+Bool AIAbility_slotIsSuicide( const ThingTemplate *tmpl, WeaponSlotType slot ) { return slotIsSuicide( tmpl, slot ); }
+Real AIMatchup_templates( const ThingTemplate *mine, const ThingTemplate *theirs, Real myCost, Real theirCost )
+{
+	return aiMatchupScore( templateFramesToKill( mine, theirs ), templateFramesToKill( theirs, mine ), myCost, theirCost );
+}
+
+//----------------------------------------------------------------------------------------------------------
+Bool AIPlayer::abilityUnitBusy( const Object *obj ) const
+{
+	if( AIAbility_unitBusy( obj ) )
+		return TRUE;
+	const ObjectID id = obj->getID();
+	if( isCapturer( id ) || id == m_hijackerID || isDutyHelix( obj ) || isDutyAmbulance( obj ) ||
+			isWalkingToAmbulance( obj ) || isOutToMend( obj ) )
+		return TRUE;
+	for( Int i = 0; i < MAX_AI_SCOUTS; ++i )
+		if( id == m_scoutID[ i ] )
+			return TRUE;
+	// a kite, a hurt pull-out or a retreat's walk home owns the unit's orders until it is done
+	const TacticalStep *row = findTacticalStep( id );
+	return row != NULL && (row->resumeFrame != 0 || row->hurtAt > 0.0f || row->fallingBack ||
+		TheGameLogic->getFrame() < row->leaveAloneUntil);
+}
+
+//----------------------------------------------------------------------------------------------------------
+Int AIPlayer::walkUpsInFlight( std::vector<ObjectID> *taken ) const
+{
+	taken->clear();
+	std::vector<Object *> owned;
+	m_player->iterateObjects( collectOwned, &owned );
+	Int count = 0;
+	for( size_t o = 0; o < owned.size(); ++o )
+	{
+		const Object *obj = owned[ o ];
+		if( obj->isEffectivelyDead() || obj->isKindOf( KINDOF_STRUCTURE ) )
+			continue;
+		// read in place, nothing below asks for another unit's buttons: a copy a unit was an allocation for each
+		// of 150 to 210 units on every walk-up weighed.  The walk itself stays per call, since an order given
+		// earlier in the same frame starts a special, and a count kept for the frame would miss it
+		const std::vector<AIAbilityButton> &buttons = AIAbility_buttonsOf( obj );
+		for( size_t b = 0; b < buttons.size(); ++b )
+		{
+			if( buttons[ b ].kind != AIABILITY_WALKUP )
+				continue;
+			Bool busy = FALSE;
+			if( buttons[ b ].button->getCommandType() == GUICOMMANDMODE_SABOTAGE_BUILDING )
+			{
+				// a saboteur on its way in has the building for its goal
+				AIUpdateInterface *ai = const_cast<Object *>( obj )->getAI();
+				const Object *goal = ai && !ai->isIdle() ? ai->getGoalObject() : NULL;
+				busy = goal && goal->isKindOf( KINDOF_STRUCTURE ) && m_player->getRelationship( goal->getTeam() ) == ENEMIES;
+				if( busy )
+					taken->push_back( goal->getID() );
+			}
+			else
+			{
+				const SpecialAbilityUpdate *update = obj->findSpecialAbilityUpdate( buttons[ b ].power );
+				busy = update && update->isActive();
+				if( busy )
+					taken->push_back( update->getAbilityTargetID() );
+			}
+			if( busy )
+			{
+				++count;
+				break;
+			}
+		}
+	}
+	return count;
+}
+
+//----------------------------------------------------------------------------------------------------------
+Bool AIPlayer::walkIsCovered( const Object *obj, const Coord3D *to ) const
+{
+	const Coord3D *from = obj->getPosition();
+	const Real dx = to->x - from->x;
+	const Real dy = to->y - from->y;
+	const Real length = (Real)sqrt( dx * dx + dy * dy );
+	const Int samples = (Int)(length / INFLUENCE_CELL_SIZE + 0.5f);
+	const AIThreatMix mix = unitMix( obj );
+	const AIThreatMix friends = friendReadMix();
+	for( Int i = 1; i <= samples; ++i )
+	{
+		const Real x = from->x + dx * i / samples;
+		const Real y = from->y + dy * i / samples;
+		if( !m_influence.heldAt( x, y, friends, mix ) )
+			return FALSE;
+	}
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (a) The laser lock: the unit's own target is a vehicle, the special is charged, and lasing it and the
+	* laser missiles (always the second slot, SpecialAbilityUpdate's trigger) kill it sooner than its guns do. */
+Bool AIPlayer::abilityLaser( Object *obj, const AIAbilityButton &entry, Object *victim ) { return AIAbility_laser( m_player, this, obj, entry, victim ); }
+
+Bool AIAbility_laser( const Player *player, AIPlayer *aiOrNull, Object *obj, const AIAbilityButton &entry, Object *victim )
+{
+	if( victim == NULL || victim->isKindOf( KINDOF_STRUCTURE ) || !abilitySpecialReady( obj, entry.button ) ||
+			!TheActionManager->canDoSpecialPowerAtObject( obj, victim, CMD_FROM_AI, entry.button->getSpecialPowerTemplate(), entry.button->getOptions() ) )
+		return FALSE;
+	const Real laser = abilityFramesToKill( obj, victim, SECONDARY_WEAPON );
+	if( laser < 0.0f )
+		return FALSE;
+	const SpecialAbilityUpdate *update = obj->findSpecialAbilityUpdate( entry.power );
+	const Real lasing = update ? INT_TO_REAL( (Int)update->getPreparationFrames() ) : 0.0f;
+	const Real guns = abilityFramesToKill( obj, victim, -1 );
+	if( !AIAbility_pays( laser + lasing, guns, abilityWorth( victim ), 0.0f ) )
+		return FALSE;
+	char why[ 128 ];
+	sprintf( why, "laser %.0f + lasing %.0f frames against guns %.0f", laser, lasing, guns );
+	logAbility( aiOrNull, player, obj, entry, victim, victim->getPosition(), why );
+	obj->doCommandButtonAtObject( entry.button, victim, CMD_FROM_AI );
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (b) A manual shot at an object: the unit's own target when the shot pays on it, else the most worth in
+	* reach that it pays on (Medium too: the owner left only the area weapons to the unit's own target). */
+Bool AIPlayer::abilityShot( Object *obj, const AIAbilityButton &entry, Object *victim, Int rung ) { return AIAbility_shot( m_player, this, obj, entry, victim, rung ); }
+
+Bool AIAbility_shot( const Player *player, AIPlayer *aiOrNull, Object *obj, const AIAbilityButton &entry, Object *victim, Int /*rung*/ )
+{
+	const Weapon *weapon = obj->getWeaponInWeaponSlot( entry.slot );
+	if( !abilityWeaponReady( weapon ) || !abilityUpgradeReady( obj, entry.button ) )
+		return FALSE;
+	// a knife is a hero's alone, on a soldier already at its elbow: Burton's kills outright where his rifle
+	// takes a burst, and walking him further into a crowd for it is no trade
+	const Bool knife = weapon->getAttackRange( obj ) < ABILITY_MELEE_RANGE;
+	if( knife && !obj->isKindOf( KINDOF_HERO ) )
+		return FALSE;
+	const Real reach = knife ? weapon->getAttackRange( obj ) + ABILITY_KNIFE_STEP : weapon->getAttackRange( obj );
+	const Real floor = knife ? 0.0f : ABILITY_WORTH_FLOOR_SHARE * abilityWorth( obj );
+	std::vector<Object *> candidates;
+	abilityEnemiesNear( player, obj->getPosition(), reach, &candidates );
+	if( victim && !knife )
+		candidates.insert( candidates.begin(), victim );
+	Object *best = NULL;
+	Real bestWorth = 0.0f, bestShot = 0.0f, bestGuns = 0.0f;
+	for( size_t c = 0; c < candidates.size(); ++c )
+	{
+		Object *target = candidates[ c ];
+		if( !entry.button->isValidObjectTarget( obj, target ) || (knife ? !target->isKindOf( KINDOF_INFANTRY ) : !weapon->isWithinAttackRange( obj, target )) )
+			continue;
+		Real worth = abilityWorth( target );
+		// a shot that empties a foreign dozer's cab is that side's Command Center for one crewman (doForeignTech)
+		if( aiOrNull && weapon->getDamageType() == DAMAGE_KILLPILOT && target->isKindOf( KINDOF_DOZER ) &&
+				aiOrNull->isForeignTemplate( target->getTemplate() ) && aiOrNull->wantsForeignDozer() )
+			worth = max( worth, foreignDozerPrize( target, player ) );
+		const Real shot = abilityFramesToKill( obj, target, entry.slot );
+		const Real guns = abilityFramesToKill( obj, target, -1 );
+		// the knife skips the race: its 833 ms stab loses to Burton's three-round burst on a Red Guard, so the
+		// test never let it out, and a soldier at his elbow is the owner's call to stab
+		if( !knife && !AIAbility_pays( shot, guns, worth, floor ) )
+			continue;
+		if( target == victim )
+		{
+			best = target;
+			bestWorth = worth; bestShot = shot; bestGuns = guns;
+			break;			// its own target first: the rest of the team is on it already
+		}
+		if( best == NULL || worth > bestWorth )
+		{
+			best = target;
+			bestWorth = worth; bestShot = shot; bestGuns = guns;
+		}
+	}
+	if( best == NULL )
+		return FALSE;
+	char why[ 128 ];
+	sprintf( why, "shot %.0f frames against guns %.0f, worth %.0f", bestShot, bestGuns, bestWorth );
+	logAbility( aiOrNull, player, obj, entry, best, best->getPosition(), why );
+	obj->doCommandButtonAtObject( entry.button, best, CMD_FROM_AI );
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (c) A volley at the ground: aimed at the enemy it takes the most from with the others round it, each
+	* counted for the share of its worth the volley's damage is of its health.  Medium aims only at the unit's own
+	* target. */
+Bool AIPlayer::abilityArea( Object *obj, const AIAbilityButton &entry, Object *victim, Int rung ) { return AIAbility_area( m_player, this, obj, entry, victim, rung ); }
+
+Bool AIAbility_area( const Player *player, AIPlayer *aiOrNull, Object *obj, const AIAbilityButton &entry, Object *victim, Int rung )
+{
+	const Weapon *weapon = obj->getWeaponInWeaponSlot( entry.slot );
+	if( !abilityWeaponReady( weapon ) || !abilityUpgradeReady( obj, entry.button ) || (rung < 2 && victim == NULL) )
+		return FALSE;
+	const WeaponTemplate *wt = weapon->getTemplate();
+	const WeaponBonus bonus;
+	const Real range = weapon->getAttackRange( obj );
+	const Real minRange = wt->getMinimumAttackRange();
+	const Real inner = wt->getPrimaryDamageRadius( bonus );
+	const Real outer = wt->getSecondaryDamageRadius( bonus );
+	const Real spread = max( wt->getScatterRadius(), wt->getScatterTargetsVector().empty() ? 0.0f : wt->getScatterTargetScalar() );
+	const Real radius = max( spread, max( inner, outer ) );
+	const Int shots = wt->getClipSize() > 0 ? wt->getClipSize() : ABILITY_STREAM_SHOTS;
+
+	std::vector<Object *> enemies;
+	abilityEnemiesNear( player, obj->getPosition(), range + radius, &enemies );
+	const Int n = (Int)enemies.size();
+	if( n == 0 )
+		return FALSE;
+	std::vector<Real> xs( n ), ys( n ), values( n ), centres( n );
+	Int only = -1;
+	for( Int i = 0; i < n; ++i )
+	{
+		const Object *enemy = enemies[ i ];
+		xs[ i ] = enemy->getPosition()->x;
+		ys[ i ] = enemy->getPosition()->y;
+		const Real health = enemy->getBodyModule() ? enemy->getBodyModule()->getHealth() : 0.0f;
+		AIShotPattern can;
+		if( health <= 0.0f || !shotPatternAgainst( wt, enemy->getTemplate(), health, &can ) || enemy->isKindOf( KINDOF_STRUCTURE ) )
+		{
+			values[ i ] = 0.0f;
+			centres[ i ] = -1.0f;
+			continue;
+		}
+		const Real primary = abilityArmoured( wt, enemy->getTemplate(), wt->getPrimaryDamage( bonus ) );
+		const Real secondary = abilityArmoured( wt, enemy->getTemplate(), wt->getSecondaryDamage( bonus ) );
+		// a spread volley lands evenly over its circle, so a target takes the share of the shots whose blast
+		// reaches it; a single aimed shot hits the aim with the inner damage and the rest with the outer
+		Real onAim, roundAim;
+		if( spread > 0.0f )
+		{
+			const Real share = primary * min( 1.0f, inner * inner / (spread * spread) ) + secondary * min( 1.0f, outer * outer / (spread * spread) );
+			onAim = roundAim = share;
+		}
+		else
+		{
+			onAim = primary;
+			roundAim = outer > 0.0f ? secondary : primary;
+		}
+		const Real worth = abilityWorth( enemy );
+		values[ i ] = worth * min( 1.0f, INT_TO_REAL( shots ) * roundAim / health );
+		const Real distSqr = sqr( xs[ i ] - obj->getPosition()->x ) + sqr( ys[ i ] - obj->getPosition()->y );
+		const Bool reach = distSqr <= sqr( range ) && distSqr >= sqr( minRange );
+		centres[ i ] = reach ? worth * min( 1.0f, INT_TO_REAL( shots ) * onAim / health ) : -1.0f;
+		if( enemy == victim )
+			only = i;
+	}
+	if( rung < 2 && only < 0 )
+		return FALSE;
+	Real score = 0.0f;
+	const Int aim = AIAbility_bestAreaAim( &xs[ 0 ], &ys[ 0 ], &values[ 0 ], &centres[ 0 ], n, radius, rung < 2 ? only : -1, &score );
+	const Real floor = ABILITY_WORTH_FLOOR_SHARE * abilityWorth( obj );
+	if( aim < 0 || score < floor )
+		return FALSE;
+	Coord3D at = *enemies[ aim ]->getPosition();
+	const Real friends = abilityFriendsNear( player, obj, &at, radius );
+	if( friends > ABILITY_AREA_FRIEND_SHARE * score )
+		return FALSE;
+	// an aircraft flies to its firing spot, range short of the aim on its way in: not into anti-air
+	Real threat = 0.0f;
+	if( aiOrNull && obj->isKindOf( KINDOF_AIRCRAFT ) && aiOrNull->hasTacticalMap() )
+	{
+		const Real dx = obj->getPosition()->x - at.x;
+		const Real dy = obj->getPosition()->y - at.y;
+		const Real dist = (Real)sqrt( dx * dx + dy * dy );
+		const Real back = dist > range ? range / dist : 1.0f;
+		threat = aiOrNull->m_influence.enemyAt( at.x + dx * back, at.y + dy * back, aiOrNull->unitMix( obj ) );
+		if( threat > ABILITY_AREA_AIR_THREAT * abilityWorth( obj ) )
+			return FALSE;
+	}
+	char why[ 160 ];
+	sprintf( why, "volley takes %.0f of %d in reach, floor %.0f, ours %.0f, air threat %.0f", score, n, floor, friends, threat );
+	logAbility( aiOrNull, player, obj, entry, enemies[ aim ], &at, why );
+	obj->doCommandButtonAtPosition( entry.button, &at, CMD_FROM_AI );
+	return TRUE;
+}
+
+/** The nearest live charge one of the unit's specials planted, and how many are live; NULL when none. */
+static const Object *nearestOwnCharge( const Object *obj, SpecialPowerType power, Real *distSqr, Int *planted )
+{
+	*distSqr = 0.0f;
+	*planted = 0;
+	const SpecialAbilityUpdate *update = obj->findSpecialAbilityUpdate( power );
+	if( update == NULL )
+		return NULL;
+	const Object *nearest = NULL;
+	const std::list<ObjectID> &charges = update->getSpecialObjectIDs();
+	for( std::list<ObjectID>::const_iterator it = charges.begin(); it != charges.end(); ++it )
+	{
+		const Object *charge = TheGameLogic->findObjectByID( *it );
+		if( charge == NULL || charge->isEffectivelyDead() )
+			continue;
+		++*planted;
+		const Real d = sqr( charge->getPosition()->x - obj->getPosition()->x ) + sqr( charge->getPosition()->y - obj->getPosition()->y );
+		if( nearest == NULL || d < *distSqr )
+		{
+			nearest = charge;
+			*distSqr = d;
+		}
+	}
+	return nearest;
+}
+
+/** A charge of the unit's own, remote or timed, inside its blast: C4 hurts its planter too, so the planter
+	* gets clear (the special's own flee) before anything gives it a new order. */
+static Bool besideOwnCharge( const Object *obj )
+{
+	const SpecialPowerType powers[] = { SPECIAL_REMOTE_CHARGES, SPECIAL_TIMED_CHARGES };
+	for( Int p = 0; p < 2; ++p )
+	{
+		Real distSqr = 0.0f;
+		Int planted = 0;
+		if( nearestOwnCharge( obj, powers[ p ], &distSqr, &planted ) != NULL && distSqr < sqr( ABILITY_DETONATE_CLEAR ) )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+Bool AIAbility_besideOwnCharge( const Object *obj ) { return besideOwnCharge( obj ); }
+
+/** An enemy vehicle the hero's guns can hurt has the hero as its target.  Black Lotus, who has no gun, is never
+	* better off standing. */
+static Bool heroChasedByVehicle( const Player *player, const Object *hero )
+{
+	std::vector<Object *> enemies;
+	abilityEnemiesNear( player, hero->getPosition(), ABILITY_HERO_THREAT_LOOK, &enemies );
+	for( size_t e = 0; e < enemies.size(); ++e )
+		if( enemies[ e ]->isKindOf( KINDOF_VEHICLE ) && enemies[ e ]->getAI() && enemies[ e ]->getAI()->getCurrentVictim() == hero &&
+				abilityFramesToKill( hero, enemies[ e ], -1 ) > 0.0f )
+			return TRUE;
+	return FALSE;
+}
+
+/** An armed enemy other than the building itself stands near it, switched on. */
+static Bool abilityGuarded( const Player *player, const Object *target )
+{
+	std::vector<Object *> guards;
+	abilityEnemiesNear( player, target->getPosition(), ABILITY_GUARD_RADIUS, &guards );
+	for( size_t g = 0; g < guards.size(); ++g )
+		if( guards[ g ] != target && guards[ g ]->isKindOf( KINDOF_CAN_ATTACK ) && !guards[ g ]->isDisabled() )
+			return TRUE;
+	return FALSE;
+}
+
+/** What a walk-up is worth on a target: its price, more for what keeps the enemy going. */
+static Real walkUpWorth( const Object *target )
+{
+	if( target->isKindOf( KINDOF_TECH_BUILDING ) )
+		return ABILITY_TECH_WORTH;
+	Real price = INT_TO_REAL( target->getTemplate()->calcCostToBuild( target->getControllingPlayer() ) );
+	if( price <= 0.0f )
+		price = abilityWorth( target );
+	if( target->isKindOf( KINDOF_FS_SUPERWEAPON ) )
+		return 3.0f * price;
+	if( target->isKindOf( KINDOF_FS_FACTORY ) || target->isKindOf( KINDOF_FS_BARRACKS ) || target->isKindOf( KINDOF_FS_WARFACTORY ) ||
+			target->isKindOf( KINDOF_FS_AIRFIELD ) || target->isKindOf( KINDOF_COMMANDCENTER ) )
+		return 2.0f * price;
+	if( target->isKindOf( KINDOF_FS_BASE_DEFENSE ) || target->isKindOf( KINDOF_FS_POWER ) || target->isKindOf( KINDOF_FS_SUPPLY_CENTER ) ||
+			target->isKindOf( KINDOF_CASH_GENERATOR ) )
+		return 1.5f * price;
+	return price * AIRank_valueScale( (Int)target->getVeterancyLevel() );
+}
+
+/** What a walk-up leaves on its target: the blast's weapon, and in fuseFrames the frames from the planting to
+	* the blast.  A charge or TNT is the special object's last death weapon and the life it is given; the
+	* Beret's strike is the trigger weapon fired as the unpacking ends.  NULL for a hack or a capture. */
+static const WeaponTemplate *walkUpBlast( const SpecialAbilityUpdate *update, Real *fuseFrames )
+{
+	*fuseFrames = 0.0f;
+	if( update->getTriggerWeapon() )
+		return update->getTriggerWeapon();
+	const ThingTemplate *charge = update->getSpecialObjectName().isEmpty() ? NULL :
+		TheThingFactory->findTemplate( update->getSpecialObjectName(), FALSE );
+	if( charge == NULL )
+		return NULL;
+	const WeaponTemplate *blast = NULL;
+	const ModuleInfo &modules = charge->getBehaviorModuleInfo();
+	for( Int m = 0; m < modules.getCount(); ++m )
+	{
+		const AsciiString name = modules.getNthName( m );
+		if( name.compareNoCase( "SlowDeathBehavior" ) == 0 )
+		{
+			const WeaponTemplateVec &weapons = static_cast<const SlowDeathBehaviorModuleData *>( modules.getNthData( m ) )->m_weapons[ SDPHASE_FINAL ];
+			if( !weapons.empty() )
+				blast = weapons.back();
+		}
+		else if( name.compareNoCase( "LifetimeUpdate" ) == 0 )
+		{
+			const UnsignedInt life = static_cast<const LifetimeUpdateModuleData *>( modules.getNthData( m ) )->m_minFrames;
+			*fuseFrames = INT_TO_REAL( (Int)life );
+		}
+	}
+	return blast;
+}
+
+/** How fast our units and our allies' near a target, the planter left out, take its health off, a frame. */
+static Real walkUpTeamRate( const Player *player, const Object *planter, const Object *target, Real health )
+{
+	PartitionFilterPlayerAffiliation friends( player, ALLOW_ALLIES, true );
+	PartitionFilterAlive alive;
+	PartitionFilter *filters[] = { &friends, &alive, NULL };
+	ObjectIterator *iter = ThePartitionManager->iterateObjectsInRange( target->getPosition(), ABILITY_WALKUP_TEAM_RADIUS, FROM_BOUNDINGSPHERE_2D, filters );
+	MemoryPoolObjectHolder hold( iter );
+	std::vector<Object *> guns;
+	for( Object *obj = iter->first(); obj; obj = iter->next() )
+	{
+		if( obj == planter || obj->isKindOf( KINDOF_PROJECTILE ) || obj->isEffectivelyDead() || obj->isDisabled() )
+			continue;
+		if( obj->getControllingPlayer() != player && player->getRelationship( obj->getTeam() ) != ALLIES )
+			continue;
+		guns.push_back( obj );
+	}
+	// summed in ObjectID order, as abilityFriendsNear
+	std::sort( guns.begin(), guns.end(), aiAbilityByID );
+	Real rate = 0.0f;
+	for( size_t g = 0; g < guns.size(); ++g )
+	{
+		const Real frames = abilityFramesToKill( guns[ g ], target, -1 );
+		if( frames > 0.0f )
+			rate += health / frames;
+	}
+	return rate;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (d) Walk up and press it where it pays: within the leash, along a walk our side holds on the map or
+	* unseen, and no more than ABILITY_WALKUPS_IN_FLIGHT at a time.  A blast (a charge, TNT, the Beret's
+	* strike) pays when the target dies sooner with it, the walk, the unpacking and the fuse counted, than
+	* under the guns of the planter and our units round the target; a hack or a capture, with no blast to
+	* weigh, takes a target worth ABILITY_WALKUP_SHARE of the unit. */
+Bool AIPlayer::abilityWalkUp( Object *obj, const AIAbilityButton &entry )
+{
+	Real score = 0.0f;
+	char why[ 160 ];
+	Object *best = pickWalkUp( obj, entry, FALSE, &score, why );
+	if( best == NULL )
+		return FALSE;
+	logAbility( this, m_player, obj, entry, best, best->getPosition(), why );
+	obj->doCommandButtonAtObject( entry.button, best, CMD_FROM_AI );
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+Bool AIPlayer::heroChargeSpent( const Object *target ) const
+{
+	for( size_t c = 0; c < m_heroCharges.size(); ++c )
+	{
+		if( m_heroCharges[ c ].target != target->getID() )
+			continue;
+		const BodyModuleInterface *body = target->getBodyModule();
+		return body != NULL && body->getHealth() > ABILITY_HERO_STICK * body->getMaxHealth();
+	}
+	return FALSE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** The hero is in a fight: it was hit a moment ago, or an enemy has it as its target.  The threat is every enemy
+	* that can hurt it standing within its reach of it plus a step; a hero under its camouflage that nothing has
+	* found has none.  It loses when their guns kill it before its own kill them; away is the middle of them. */
+Bool AIPlayer::heroThreatened( const Object *obj, Bool *loses, Coord3D *away ) const
+{
+	*loses = FALSE;
+	away->zero();
+	if( obj->testStatus( OBJECT_STATUS_STEALTHED ) && !obj->testStatus( OBJECT_STATUS_DETECTED ) )
+		return FALSE;
+	const UnsignedInt hit = obj->getBodyModule() ? obj->getBodyModule()->getLastDamageTimestamp() : 0;
+	const UnsignedInt memory = (UnsignedInt)( ABILITY_HERO_HIT_MEMORY_SECONDS * LOGICFRAMES_PER_GAME_SECOND );
+	Bool engaged = hit != 0 && TheGameLogic->getFrame() <= hit + memory;
+	std::vector<Object *> enemies;
+	abilityEnemiesNear( m_player, obj->getPosition(), ABILITY_HERO_THREAT_LOOK, &enemies );
+	const Real health = obj->getBodyModule() ? obj->getBodyModule()->getHealth() : 0.0f;
+	Real theirRate = 0.0f;
+	Real ourFrames = 0.0f;
+	Int count = 0;
+	for( size_t e = 0; e < enemies.size(); ++e )
+	{
+		Object *enemy = enemies[ e ];
+		const Real theirs = abilityFramesToKill( enemy, obj, -1 );
+		if( theirs <= 0.0f )
+			continue;
+		const Real reach = enemy->getLargestWeaponRange() + ABILITY_HERO_THREAT_STEP;
+		if( sqr( enemy->getPosition()->x - obj->getPosition()->x ) + sqr( enemy->getPosition()->y - obj->getPosition()->y ) > sqr( reach ) )
+			continue;
+		if( enemy->getAI() && enemy->getAI()->getCurrentVictim() == obj )
+			engaged = TRUE;
+		++count;
+		away->x += enemy->getPosition()->x;
+		away->y += enemy->getPosition()->y;
+		theirRate += health / theirs;
+		const Real ours = abilityFramesToKill( obj, enemy, -1 );
+		ourFrames = (ours > 0.0f && ourFrames >= 0.0f) ? ourFrames + ours : AI_CANNOT_KILL;
+	}
+	if( !engaged || count == 0 )
+		return FALSE;
+	away->x /= count;
+	away->y /= count;
+	*loses = ourFrames < 0.0f || ourFrames >= health / theirRate;
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** A hero's walk-ups weighed against each other: the capture against the cash hack, the remote charge against
+	* the timed one.  Each button's best target comes with its score, the best of all is ordered.  Threatened,
+	* only what wins the fight in front of it is walked (a charge on the tank shooting it); the job waits. */
+Bool AIPlayer::heroWalkUp( Object *obj, const std::vector<AIAbilityButton> &buttons, Bool threatened )
+{
+	const AIAbilityButton *bestEntry = NULL;
+	Object *best = NULL;
+	Real bestScore = 0.0f;
+	char bestWhy[ 160 ] = "";
+	for( size_t b = 0; b < buttons.size(); ++b )
+	{
+		if( buttons[ b ].kind != AIABILITY_WALKUP )
+			continue;
+		Real score = 0.0f;
+		char why[ 160 ];
+		Object *target = pickWalkUp( obj, buttons[ b ], threatened, &score, why );
+		if( target == NULL || (best != NULL && score <= bestScore) )
+			continue;
+		bestEntry = &buttons[ b ];
+		best = target;
+		bestScore = score;
+		strcpy( bestWhy, why );
+	}
+	if( best == NULL )
+		return FALSE;
+	logAbility( this, m_player, obj, *bestEntry, best, best->getPosition(), bestWhy );
+	obj->doCommandButtonAtObject( bestEntry->button, best, CMD_FROM_AI );
+	if( best->isKindOf( KINDOF_STRUCTURE ) && (bestEntry->power == SPECIAL_REMOTE_CHARGES || bestEntry->power == SPECIAL_TIMED_CHARGES) )
+	{
+		HeroCharge charge;
+		charge.target = best->getID();
+		charge.frame = TheGameLogic->getFrame();
+		std::vector<HeroCharge>::iterator at = m_heroCharges.begin();
+		while( at != m_heroCharges.end() && at->target < charge.target )
+			++at;
+		if( at != m_heroCharges.end() && at->target == charge.target )
+			at->frame = charge.frame;
+		else
+			m_heroCharges.insert( at, charge );
+	}
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** The walk-up's target, with its score and the log line's reason; orders nothing.  A hero's job (a building)
+	* scores its worth over the time it takes, walk and set-up, and a charge by the share of the building it
+	* takes off; a target that only scores its worth is everything else, which has to pass the gains test. */
+Object *AIPlayer::pickWalkUp( Object *obj, const AIAbilityButton &entry, Bool threatened, Real *score, char *why ) const
+{
+	*score = 0.0f;
+	if( !hasTacticalMap() )
+		return NULL;
+	const Bool sabotage = entry.button->getCommandType() == GUICOMMANDMODE_SABOTAGE_BUILDING;
+	const SpecialAbilityUpdate *update = sabotage ? NULL : obj->findSpecialAbilityUpdate( entry.power );
+	if( !sabotage && (update == NULL || !abilitySpecialReady( obj, entry.button )) )
+		return NULL;
+	if( besideOwnCharge( obj ) )
+		return NULL;
+	// the leash: twice the reach the special starts from, and never under what the unit sees itself, since a
+	// charge's reach is a touch; a hero looks for buildings much further
+	const Bool hero = obj->isKindOf( KINDOF_HERO );
+	const Real start = update ? min( update->getStartAbilityRange(), ABILITY_WALKUP_FAR ) : 0.0f;
+	const Real leash = max( 2.0f * start, obj->getVisionRange() );
+	const Real heroLeash = hero ? max( leash, ABILITY_HERO_LEASH ) : leash;
+	std::vector<Object *> targets;
+	abilityEnemiesNear( m_player, obj->getPosition(), heroLeash, &targets, entry.power == SPECIAL_BLACKLOTUS_CAPTURE_BUILDING );
+	// one walk-up a target: a second Designate or charge on what one of ours is already doing it to is wasted.
+	// The cap on walk-ups at once is for the army's units; a hero's job is its own
+	std::vector<ObjectID> taken;
+	const Int inFlight = walkUpsInFlight( &taken );
+	if( targets.empty() || (!hero && inFlight >= ABILITY_WALKUPS_IN_FLIGHT) )
+		return NULL;
+	Real fuse = 0.0f;
+	const WeaponTemplate *blast = update ? walkUpBlast( update, &fuse ) : NULL;
+	const Real setUp = update ? INT_TO_REAL( (Int)(update->getUnpackFrames() + update->getPreparationFrames()) ) + fuse : 0.0f;
+	const Real speed = max( obj->getAI()->getCurLocomotorSpeed(), 0.1f );
+	const Real floor = (blast || hero) ? 0.0f : ABILITY_WALKUP_SHARE * abilityWorth( obj );
+	const Bool unseen = obj->testStatus( OBJECT_STATUS_STEALTHED ) && !obj->testStatus( OBJECT_STATUS_DETECTED );
+	Object *best = NULL;
+	Real bestScore = 0.0f;
+	Real bestWorth = 0.0f;
+	Real bestWith = 0.0f;
+	Real bestGuns = 0.0f;
+	Bool bestJob = FALSE;
+	for( size_t t = 0; t < targets.size(); ++t )
+	{
+		Object *target = targets[ t ];
+		// a cash hack takes what the owner has, up to SpecialAbilityUpdate's thousand, and leaves the building
+		Real worth = walkUpWorth( target );
+		if( entry.power == SPECIAL_BLACKLOTUS_STEAL_CASH_HACK )
+		{
+			const Money *money = target->getControllingPlayer() ? target->getControllingPlayer()->getMoney() : NULL;
+			worth = money ? min( ABILITY_CASH_HACK_TAKE, INT_TO_REAL( (Int)money->countMoney() ) ) : 0.0f;
+		}
+		// another side's Command Center taken is that side's whole tree (doForeignTech)
+		if( entry.power == SPECIAL_BLACKLOTUS_CAPTURE_BUILDING && target->isKindOf( KINDOF_COMMANDCENTER ) &&
+				isForeignTemplate( target->getTemplate() ) && wantsForeignDozer() )
+			worth *= FOREIGN_CENTER_CAPTURE_SCALE;
+		if( worth < floor || worth <= 0.0f )
+			continue;
+		// a hero's building is its job: no gains test, any building it knows of in its wide leash; a hero in a
+		// fight leaves its job for later
+		const Bool job = hero && target->isKindOf( KINDOF_STRUCTURE );
+		if( job && threatened )
+			continue;
+		// a remote charge is for a building: on a tank it waits for the planter to get clear while the tank drives
+		// off, so a vehicle gets the timed one and its gains test
+		if( entry.power == SPECIAL_REMOTE_CHARGES && !job )
+			continue;
+		// a building a charge only scratched is left for the next
+		if( job && blast && heroChargeSpent( target ) )
+			continue;
+		const Coord3D *from = obj->getPosition();
+		const Coord3D *at = target->getPosition();
+		const Real distance = (Real)sqrt( sqr( at->x - from->x ) + sqr( at->y - from->y ) );
+		if( !job && distance - target->getGeometryInfo().getBoundingCircleRadius() > leash )
+			continue;
+		const Real walk = max( 0.0f, distance - start );
+		// a charge that cannot bring the building down is worth its share of it: one C4 left a Command Center
+		// at 4355 of 5000, where it fells a War Factory
+		Real share = 1.0f;
+		if( job && blast )
+		{
+			const Real health = target->getBodyModule() ? target->getBodyModule()->getHealth() : 0.0f;
+			const Real damage = abilityArmoured( blast, target->getTemplate(), blast->getPrimaryDamage( WeaponBonus() ) );
+			share = health > damage ? damage / health : 1.0f;
+		}
+		// a capture next to the enemy's guns is taken back; the cash is in the bank the moment the hack ends
+		if( job && entry.power == SPECIAL_BLACKLOTUS_CAPTURE_BUILDING && abilityGuarded( m_player, target ) )
+			share = ABILITY_GUARDED_CAPTURE_SHARE;
+		const Real took = walk / speed + setUp;
+		const Real score = job ? share * worth / (1.0f + took / (ABILITY_HERO_TIME_SCALE_SECONDS * LOGICFRAMES_PER_GAME_SECOND)) : worth;
+		if( best && score <= bestScore )
+			continue;
+		if( entry.power == SPECIAL_HACKER_DISABLE_BUILDING && target->isDisabled() )
+			continue;			// already off
+		if( std::find( taken.begin(), taken.end(), target->getID() ) != taken.end() )
+			continue;
+		if( !entry.button->isValidObjectTarget( obj, target ) )
+			continue;
+		const Bool can = sabotage ? TheActionManager->canSabotageBuilding( obj, target, CMD_FROM_AI ) :
+			TheActionManager->canDoSpecialPowerAtObject( obj, target, CMD_FROM_AI, entry.button->getSpecialPowerTemplate(), entry.button->getOptions() );
+		if( !can )
+			continue;
+		// the walk ends where the special starts from, so only that much of it has to be ours; unseen holds only
+		// while nothing that sees through stealth stands over where it ends
+		Coord3D stop = *at;
+		if( distance > 0.0f )
+		{
+			stop.x = from->x + (at->x - from->x) * walk / distance;
+			stop.y = from->y + (at->y - from->y) * walk / distance;
+		}
+		const Bool hidden = unseen && !abilityDetectorWatches( m_player, &stop, obj );
+		if( !hidden && !walkIsCovered( obj, &stop ) )
+			continue;
+		Real with = 0.0f;
+		Real guns = 0.0f;
+		if( blast && !job )
+		{
+			const Real health = target->getBodyModule() ? target->getBodyModule()->getHealth() : 0.0f;
+			const Real own = abilityFramesToKill( obj, target, -1 );
+			const Real ownRate = own > 0.0f ? health / own : 0.0f;
+			const Real teamRate = walkUpTeamRate( m_player, obj, target, health );
+			// on a building the charge stays where the planter stood (StickyBombUpdate::init), so only a blast whose
+			// inner ring reaches past the building's middle lands its full damage; TNT's 10 gave a Supply Stash 150
+			// ponytail: the planter is taken to stand at the bounding circle, not where its path really ends
+			const WeaponBonus bonus;
+			const Bool inner = update->getTriggerWeapon() != NULL || !target->isKindOf( KINDOF_IMMOBILE ) ||
+				blast->getPrimaryDamageRadius( bonus ) >= target->getGeometryInfo().getBoundingCircleRadius() + start;
+			const Real damage = abilityArmoured( blast, target->getTemplate(), inner ? blast->getPrimaryDamage( bonus ) : blast->getSecondaryDamage( bonus ) );
+			with = AIAbility_walkUpKillFrames( health, damage, walk / speed + setUp, teamRate, ownRate );
+			guns = teamRate + ownRate > 0.0f ? health / (teamRate + ownRate) : AI_CANNOT_KILL;
+			if( with < 0.0f || (guns >= 0.0f && with >= guns) )
+				continue;
+		}
+		best = target;
+		bestScore = score;
+		bestWorth = worth;
+		bestWith = with;
+		bestGuns = guns;
+		bestJob = job;
+	}
+	if( best == NULL )
+		return NULL;
+	*score = bestScore;
+	if( bestJob )
+		sprintf( why, "hero's job, worth %.0f, score %.0f, leash %.0f, %s", bestWorth, bestScore, heroLeash, unseen ? "unseen" : "walk covered" );
+	else if( blast )
+		sprintf( why, "dies in %.0f frames with it against %.0f under the guns, leash %.0f, %s", bestWith, bestGuns, leash, unseen ? "unseen" : "walk covered" );
+	else
+		sprintf( why, "worth %.0f, floor %.0f, leash %.0f, %s", bestWorth, floor, leash, unseen ? "unseen" : "walk covered" );
+	return best;
+}
+
+/** The blast radius of a weapon whose shell is a neutron blast, 0 for any other.  Its damage is a token: the
+	* blast kills every soldier in it, everyone inside a building or vehicle in it, and every vehicle's crew
+	* (NeutronBlastBehavior::neutronBlastToObject). */
+static Real neutronBlastRadius( const WeaponTemplate *wt )
+{
+	const ThingTemplate *shell = wt->getProjectileTemplate();
+	if( shell == NULL )
+		return 0.0f;
+	const ModuleInfo &modules = shell->getBehaviorModuleInfo();
+	for( Int m = 0; m < modules.getCount(); ++m )
+		if( modules.getNthName( m ).compareNoCase( "NeutronBlastBehavior" ) == 0 )
+			return static_cast<const NeutronBlastBehaviorModuleData *>( modules.getNthData( m ) )->m_blastRadius;
+	return 0.0f;
+}
+
+/** How fast one slot takes worth off the unit's target and what stands in its blast round it, a frame.  A
+	* weapon that clears a garrison (the flashbang) counts the soldiers inside a garrisoned target; a neutron
+	* shell counts what its blast kills outright, a shot apart. */
+static Real toggleKillRate( const Object *obj, Int slot, const Object *victim, const std::vector<Object *> &round )
+{
+	const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)slot );
+	if( weapon == NULL )
+		return 0.0f;
+	const WeaponTemplate *wt = weapon->getTemplate();
+	const WeaponBonus bonus;
+	const Real neutron = neutronBlastRadius( wt );
+	if( neutron > 0.0f )
+	{
+		AIShotPattern timing;
+		aiShotTiming( wt, bonus, &timing );
+		Real worth = 0.0f;
+		for( size_t r = 0; r < round.size(); ++r )
+		{
+			const Object *enemy = round[ r ];
+			if( enemy != victim && sqr( enemy->getPosition()->x - victim->getPosition()->x ) + sqr( enemy->getPosition()->y - victim->getPosition()->y ) > sqr( neutron ) )
+				continue;
+			if( enemy->isKindOf( KINDOF_INFANTRY ) || (enemy->isKindOf( KINDOF_VEHICLE ) && !enemy->isKindOf( KINDOF_DRONE ) && !enemy->isKindOf( KINDOF_AIRCRAFT )) )
+				worth += abilityWorth( enemy );
+			const ContainModuleInterface *holds = enemy->getContain();
+			const ContainedItemsList *inside = holds ? holds->getContainedItemsList() : NULL;
+			if( inside )
+				for( ContainedItemsList::const_iterator it = inside->begin(); it != inside->end(); ++it )
+					worth += abilityWorth( *it );
+		}
+		return worth / max( 1.0f, timing.m_delayFrames + (timing.m_clipSize > 0 ? timing.m_reloadFrames / INT_TO_REAL( timing.m_clipSize ) : 0.0f) );
+	}
+	Real rate = 0.0f;
+	const ContainModuleInterface *contain = victim->getContain();
+	const DamageType type = wt->getDamageType();
+	if( (type == DAMAGE_SURRENDER || type == DAMAGE_KILL_GARRISONED) && contain && contain->isGarrisonable() &&
+			contain->getContainCount() > 0 && !contain->isImmuneToClearBuildingAttacks() )
+	{
+		AIShotPattern timing;
+		aiShotTiming( wt, bonus, &timing );
+		const ContainedItemsList *inside = contain->getContainedItemsList();
+		Real worth = 0.0f;
+		if( inside )
+			for( ContainedItemsList::const_iterator it = inside->begin(); it != inside->end(); ++it )
+				worth += abilityWorth( *it );
+		rate += worth / max( 1.0f, timing.m_delayFrames + (timing.m_clipSize > 0 ? timing.m_reloadFrames / INT_TO_REAL( timing.m_clipSize ) : 0.0f) );
+	}
+	const Real reach = max( wt->getPrimaryDamageRadius( bonus ), wt->getSecondaryDamageRadius( bonus ) );
+	for( size_t r = 0; r < round.size(); ++r )
+	{
+		const Object *enemy = round[ r ];
+		if( enemy != victim && sqr( enemy->getPosition()->x - victim->getPosition()->x ) + sqr( enemy->getPosition()->y - victim->getPosition()->y ) > sqr( reach ) )
+			continue;
+		const Real frames = abilityFramesToKill( obj, enemy, slot );
+		if( frames > 0.0f )
+			rate += abilityWorth( enemy ) / frames;
+	}
+	return rate;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (e) A weapon switch, onto this button's slot when it takes worth off the unit's target and its neighbours
+	* ABILITY_TOGGLE_MARGIN faster than the slot it is on.  Nothing is kept: the margin is what holds a choice. */
+Bool AIPlayer::abilityToggle( Object *obj, const AIAbilityButton &entry, Object *victim ) { return AIAbility_toggle( m_player, this, obj, entry, victim ); }
+
+Bool AIAbility_toggle( const Player *player, AIPlayer *aiOrNull, Object *obj, const AIAbilityButton &entry, Object *victim )
+{
+	if( victim == NULL || !abilityUpgradeReady( obj, entry.button ) || obj->getWeaponInWeaponSlot( entry.slot ) == NULL )
+		return FALSE;
+	const Int current = obj->getCurWeaponLockStatus() == LOCKED_PERMANENTLY ? (Int)obj->getCurWeaponSlot() : (Int)PRIMARY_WEAPON;
+	if( current == (Int)entry.slot )
+		return FALSE;
+	std::vector<Object *> round;
+	abilityEnemiesNear( player, victim->getPosition(), ABILITY_TOGGLE_ROUND, &round );
+	const Real mine = toggleKillRate( obj, entry.slot, victim, round );
+	const Real now = toggleKillRate( obj, current, victim, round );
+	if( mine <= 0.0f || mine < ABILITY_TOGGLE_MARGIN * now )
+		return FALSE;
+	char why[ 128 ];
+	sprintf( why, "slot %d takes %.2f a frame against slot %d's %.2f", (Int)entry.slot, mine, current, now );
+	logAbility( aiOrNull, player, obj, entry, victim, victim->getPosition(), why );
+	obj->doCommandButton( entry.button, CMD_FROM_AI );
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (f) Go off where it stands: nearly dead with enemies in the blast, or with ABILITY_SUICIDE_TRADE times its
+	* own worth of them there, and never with more than half that of ours. */
+Bool AIPlayer::abilitySuicide( Object *obj, const AIAbilityButton &entry ) { return AIAbility_suicide( m_player, this, obj, entry, NULL ); }
+
+Bool AIAbility_suicide( const Player *player, AIPlayer *aiOrNull, Object *obj, const AIAbilityButton &entry, Object * /*victim*/ )
+{
+	if( obj->getWeaponInWeaponSlot( entry.slot ) == NULL || !abilityUpgradeReady( obj, entry.button ) || obj->getBodyModule() == NULL )
+		return FALSE;
+	std::vector<Object *> enemies;
+	abilityEnemiesNear( player, obj->getPosition(), ABILITY_SUICIDE_RADIUS, &enemies );
+	Real theirs = 0.0f;
+	for( size_t e = 0; e < enemies.size(); ++e )
+		theirs += abilityWorth( enemies[ e ] );
+	if( theirs <= 0.0f )
+		return FALSE;
+	const Real ours = abilityFriendsNear( player, obj, obj->getPosition(), ABILITY_SUICIDE_RADIUS );
+	const Real own = abilityWorth( obj );
+	const Real health = obj->getBodyModule()->getHealth() / max( 1.0f, obj->getBodyModule()->getMaxHealth() );
+	if( ours > 0.5f * theirs || (health >= ABILITY_SUICIDE_HURT && theirs < ABILITY_SUICIDE_TRADE * own) )
+		return FALSE;
+	char why[ 128 ];
+	sprintf( why, "%.0f of theirs in the blast against own %.0f and ours %.0f, health %.2f", theirs, own, ours, health );
+	logAbility( aiOrNull, player, obj, entry, enemies.front(), obj->getPosition(), why );
+	obj->doCommandButton( entry.button, CMD_FROM_AI );
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+Bool AIPlayer::useAbility( Object *obj, const AIAbilityButton &entry, Int rung, Object *victim )
+{
+	switch( entry.kind )
+	{
+		case AIABILITY_LASER:		return abilityLaser( obj, entry, victim );
+		case AIABILITY_SHOT:		return abilityShot( obj, entry, victim, rung );
+		case AIABILITY_AREA:		return abilityArea( obj, entry, victim, rung );
+		case AIABILITY_TOGGLE:	return abilityToggle( obj, entry, victim );
+		case AIABILITY_WALKUP:	return rung >= 2 && abilityWalkUp( obj, entry );
+		case AIABILITY_SUICIDE:	return rung >= 2 && abilitySuicide( obj, entry );
+		case AIABILITY_DETONATE:	return rung >= 2 && abilityDetonate( obj, entry );
+		case AIABILITY_HACK:		return abilityHack( obj, entry, victim );
+	}
+	return FALSE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (g) Set the remote charges off, every one planted, once the planter stands ABILITY_DETONATE_CLEAR from all
+	* of them.  Nothing tells the AI more than that: a charge waits for nothing but its trigger, and the building
+	* under it is what the planter chose. */
+Bool AIPlayer::abilityDetonate( Object *obj, const AIAbilityButton &entry ) { return AIAbility_detonate( m_player, this, obj, entry, NULL ); }
+
+Bool AIAbility_detonate( const Player *player, AIPlayer *aiOrNull, Object *obj, const AIAbilityButton &entry, Object * /*victim*/ )
+{
+	const SpecialAbilityUpdate *update = obj->findSpecialAbilityUpdate( entry.power );
+	if( update == NULL || update->isActive() || update->getSpecialObjectCount() == 0 )
+		return FALSE;
+	Real nearestSqr = 0.0f;
+	Int planted = 0;
+	const Object *nearest = nearestOwnCharge( obj, entry.power, &nearestSqr, &planted );
+	if( nearest == NULL || nearestSqr < sqr( ABILITY_DETONATE_CLEAR ) )
+		return FALSE;
+	char why[ 96 ];
+	sprintf( why, "%d planted, the nearest %.0f off", planted, (Real)sqrt( nearestSqr ) );
+	logAbility( aiOrNull, player, obj, entry, NULL, nearest->getPosition(), why );
+	obj->doCommandButton( entry.button, CMD_FROM_AI );
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** (h) A hack at a vehicle in reach, in a fight as much as standing about: the unit's own target when it is a
+	* vehicle the hack takes, else the most worth in reach.  Black Lotus shuts it down, and an Overlord switched off
+	* is a fight won for its price. */
+Bool AIPlayer::abilityHack( Object *obj, const AIAbilityButton &entry, Object *victim ) { return AIAbility_hack( m_player, this, obj, entry, victim ); }
+
+Bool AIAbility_hack( const Player *player, AIPlayer *aiOrNull, Object *obj, const AIAbilityButton &entry, Object *victim )
+{
+	const SpecialAbilityUpdate *update = obj->findSpecialAbilityUpdate( entry.power );
+	if( update == NULL || update->isActive() || !abilitySpecialReady( obj, entry.button ) )
+		return FALSE;
+	const Real reach = max( min( update->getStartAbilityRange(), ABILITY_WALKUP_FAR ), obj->getVisionRange() );
+	std::vector<Object *> candidates;
+	abilityEnemiesNear( player, obj->getPosition(), reach, &candidates );
+	if( victim )
+		candidates.insert( candidates.begin(), victim );
+	Object *best = NULL;
+	Real bestWorth = 0.0f;
+	for( size_t c = 0; c < candidates.size(); ++c )
+	{
+		Object *target = candidates[ c ];
+		if( !target->isKindOf( KINDOF_VEHICLE ) || target->isDisabled() || !entry.button->isValidObjectTarget( obj, target ) ||
+				!TheActionManager->canDoSpecialPowerAtObject( obj, target, CMD_FROM_AI, entry.button->getSpecialPowerTemplate(), entry.button->getOptions() ) )
+			continue;
+		const Real worth = abilityWorth( target );
+		if( target == victim )
+		{
+			best = target;
+			bestWorth = worth;
+			break;
+		}
+		if( best == NULL || worth > bestWorth )
+		{
+			best = target;
+			bestWorth = worth;
+		}
+	}
+	if( best == NULL )
+		return FALSE;
+	char why[ 96 ];
+	sprintf( why, "worth %.0f, reach %.0f", bestWorth, reach );
+	logAbility( aiOrNull, player, obj, entry, best, best->getPosition(), why );
+	obj->doCommandButtonAtObject( entry.button, best, CMD_FROM_AI );
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+void AIPlayer::doAbilities( void )
+{
+	const Int rung = unitAbilitiesRung();
+	if( rung <= 0 || !m_baseCenterSet || measuringWithoutTactics() )
+		return;
+	// Hard's tactics collected this frame's turn already (doTactics); a rung without them takes its own on the
+	// same clock
+	const std::vector<Object *> *turn = &m_lookTurn;
+	if( m_tacticsTurnFrame != TheGameLogic->getFrame() + 1 )
+	{
+		collectLookTurn( m_player, TACTICS_RATE, &m_abilityTurn );
+		turn = &m_abilityTurn;
+	}
+	const Int me = m_player->getPlayerIndex();
+	// the heroes' charged buildings: gone, or remembered long enough
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const UnsignedInt memory = (UnsignedInt)( ABILITY_HERO_CHARGE_MEMORY_SECONDS * LOGICFRAMES_PER_GAME_SECOND );
+	for( size_t c = m_heroCharges.size(); c-- > 0; )
+	{
+		const Object *building = TheGameLogic->findObjectByID( m_heroCharges[ c ].target );
+		if( building == NULL || building->isEffectivelyDead() || now >= m_heroCharges[ c ].frame + memory )
+			m_heroCharges.erase( m_heroCharges.begin() + c );
+	}
+	Int scans = 0;
+	for( size_t i = 0; i < turn->size() && scans < ABILITY_SCANS_PER_FRAME; ++i )
+	{
+		Object *obj = (*turn)[ i ];
+		if( obj->isEffectivelyDead() || obj->getControllingPlayer() != m_player || obj->isContained() || obj->isDisabled() ||
+				obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || obj->getAI() == NULL )
+			continue;
+		const std::vector<AIAbilityButton> buttons = AIAbility_buttonsOf( obj );
+		if( buttons.empty() || abilityUnitBusy( obj ) )
+			continue;
+		if( !takeAttention() )
+			break;		// the seat's attention is spent: the rest wait for their next turn
+		++scans;
+		Object *victim = obj->getAI()->getCurrentVictim();
+		if( victim && (victim->isEffectivelyDead() || m_player->getRelationship( victim->getTeam() ) != ENEMIES || !observerKnowsAbout( victim, me )) )
+			victim = NULL;
+		// what it can press where it stands goes before a walk: Black Lotus hacks the tank in her fight before
+		// she leaves it for a building, Burton sets off what he planted before he plants the next.  A hero then
+		// weighs its walks against each other; in a fight it walks only what wins it, and pulls back home from
+		// one its guns lose
+		if( obj->isKindOf( KINDOF_HERO ) )
+		{
+			Bool loses = FALSE;
+			Coord3D threat;
+			const Bool threatened = heroThreatened( obj, &loses, &threat );
+			Bool used = FALSE;
+			for( size_t b = 0; b < buttons.size() && !used; ++b )
+				if( buttons[ b ].kind != AIABILITY_WALKUP )
+					used = useAbility( obj, buttons[ b ], rung, victim );
+			if( !used && rung >= 2 )
+				used = heroWalkUp( obj, buttons, threatened );
+			// ponytail: a soldier does not outrun a tank, so a hero chased by a vehicle stands and fights; a measured
+			// speed comparison when a fast hero (a bike rider) turns up
+			if( !used && threatened && loses && !heroChasedByVehicle( m_player, obj ) )
+			{
+				// a step straight away from the guns, toward home when they stand on top of it; out of their sight its
+				// camouflage comes back and the job goes on from there
+				Coord3D to = *obj->getPosition();
+				Real dx = to.x - threat.x;
+				Real dy = to.y - threat.y;
+				Real length = (Real)sqrt( dx * dx + dy * dy );
+				if( length < 1.0f )
+				{
+					dx = m_baseCenter.x - to.x;
+					dy = m_baseCenter.y - to.y;
+					length = max( (Real)sqrt( dx * dx + dy * dy ), 1.0f );
+				}
+				to.x += dx / length * ABILITY_HERO_RETREAT_STEP;
+				to.y += dy / length * ABILITY_HERO_RETREAT_STEP;
+				DEBUG_LOG(( "AI ABILITY frame %d player %d '%s' %d pulls back to (%.0f,%.0f): the fight in front of it is lost\n",
+					TheGameLogic->getFrame(), m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), obj->getID(), to.x, to.y ));
+				aiOrderMove( obj->getAI(), &to );
+			}
+			continue;
+		}
+		// of the walks a remote charge goes first, since it blows when he says and a timed one twenty seconds later
+		Bool used = FALSE;
+		for( Int pass = 0; pass < 3 && !used; ++pass )
+			for( size_t b = 0; b < buttons.size() && !used; ++b )
+			{
+				const AIAbilityButton &entry = buttons[ b ];
+				const Int order = entry.kind != AIABILITY_WALKUP ? 0 : (entry.power == SPECIAL_REMOTE_CHARGES ? 1 : 2);
+				if( order == pass )
+					used = useAbility( obj, entry, rung, victim );
+			}
+	}
+}
+
+//----------------------------------------------------------------------------------------------------------
 /** What lookAllSeats takes for a seat before the fork, one seat at a time and in seat order: the map sized and
 	* the turn's shapes, which every seat stamping on that round shares. */
 void AIPlayer::prepareLook( void )
 {
+	// room the jobs fill without the pool, taken here on the logic thread; a no-op after the first look.
+	// ponytail: fixed floors, a 32-seat late game may still grow past them once or twice a match
+	m_seenScan.reserve( 512 );
+	m_lookDefences.reserve( 128 );
+	m_lookTurn.reserve( 512 );
+	m_stampCells.reserve( SHAPE_CELLS_PER_OBJECT );
+	m_stampEdge.reserve( SHAPE_CELLS_PER_OBJECT );
 	if( !measuringWithoutTactics() )
 		prepareInfluence();
 }
@@ -17878,7 +23181,7 @@ void AIPlayer::look( void )
 	// every seat weighs every player's standing on the same frame, each walking the whole world: side by side
 	if( isSkirmishAI() && now % AI_INCOME_BONUS_FRAMES == 0 )
 		stepIncomeBonus();
-	rememberEnemies();
+	// the ledger was written between the forks (lookAllSeats)
 	if( !measuringWithoutTactics() )
 	{
 		stampInfluenceTurn();
@@ -17917,6 +23220,11 @@ void AIPlayer::look( void )
 		ai->prepareLook();
 		seats[ count++ ] = ai;
 	}
+	// the ledger's reading side by side, its writing (map nodes, pool allocations) in seat order, then the look
+	// that stamps from it: what each seat's ledger holds when its look runs is what one pass made
+	JobSystem::parallel_for( count, 1, scanJob, seats );
+	for( Int i = 0; i < count; ++i )
+		seats[ i ]->rememberEnemies( TRUE );
 	JobSystem::parallel_for( count, 1, lookJob, seats );
 #ifdef DEBUG_LOGGING
 	aiPhaseEnd( AIP_LOOK );
@@ -18063,11 +23371,13 @@ void AIPlayer::doTransports( void )
 	found.ferry = m_ferryID;
 	found.owner = this;
 	m_player->iterateObjects( findLoadedTransport, &found );
+	// what is dropped is the riders: the guns that matter are the ones that shoot men on the ground
+	const AIThreatMix riders = readMix( AITHREAT_INFANTRY_MIX );
 	for( size_t s = 0; s < found.ships.size(); ++s )
 	{
 		Object *ship = found.ships[ s ];
 		const Coord3D *pos = ship->getPosition();
-		if( m_influence.enemyAt( pos->x, pos->y ) <= 0.0f )
+		if( m_influence.enemyAt( pos->x, pos->y, riders ) <= 0.0f )
 			continue;		// not at the fight yet
 
 		ContainModuleInterface *contain = ship->getContain();
@@ -18094,7 +23404,7 @@ void AIPlayer::doTransports( void )
 		{
 			drop.x = pos->x + homeX / homeDist * back * INFLUENCE_CELL_SIZE;
 			drop.y = pos->y + homeY / homeDist * back * INFLUENCE_CELL_SIZE;
-			if( m_influence.enemyAt( drop.x, drop.y ) <= 0.0f )
+			if( m_influence.enemyAt( drop.x, drop.y, riders ) <= 0.0f )
 				break;
 		}
 		drop.z = TheTerrainLogic->getGroundHeight( drop.x, drop.y );
@@ -18173,6 +23483,10 @@ Bool AIPlayer::fightsOnItsOwn( Object *obj )
 	// when a Rocket Buggy has to step away, and it took every buggy out of here the moment it had fired
 	if( obj->isEffectivelyDead() || obj->isContained() || groundAttackRange( obj ) <= 0.0f )
 		return FALSE;
+	// a unit pressing one of its buttons (doAbilities): the next attack or step these order would wipe the
+	// ability's own state or the weapon it locked for the shot.  A rung that presses none skips none, as before
+	if( unitAbilitiesRung() > 0 && (obj->testStatus( OBJECT_STATUS_IS_USING_ABILITY ) || aiAbilityWeaponHeld( obj )) )
+		return FALSE;
 	if( obj->isKindOf( KINDOF_STRUCTURE ) || obj->isKindOf( KINDOF_IMMOBILE ) || obj->isKindOf( KINDOF_AIRCRAFT ) ||
 			obj->isKindOf( KINDOF_DOZER ) || obj->isKindOf( KINDOF_HARVESTER ) || obj->isKindOf( KINDOF_PROJECTILE ) )
 		return FALSE;
@@ -18190,7 +23504,7 @@ Bool AIPlayer::fightsOnItsOwn( Object *obj )
 	// rejoin walked 2 of 4 such patients off in six Hard USA mirrors on Twilight Flame (2026-10-11)
 	// nor one pulled out to be mended: waiting its turn at an Arms Dealer's dock it stood still, and the
 	// rejoin walked it back to the fight still hurt
-	if( obj->getID() == m_capturerID || obj->getID() == m_hijackerID || isDutyHelix( obj ) || isDutyAmbulance( obj ) ||
+	if( isCapturer( obj->getID() ) || obj->getID() == m_hijackerID || isDutyHelix( obj ) || isDutyAmbulance( obj ) ||
 			isWalkingToAmbulance( obj ) || isOutToMend( obj ) )
 		return FALSE;
 	for( Int i = 0; i < MAX_AI_SCOUTS; ++i )
@@ -18202,6 +23516,28 @@ Bool AIPlayer::fightsOnItsOwn( Object *obj )
 }
 
 //----------------------------------------------------------------------------------------------------------
+/** The players whose Objects me->getRelationship calls ENEMIES, for a search's onlyPlayers, as
+	* Team::getEnemyPlayerMask is for a team's view.  With no team-keyed override, me's answer for a team
+	* depends only on that team's player, so the player's default team answers for all of its teams;
+	* otherwise, or when a default team was handed to another player, every player. */
+static PlayerMaskType enemyPlayersOf( const Player *me )
+{
+	if( me->hasTeamRelationships() )
+		return PLAYERMASK_ALL;
+	PlayerMaskType mask = PLAYERMASK_NONE;
+	for( Int i = 0; i < ThePlayerList->getPlayerCount(); ++i )
+	{
+		const Player *player = ThePlayerList->getNthPlayer( i );
+		const Team *team = player ? player->getDefaultTeam() : NULL;
+		if( team == NULL || team->getControllingPlayer() != player )
+			return PLAYERMASK_ALL;
+		if( me->getRelationship( team ) == ENEMIES )
+			mask |= player->getPlayerMask();
+	}
+	return mask;
+}
+
+//----------------------------------------------------------------------------------------------------------
 void AIPlayer::tacticsFor( Object *obj )
 {
 	if( !fightsOnItsOwn( obj ) )
@@ -18210,7 +23546,8 @@ void AIPlayer::tacticsFor( Object *obj )
 	Team *team = obj->getTeam();
 	const Coord3D *pos = obj->getPosition();
 	const UnsignedInt now = TheGameLogic->getFrame();
-	const Real threatHere = m_influence.enemyAt( pos->x, pos->y );
+	const AIThreatMix mix = unitMix( obj );
+	const Real threatHere = m_influence.enemyAt( pos->x, pos->y, mix );
 	Object *victim = ai->getCurrentVictim();
 	const TacticalStep *existing = findTacticalStep( obj->getID() );
 	if( threatHere <= 0.0f && victim == NULL &&
@@ -18220,6 +23557,9 @@ void AIPlayer::tacticsFor( Object *obj )
 	TacticalStep *step = tacticalStepFor( obj->getID() );
 	step->lastSeenFrame = now;
 	if( now < step->leaveAloneUntil )
+		return;
+	// a unit the seat has no attention for this turn keeps its last order (takeAttention)
+	if( !takeAttention() )
 		return;
 	// home from a lost fight: its own mood again once the walk is over, and not before, or the mood turns
 	// what is left of the walk into an attack move.  One holding at a safe spot stays calm until it is sent
@@ -18249,6 +23589,7 @@ void AIPlayer::tacticsFor( Object *obj )
 	if( step->rejoin && victim == NULL && threatHere <= 0.0f && !ai->isMoving() )
 	{
 		step->rejoin = FALSE;
+		step->hurtAt = 0.0f;		// back to the team, mended or not, as before
 		Coord3D centre;
 		centre.zero();
 		Real count = 0.0f;
@@ -18271,38 +23612,46 @@ void AIPlayer::tacticsFor( Object *obj )
 		return;
 	}
 
-	const Real myRange = groundAttackRange( obj );
+	// a transport counts the riders who shoot out of it, so a Humvee of missile men kites at their reach
+	// (-aiknobsoff rockvee), where it kited at its own machine gun's
+	const Real myRange = rockveeHere() ? groundAttackRangeWithRiders( obj ) : groundAttackRange( obj );
 	if( myRange <= 0.0f )
 		return;
 
 	// a hurt unit on ground it cannot win goes home, where the next wave will pick it up; one already
 	// at home has nowhere better to be and fights where it stands
 	const BodyModuleInterface *body = obj->getBodyModule();
-	const Real friendsHere = m_influence.friendAt( pos->x, pos->y );
-	if( body && body->getHealth() < body->getMaxHealth() * HURT_HEALTH_SHARE && threatHere > friendsHere && !isAtHome( pos ) )
+	const Bool hurtAway = body && body->getHealth() < body->getMaxHealth() * HURT_HEALTH_SHARE && !isAtHome( pos );
+	// with the map layers our guns here are weighed against the army we remember, so a cell of tank guns does not
+	// count as covered against helicopters.  Read only for a hurt unit away from home: the remembered army is a
+	// walk over the whole ledger, and nothing writes the ledger between here and the end of this seat's update,
+	// so whoever reads it first in the frame reads the same mix
+	const Real friendsHere = hurtAway ? m_influence.friendAt( pos->x, pos->y, friendReadMix() ) : 0.0f;
+	// read by class, a hurt Crusader's own gun equals a Battlemaster's to the bit, and a third of a tank in an even
+	// fight is a dead one (maplayers_hazard): with the layers an even reading pulls it out too
+	const Bool outgunned = threatHere > friendsHere || (layersHere() && threatHere > 0.0f && threatHere >= friendsHere);
+	if( hurtAway && outgunned )
 	{
-		DEBUG_LOG(("AI TACTICS frame %d player %d pulls a hurt '%s' out, %.0f against %.0f\n", now, m_player->getPlayerIndex(),
-			obj->getTemplate()->getName().str(), threatHere, friendsHere));
-		// out to the first ground on the way home that nothing known covers, not all the way home: on a
-		// big map the walk home crossed the ground it was pulled out of, and it stays near enough to
-		// guard the road behind the fight
-		Coord3D safe = m_baseCenter;
-		const Real homeX = m_baseCenter.x - pos->x;
-		const Real homeY = m_baseCenter.y - pos->y;
-		const Real homeDist = sqrt( homeX * homeX + homeY * homeY );
-		for( Real along = INFLUENCE_CELL_SIZE; along < homeDist; along += INFLUENCE_CELL_SIZE )
-		{
-			const Real x = pos->x + homeX * along / homeDist;
-			const Real y = pos->y + homeY * along / homeDist;
-			if( m_influence.enemyAt( x, y ) <= 0.0f )
-			{
-				safe.x = x + homeX * INFLUENCE_CELL_SIZE / homeDist;		// a cell past the edge of the reach
-				safe.y = y + homeY * INFLUENCE_CELL_SIZE / homeDist;
-				safe.z = TheTerrainLogic->getGroundHeight( safe.x, safe.y );
-				break;
-			}
-		}
-		stepCalmly( obj, step, &safe );
+		// out to the first ground nothing known covers, not all the way home: on a big map the walk home
+		// crossed the ground it was pulled out of, and it stays near enough to guard the road behind the
+		// fight.  The way home or one off it, whichever sums the least threat on the way out
+		// (aiRetreatFallbackPoint): the first quiet cell down the road home was behind the enemy whenever the
+		// enemy stood between the unit and home, and it drove through them to get there
+		Coord3D safe;
+		Real threatOut = -1.0f, threatRoad = -1.0f;
+		ensureInfluence();
+		Region3D map;
+		TheTerrainLogic->getExtent( &map );
+		const Real bounds[ 4 ] = { map.lo.x, map.lo.y, map.hi.x, map.hi.y };
+		aiRetreatFallbackPoint( pos->x, pos->y, m_baseCenter.x, m_baseCenter.y, INFLUENCE_CELL_SIZE, NULL, 0, bounds,
+			&safe.x, &safe.y, &m_influence, &mix, &threatOut, &threatRoad );
+		safe.z = TheTerrainLogic->getGroundHeight( safe.x, safe.y );
+		DEBUG_LOG(("AI TACTICS frame %d player %d pulls a hurt '%s' %d out at %.0f%%, %.0f against %.0f, (%.0f,%.0f) to (%.0f,%.0f): threat %.0f on the way, %.0f down the road home\n",
+			now, m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), obj->getID(),
+			body->getHealth() / body->getMaxHealth() * 100.0f, threatHere, friendsHere, pos->x, pos->y, safe.x, safe.y, threatOut, threatRoad));
+		step->hurtAt = body->getHealth() / body->getMaxHealth();
+		step->fallbackFrom = *pos;
+		walkCalmlyRound( obj, step, &safe );
 		step->rejoin = TRUE;
 		step->leaveAloneUntil = now + LEAVE_ALONE_FRAMES;
 		return;
@@ -18316,17 +23665,59 @@ void AIPlayer::tacticsFor( Object *obj )
 		return;
 	}
 
+	// fire, then step: a gun that is ready or aiming shoots first, and the hop happens while it reloads.
+	// Hopping on the clock alone had a Tomahawk step back every second and never finish a launch.
+	// Once the enemy's gun already reaches it, it steps whatever its own gun is doing: a Tomahawk that
+	// waited to finish aiming while four tanks drove up to it died aiming.
+	const Weapon *gun = obj->getCurrentWeapon();
+	// ... and only when what it is shooting at is in reach; a gun that is ready while it drives towards a
+	// target further off is not about to fire, and waiting on it let a buggy drive into the tanks
+	const Bool gunBusy = gun && (gun->getStatus() == READY_TO_FIRE || gun->getStatus() == PRE_ATTACK) && victim != NULL &&
+		sqr( victim->getPosition()->x - pos->x ) + sqr( victim->getPosition()->y - pos->y ) <= sqr( myRange );
+	// Only what can aim without driving: infantry, or a gun on a turret.  A Rocket Buggy's rack is fixed
+	// to the chassis and a car cannot turn on the spot, so every hop cost it a three-second circle to
+	// face the tank again, and it fired less kiting than standing.
+	const Bool aimsWithoutDriving = obj->isKindOf( KINDOF_INFANTRY ) || ai->getWhichTurretForCurWeapon() != TURRET_INVALID;
+	// the gun in reach matters only to a unit whose target is out of reach
+	const Bool victimOutOfReach = victim &&
+		sqr( victim->getPosition()->x - pos->x ) + sqr( victim->getPosition()->y - pos->y ) > sqr( myRange );
+	// the attack test below asked every slot's status for each enemy in reach, and Weapon::getStatus writes the
+	// answer back, which holdToRetailFireCycle reads; a unit that skips the test writes it here, as it did
+	if( !victimOutOfReach )
+	{
+		for( Int slot = PRIMARY_WEAPON; slot < WEAPONSLOT_COUNT; ++slot )
+		{
+			const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)slot );
+			if( weapon )
+				weapon->getStatus();
+		}
+	}
+
+	/* The search goes only as far as its answer can be used, and only over this player's enemies.  Without a
+		 target out of reach the nearest armed thing is never read, and a kite steps from something nearer than its
+		 reach less two margins (AIKite_standoffDistance's standoff, less the margin below), so the nearest thing to
+		 kite from beyond that is no step either.  Over the nearer ground the same objects come back in the same
+		 order, so the same nearest ones win; a whole crowd's search per unit was most of this function. */
+	const Real kiteReach = myRange - 2.0f * KITE_MARGIN;
+	Real searchRange = 0.0f;
+	if( victimOutOfReach || (aimsWithoutDriving && kiteReach <= 0.0f) )
+		searchRange = myRange;
+	else if( aimsWithoutDriving )
+		searchRange = min( myRange, kiteReach + 1.0f );
+
 	// kite: the nearest thing that is about to reach it and that it outranges
 	Object *closing = NULL;
 	Real closingRange = 0.0f;
 	Real closingDistSqr = 0.0f;
 	Object *nearestArmed = NULL;			// the closest armed thing in this unit's reach, whatever else it is
 	Real nearestArmedDistSqr = 0.0f;
+	if( searchRange > 0.0f )
 	{
 		PartitionFilterPlayerAffiliation enemies( m_player, ALLOW_ENEMIES, true );
 		PartitionFilterAlive alive;
 		PartitionFilter *filters[] = { &enemies, &alive, NULL };
-		ObjectIterator *iter = ThePartitionManager->iterateObjectsInRange( pos, myRange, FROM_CENTER_2D, filters );
+		ObjectIterator *iter = ThePartitionManager->iterateObjectsInRange( pos, searchRange, FROM_CENTER_2D, filters, ITER_FASTEST,
+			enemyPlayersOf( m_player ) );
 		MemoryPoolObjectHolder hold( iter );
 		for( Object *enemy = iter->first(); enemy; enemy = iter->next() )
 		{
@@ -18342,12 +23733,14 @@ void AIPlayer::tacticsFor( Object *obj )
 			const Real distSqr = sqr( enemy->getPosition()->x - pos->x ) + sqr( enemy->getPosition()->y - pos->y );
 			// and only one it can shoot: without this a Battlemaster "turned on" every Helix overhead,
 			// 410 times in two matches, and drove after aircraft its gun cannot reach
-			if( (nearestArmed == NULL || distSqr < nearestArmedDistSqr) &&
+			if( victimOutOfReach && (nearestArmed == NULL || distSqr < nearestArmedDistSqr) &&
 					obj->getAbleToAttackSpecificObject( ATTACK_NEW_TARGET, enemy, CMD_FROM_AI ) == ATTACKRESULT_POSSIBLE )
 			{
 				nearestArmed = enemy;
 				nearestArmedDistSqr = distSqr;
 			}
+			if( !aimsWithoutDriving )
+				continue;		// nothing to kite with
 			// watched from as far out as the unit drives while it turns round, since a vehicle cannot
 			// reverse: a buggy that started its turn at the enemy's reach finished it inside
 			if( distSqr > sqr( reach + KITE_WATCH_MARGIN + ai->getCurLocomotorSpeed() * KITE_TURN_FRAMES ) )
@@ -18383,20 +23776,7 @@ void AIPlayer::tacticsFor( Object *obj )
 			}
 		}
 	}
-	// fire, then step: a gun that is ready or aiming shoots first, and the hop happens while it reloads.
-	// Hopping on the clock alone had a Tomahawk step back every second and never finish a launch.
-	// Once the enemy's gun already reaches it, it steps whatever its own gun is doing: a Tomahawk that
-	// waited to finish aiming while four tanks drove up to it died aiming.
-	const Weapon *gun = obj->getCurrentWeapon();
-	// ... and only when what it is shooting at is in reach; a gun that is ready while it drives towards a
-	// target further off is not about to fire, and waiting on it let a buggy drive into the tanks
-	const Bool gunBusy = gun && (gun->getStatus() == READY_TO_FIRE || gun->getStatus() == PRE_ATTACK) && victim != NULL &&
-		sqr( victim->getPosition()->x - pos->x ) + sqr( victim->getPosition()->y - pos->y ) <= sqr( myRange );
 	const Bool alreadyHit = closing && closingDistSqr <= sqr( closingRange );
-	// Only what can aim without driving: infantry, or a gun on a turret.  A Rocket Buggy's rack is fixed
-	// to the chassis and a car cannot turn on the spot, so every hop cost it a three-second circle to
-	// face the tank again, and it fired less kiting than standing.
-	const Bool aimsWithoutDriving = obj->isKindOf( KINDOF_INFANTRY ) || ai->getWhichTurretForCurWeapon() != TURRET_INVALID;
 	Real standoff = 0.0f;
 	if( aimsWithoutDriving && closing && (alreadyHit || !gunBusy) && AIKite_standoffDistance( myRange, closingRange, KITE_MARGIN, &standoff ) &&
 			closingDistSqr < sqr( standoff - KITE_MARGIN ) )		// already standing off: a step would only slide it sideways
@@ -18425,8 +23805,7 @@ void AIPlayer::tacticsFor( Object *obj )
 	// A target out of reach is walked to, through whatever is in reach on the way.  Four buggies sent at
 	// the last of four tanks drove past the other three with their rockets loaded and died without one
 	// shot fired.  With an armed enemy already in reach, that is the one it shoots.
-	if( victim && nearestArmed && nearestArmed != victim &&
-			sqr( victim->getPosition()->x - pos->x ) + sqr( victim->getPosition()->y - pos->y ) > sqr( myRange ) )
+	if( victimOutOfReach && nearestArmed && nearestArmed != victim )
 	{
 		DEBUG_LOG(("AI TACTICS frame %d player %d turns '%s' on the '%s' in reach instead of walking to its target\n", now,
 			m_player->getPlayerIndex(), obj->getTemplate()->getName().str(), nearestArmed->getTemplate()->getName().str()));
@@ -18472,7 +23851,7 @@ void AIPlayer::tacticsFor( Object *obj )
 				const Real distSqr = sqr( at.x - vpos->x ) + sqr( at.y - vpos->y );
 				if( distSqr > sqr( reachFromThere ) || distSqr <= sqr( victimReachThere + KITE_MARGIN ) )
 					continue;		// out of its own reach, or still inside the target's
-				if( m_influence.enemyAt( at.x, at.y ) > threatHere || !groundLineClear( pos, &at ) )
+				if( m_influence.enemyAt( at.x, at.y, mix ) > threatHere || !groundLineClear( pos, &at ) )
 					continue;
 				best = at;
 				bestZ = at.z;
@@ -18562,7 +23941,7 @@ void AIPlayer::noteFire( const Object *shooter, const Object *gun, const Coord3D
 	m_fireReports.push_back( report );
 	// on the map from now, not from the next time it is drawn
 	if( !known )
-		m_influence.stampEnemy( at->x, at->y, at->z, report.reach, report.power );
+		stampShooter( m_influence, at, report.reach, report.power, shooter, costMapHere(), getSkillProfile()->m_tacticalMicro );
 }
 
 Bool AIPlayer::isAnsweringFire( ObjectID unit )
@@ -18642,14 +24021,14 @@ const AIPlayer::GunReading &AIPlayer::readGun( const Object *obj, const Object *
 	reading.gun = gun->getID();
 	reading.frame = TheGameLogic->getFrame();
 	// the map is up to the rung's clock old, and the gun itself is always there
-	reading.cover = max<Real>( m_influence.enemyAt( at->x, at->y ), fixed ? fixedGunPower( gun, &reach ) : aiCombatPower( gun ) );
+	reading.cover = max<Real>( m_influence.enemyAt( at->x, at->y, unitMix( obj ) ), fixed ? fixedGunPower( gun, &reach ) : aiCombatPower( gun ) );
 	reading.ours = 0.0f;
 	std::vector<AIVisibleEnemy> mine, theirs;
 	std::vector<Object *> fighters;
 	fightersNear( obj->getPosition(), RETREAT_ENGAGEMENT_RADIUS, &fighters );
 	for( size_t f = 0; f < fighters.size(); ++f )
 	{
-		if( templateFramesToKill( fighters[ f ]->getTemplate(), gun->getTemplate() ) < 0.0f )
+		if( templateFramesToKill( fighters[ f ]->getTemplate(), gun->getTemplate(), aiCreditsManual( m_player ) ) < 0.0f )
 			continue;
 		reading.ours += aiCombatPower( fighters[ f ] );
 		addToArmy( &mine, fighters[ f ] );
@@ -18659,7 +24038,7 @@ const AIPlayer::GunReading &AIPlayer::readGun( const Object *obj, const Object *
 	if( getSkillProfile()->m_engageGate )
 	{
 		addToArmy( &theirs, gun );
-		reading.ours *= (Real)sqrt( armyAdvantage( mine, theirs ) );
+		reading.ours *= (Real)sqrt( armyAdvantage( mine, theirs, aiCreditsManual( m_player ) ) );
 	}
 	// a building's own cell is no place to walk to, its reach is what counts; and the owner's rule for a defence
 	// holds whatever fired first, nobody walks into one short of the rung's odds at its edge (holdAtDefences).
@@ -18708,9 +24087,9 @@ AIFireAnswer AIPlayer::answerHit( Object *obj, Object *shooter, Object *gun )
 		cover = reading.cover;
 		// a holder goes back when the hold says; a spotter's carbine is for show, the guns it spots for are what
 		// answers this; and a gun nobody can see cannot be shot however close they walk
-		canGetAtIt = !holding && !obj->getTemplate()->hasSpotterSight() && templateFramesToKill( obj->getTemplate(), gun->getTemplate() ) >= 0.0f &&
+		canGetAtIt = !holding && !obj->getTemplate()->hasSpotterSight() && templateFramesToKill( obj->getTemplate(), gun->getTemplate(), aiCreditsManual( m_player ) ) >= 0.0f &&
 			(!gun->testStatus( OBJECT_STATUS_STEALTHED ) || gun->testStatus( OBJECT_STATUS_DETECTED )) &&
-			(fixed ? reading.edge >= aiFireOddsNow( EDGE_ODDS[ m_skillLevel ], committed, FIRE_RETURN_MARGIN ) :
+			(fixed ? reading.edge >= aiFireOddsNow( aiRatingLerp( m_rating, EDGE_ODDS ), committed, FIRE_RETURN_MARGIN ) :
 				TheAI->pathfinder()->clientSafeQuickDoesPathExist( ai->getLocomotorSet(), pos, at ));
 	}
 	const AIDifficultyProfile *profile = getSkillProfile();
@@ -18726,9 +24105,16 @@ AIFireAnswer AIPlayer::answerHit( Object *obj, Object *shooter, Object *gun )
 	if( answer == AIFIRE_LEAVE )
 	{
 		const Real gunTriple[ 3 ] = { at->x, at->y, groundAttackRange( shooter ) };
+		// one already out of the gun's reach has nothing to leave.  Told of a gun by a unit that walked home
+		// hit, an Elo 4200 China's Red Guards at home, 1000 from a Gattling Cannon whose reach is a fifth of
+		// that, left for "quiet ground" off the map's edge: 126 of its 164 units stood in a move order at home
+		// when the tank push came, and the base fell two minutes later
+		// (not in an Apocalypse match, which plays as it did)
+		if( distance > gunTriple[ 2 ] + INFLUENCE_CELL_SIZE && !(TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) )
+			return AIFIRE_CARRY_ON;
 		Coord3D spot;
 		// with nothing quiet near, one with an order stays on it and one standing idle under the shells still goes
-		if( (!quietGround( pos, gunTriple, &spot ) && !ai->isIdle()) || sqr( spot.x - pos->x ) + sqr( spot.y - pos->y ) < sqr( INFLUENCE_CELL_SIZE ) )
+		if( (!quietGround( pos, gunTriple, &spot, unitMix( obj ) ) && !ai->isIdle()) || sqr( spot.x - pos->x ) + sqr( spot.y - pos->y ) < sqr( INFLUENCE_CELL_SIZE ) )
 			return AIFIRE_CARRY_ON;		// nowhere better
 		DEBUG_LOG(("AI FIRE frame %d player %d '%s' %d hit by '%s' %.0f away leaves (%.0f,%.0f) for (%.0f,%.0f), %.0f against %.0f\n", now, m_player->getPlayerIndex(),
 			obj->getTemplate()->getName().str(), obj->getID(), shooter->getTemplate()->getName().str(), distance, pos->x, pos->y, spot.x, spot.y, ours, cover));
@@ -18842,7 +24228,9 @@ void AIPlayer::answerFire( const std::vector<Object *> *turn )
 		const size_t known = m_gunReadings.size();
 		const Object *victim = obj->getAI()->getCurrentVictim();
 		const Bool onTheGun = victim == gun || victim == shooter;
-		answerHit( obj, shooter, gun );
+		// heard and read either way; answered only with attention left this turn (takeAttention)
+		if( takeAttention() )
+			answerHit( obj, shooter, gun );
 		// one already shooting the gun has no need of a reading, and went alone for want of one
 		if( onTheGun )
 			readGun( obj, gun );
@@ -18852,7 +24240,7 @@ void AIPlayer::answerFire( const std::vector<Object *> *turn )
 		std::vector<Object *> fighters;
 		fightersNear( obj->getPosition(), profile->m_fireWordRadius, &fighters );
 		for( size_t f = 0; f < fighters.size(); ++f )
-			if( fighters[ f ] != obj )
+			if( fighters[ f ] != obj && takeAttention() )
 				answerHit( fighters[ f ], shooter, gun );
 	}
 }
@@ -18922,8 +24310,10 @@ Object *AIPlayer::findScout( void )
 			continue;
 		if( obj->getAI() == NULL )
 			continue;
-		if( obj->getID() == m_capturerID || obj->getID() == m_hijackerID || isDutyAmbulance( obj ) )
+		if( isCapturer( obj->getID() ) || obj->getID() == m_hijackerID || isDutyAmbulance( obj ) )
 			continue;		// it has a job; two owners giving one unit orders is how both jobs stall
+		if( obj->isKindOf( KINDOF_HERO ) && unitAbilitiesRung() >= 2 )
+			continue;		// a hero's job is the enemy's buildings (doAbilities); a scout's walk would hold it all match
 
 		Bool alreadyScouting = FALSE;
 		for( Int slot = 0; slot < MAX_AI_SCOUTS; ++slot )
@@ -18953,6 +24343,42 @@ Bool AIPlayer::scoutInQueue( void )
 }
 
 //----------------------------------------------------------------------------------------------------------
+/** Its command set has the button that takes a building. */
+static Bool thingCanCapture( const ThingTemplate *t )
+{
+	const CommandSet *set = TheCommandStore->findCommandSet( t->friend_getCommandSetString() );
+	if( set == NULL )
+		return FALSE;
+	for( Int i = 0; i < MAX_COMMANDS_PER_SET; ++i )
+	{
+		const CommandButton *button = set->getCommandButton( i );
+		if( button == NULL || button->getCommandType() != GUI_COMMAND_SPECIAL_POWER )
+			continue;
+		const SpecialPowerTemplate *power = button->getSpecialPowerTemplate();
+		if( power && power->getSpecialPowerType() == SPECIAL_INFANTRY_CAPTURE_BUILDING )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** A support order in the queue whose unit can take a building: that one comes out as a capturer whichever
+	* job asked for it (the production exit hands it the job), so a second is not bought behind it. */
+Bool AIPlayer::capturerQueued( void )
+{
+	for( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamBuildQueue(); !iter.done(); iter.advance() )
+	{
+		TeamInQueue *team = iter.cur();
+		if( team == NULL )
+			continue;
+		for( WorkOrder *order = team->m_workOrders; order; order = order->m_next )
+			if( order->m_isScout && order->m_thing && thingCanCapture( order->m_thing ) )
+				return true;
+	}
+	return false;
+}
+
+//----------------------------------------------------------------------------------------------------------
 /**
  * Put one cheap unit on order to do the looking.  Same shape as queueDozer: a one-order priority
  * team on the player's default team, so it never disturbs the team the AI is massing.
@@ -18969,9 +24395,9 @@ void AIPlayer::queueScout( void )
  * the team the AI is massing, and it waits for spare change so it can never be what stops a base
  * going up.  One at a time, whichever job asked first.
  */
-void AIPlayer::queueSupportUnit( const ThingTemplate *tTemplate, const char *what )
+void AIPlayer::queueSupportUnit( const ThingTemplate *tTemplate, const char *what, Bool pastOtherJobs )
 {
-	if( tTemplate == NULL || scoutInQueue() )
+	if( tTemplate == NULL || (pastOtherJobs ? capturerQueued() : scoutInQueue()) )
 		return;
 
 	// scouting must never be what stops a base going up, so it waits for spare change
@@ -19324,11 +24750,95 @@ Bool AIPlayer::nextScoutTarget( Int slot, const Coord3D *from, Coord3D *pos )
 		}
 	}
 
+	// with no start left to search, the second scout looks round the rest of the map, and the first does too
+	// once every base was seen lately.  Before this they walked the starts and nothing else, and an expansion
+	// or an army out in the field stayed unknown (-aiknobsoff scouting)
+	if( !bestSearching && ( bestNdx < 0 || slot == 1 ) && scoutingHere() && extraScoutTarget( slot, from, fresh, pos ) )
+	{
+		m_scoutTargetFor[ slot ] = -1;
+		return TRUE;
+	}
+
 	if( bestNdx < 0 )
 		return FALSE;			// everything worth seeing has been seen recently enough
 
 	m_scoutTargetFor[ slot ] = bestNdx;
 	*pos = bestPos;
+	return TRUE;
+}
+
+/** Off the start positions, where an enemy hides what the start tour never sees.  First the place his army was
+	* last seen, once that sighting is older than fresh and younger than four times it.  Then the nearest supply
+	* pile or dock in our fog more than SCOUT_EXTRA_START_CLEAR from every start, where an expansion goes up.  A
+	* spot within SCOUT_EXTRA_SPACING of one either scout was sent to in the last four fresh spans is skipped, so
+	* two piles are not looked at by turns. */
+static const Real SCOUT_EXTRA_START_CLEAR = 500.0f;
+static const Real SCOUT_EXTRA_SPACING = 300.0f;
+
+Bool AIPlayer::extraScoutTarget( Int slot, const Coord3D *from, UnsignedInt fresh, Coord3D *pos )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const UnsignedInt kept = 4 * fresh;
+	Bool found = FALSE;
+	Coord3D spot;
+	spot.zero();
+	// the newest sighting in the ledger, ties to the first by ID
+	const SeenEnemy *newest = NULL;
+	for( std::map<ObjectID, SeenEnemy>::const_iterator it = m_seenEnemies.begin(); it != m_seenEnemies.end(); ++it )
+		if( newest == NULL || it->second.seen > newest->seen )
+			newest = &it->second;
+	Bool armyLooked = FALSE;
+	if( newest && now - newest->seen >= fresh && now - newest->seen < kept )
+	{
+		for( Int s = 0; s < MAX_AI_SCOUTS; ++s )
+			if( m_scoutExtraFrame[ s ] != 0 && now - m_scoutExtraFrame[ s ] < kept &&
+					sqr( m_scoutExtraAt[ s ].x - newest->pos.x ) + sqr( m_scoutExtraAt[ s ].y - newest->pos.y ) < sqr( SCOUT_EXTRA_SPACING ) )
+				armyLooked = TRUE;
+		if( !armyLooked )
+		{
+			spot = newest->pos;
+			found = TRUE;
+		}
+	}
+	if( !found )
+	{
+		const Int me = m_player->getPlayerIndex();
+		Real bestSqr = 0.0f;
+		for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
+		{
+			if( !obj->isKindOf( KINDOF_SUPPLY_SOURCE ) || obj->isEffectivelyDead() )
+				continue;
+			const Coord3D *at = obj->getPosition();
+			if( ThePartitionManager->getShroudStatusForPlayer( me, at ) == CELLSHROUD_CLEAR || isAtHome( at ) )
+				continue;
+			const Real distSqr = sqr( at->x - from->x ) + sqr( at->y - from->y );
+			if( found && distSqr >= bestSqr )
+				continue;
+			Bool skip = FALSE;
+			for( Int startNdx = 0; startNdx < MAX_PLAYER_COUNT && !skip; ++startNdx )
+			{
+				Coord3D start;
+				if( startAt( startNdx, &start ) && sqr( start.x - at->x ) + sqr( start.y - at->y ) < sqr( SCOUT_EXTRA_START_CLEAR ) )
+					skip = TRUE;
+			}
+			for( Int s = 0; s < MAX_AI_SCOUTS && !skip; ++s )
+				if( m_scoutExtraFrame[ s ] != 0 && now - m_scoutExtraFrame[ s ] < kept &&
+						sqr( m_scoutExtraAt[ s ].x - at->x ) + sqr( m_scoutExtraAt[ s ].y - at->y ) < sqr( SCOUT_EXTRA_SPACING ) )
+					skip = TRUE;
+			if( skip )
+				continue;
+			spot = *at;
+			bestSqr = distSqr;
+			found = TRUE;
+		}
+	}
+	if( !found )
+		return FALSE;
+	DEBUG_LOG(("AI SCOUT frame %d player %d sends scout %d off the starts to (%.0f,%.0f), %s\n", now, m_player->getPlayerIndex(), slot,
+		spot.x, spot.y, armyLooked || newest == NULL || now - newest->seen < fresh || now - newest->seen >= kept ? "a supply pile in the fog" : "the army's last seen place"));
+	m_scoutExtraAt[ slot ] = spot;
+	m_scoutExtraFrame[ slot ] = now;
+	*pos = spot;
 	return TRUE;
 }
 
@@ -19352,21 +24862,7 @@ static const ThingTemplate *cheapestCapturerTemplate( Player *player )
 		if( cost <= 0 || (best != NULL && cost >= bestCost) )
 			continue;
 
-		const CommandSet *set = TheCommandStore->findCommandSet( t->friend_getCommandSetString() );
-		if( set == NULL )
-			continue;
-
-		Bool canCapture = FALSE;
-		for( Int i = 0; i < MAX_COMMANDS_PER_SET; ++i )
-		{
-			const CommandButton *button = set->getCommandButton( i );
-			if( button == NULL || button->getCommandType() != GUI_COMMAND_SPECIAL_POWER )
-				continue;
-			const SpecialPowerTemplate *power = button->getSpecialPowerTemplate();
-			if( power && power->getSpecialPowerType() == SPECIAL_INFANTRY_CAPTURE_BUILDING )
-				canCapture = TRUE;
-		}
-		if( !canCapture )
+		if( !thingCanCapture( t ) )
 			continue;
 
 		best = t;
@@ -19395,6 +24891,8 @@ Object *AIPlayer::findCapturer( void )
 			continue;
 		if( obj->isContained() )
 			continue;		// a soldier in a bunker stays there, and doCapture waits for its capturer's ride to land
+		if( isCapturer( obj->getID() ) )
+			continue;		// already one of the two
 
 		Bool busy = FALSE;
 		for( Int slot = 0; slot < MAX_AI_SCOUTS; ++slot )
@@ -19417,7 +24915,7 @@ Object *AIPlayer::findCapturer( void )
  * ones belong to the neutral player, captured ones to whoever took them, so both are found by
  * walking the player list, which is the same shape getPlayerStructureBounds uses.
  */
-Object *AIPlayer::nearestTechBuilding( const Coord3D *from, Bool wantOurs )
+Object *AIPlayer::nearestTechBuilding( const Coord3D *from, Bool wantOurs, const Object *except )
 {
 	if( ThePlayerList == NULL || from == NULL )
 		return NULL;
@@ -19449,7 +24947,7 @@ Object *AIPlayer::nearestTechBuilding( const Coord3D *from, Bool wantOurs )
 				for( DLINK_ITERATOR<Object> objIter = team->iterate_TeamMemberList(); !objIter.done(); objIter.advance() )
 				{
 					Object *obj = objIter.cur();
-					if( obj == NULL || obj->isEffectivelyDead() )
+					if( obj == NULL || obj == except || obj->isEffectivelyDead() )
 						continue;
 					if( !obj->isKindOf( KINDOF_TECH_BUILDING ) )
 						continue;
@@ -19560,6 +25058,15 @@ void AIPlayer::doCapture( void )
 	Object *capturer = TheGameLogic->findObjectByID( m_capturerID );
 	if( capturer && (capturer->isEffectivelyDead() || capturer->getControllingPlayer() != m_player) )
 		capturer = NULL;
+	if( capturer == NULL && m_capturer2ID != INVALID_ID )
+	{
+		// the second takes the first one's place
+		m_capturerID = m_capturer2ID;
+		m_capturer2ID = INVALID_ID;
+		capturer = TheGameLogic->findObjectByID( m_capturerID );
+		if( capturer && (capturer->isEffectivelyDead() || capturer->getControllingPlayer() != m_player) )
+			capturer = NULL;
+	}
 	if( capturer == NULL )
 	{
 		m_capturerID = INVALID_ID;
@@ -19579,6 +25086,26 @@ void AIPlayer::doCapture( void )
 	// capture led to the next one further out, so the round walked into the middle of the map and the
 	// derricks behind the base waited on it for minutes, or were never taken.
 	Object *target = nearestTechBuilding( &m_baseCenter, FALSE );
+	// ForeignTech 2 also weighs the enemy's own buildings where no gun guards them, worth over the walk against
+	// the derrick's (doForeignTech then works a Command Center taken this way)
+	Bool enemyTarget = FALSE;
+	if( foreignTechRung() >= 2 )
+	{
+		Real enemyScore = 0.0f;
+		Object *enemy = enemyBuildingToCapture( &from, capturer, &enemyScore );
+		const Real techDist = target == NULL ? 0.0f : (Real)sqrt( sqr( target->getPosition()->x - from.x ) + sqr( target->getPosition()->y - from.y ) );
+		const Real techScore = target == NULL ? 0.0f : AIForeign_captureScore( walkUpWorth( target ), techDist, FOREIGN_CAPTURE_HALF_AT );
+		// above Hard a derrick by home comes first, and an enemy building only when it is the nearer walk: an
+		// Insane Laser General walked its first capturer to a China Supply Center at frame 1,910 and took its first
+		// derrick at 3,610, a Hard seat at 2,430
+		const Bool derrickFirst = m_rating > AI_RATING_HARD && target != NULL && enemy != NULL &&
+			sqr( enemy->getPosition()->x - from.x ) + sqr( enemy->getPosition()->y - from.y ) >= sqr( techDist );
+		if( enemy && !derrickFirst && (target == NULL || enemyScore > techScore) )
+		{
+			target = enemy;
+			enemyTarget = TRUE;
+		}
+	}
 
 	// only pay for one when there is something to spend it on
 	if( capturer == NULL && target )
@@ -19604,6 +25131,9 @@ void AIPlayer::doCapture( void )
 			DEBUG_LOG(("AI CAPTURE frame %d player %d buys the capture upgrade for a '%s' %d\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
 				target->getTemplate()->getName().str(), target->getID()));
 	}
+
+	if( capturer != NULL && m_rating >= AI_RATING_INSANE )
+		doSecondCapturer( enemyTarget ? NULL : target );
 
 	if( capturer == NULL )
 		return;
@@ -19632,7 +25162,13 @@ void AIPlayer::doCapture( void )
 	}
 
 	AIUpdateInterface *ai = capturer->getAI();
-	if( ai == NULL || !ai->isIdle() )
+	// the walk to an enemy building ends against its wall and never reads idle: a Ranger stood beside a China
+	// Command Center from frame 930 to the end with its capture ready, so one it can take now is taken.  Not
+	// again while the capture runs: its walk in reads neither idle nor using the ability, and each order restarts it
+	const SpecialAbilityUpdate *capture = capturer->findSpecialAbilityUpdate( SPECIAL_INFANTRY_CAPTURE_BUILDING );
+	const Bool takeEnemyNow = enemyTarget && mod && ai && !(capture && capture->isActive()) &&
+		TheActionManager->canCaptureBuilding( capturer, target, CMD_FROM_AI );
+	if( ai == NULL || (!ai->isIdle() && !takeEnemyNow) )
 		return;			// still on its way, to the building or to its seat
 	m_ferryID = INVALID_ID;		// standing and out, so the helicopter is free for the waves again
 
@@ -19644,7 +25180,7 @@ void AIPlayer::doCapture( void )
 	// with a rifleman standing on it, and each restart left another copy of the ability's loop
 	// sound playing.
 	//
-	if( capturer->testStatus( OBJECT_STATUS_IS_USING_ABILITY ) )
+	if( capturer->testStatus( OBJECT_STATUS_IS_USING_ABILITY ) || (enemyTarget && capture && capture->isActive()) )
 		return;			// already taking one
 
 	if( target == NULL )
@@ -19666,6 +25202,9 @@ void AIPlayer::doCapture( void )
 		mod->doSpecialPowerAtObject( target, 0 );
 		DEBUG_LOG(("AI CAPTURE frame %d player %d capturing a '%s' %d\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
 							 target->getTemplate()->getName().str(), target->getID()));
+		if( enemyTarget )
+			DEBUG_LOG(("AI FOREIGN frame %d player %d capturer '%s' %d takes an enemy '%s' %d\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
+				capturer->getTemplate()->getName().str(), capturer->getID(), target->getTemplate()->getName().str(), target->getID()));
 		m_logCaptureTarget = target->getID();
 	}
 	else
@@ -19719,7 +25258,67 @@ void AIPlayer::doCapture( void )
 //----------------------------------------------------------------------------------------------------------
 void AIPlayer::queueCapturer( void )
 {
-	queueSupportUnit( cheapestCapturerTemplate( m_player ), "CAPTURE" );
+	// above Hard a scout or a gunship in the queue does not hold the capturer up, only a soldier who will come
+	// out as the capturer anyway does: one support order at a time kept the derricks waiting behind the scouts
+	queueSupportUnit( cheapestCapturerTemplate( m_player ), "CAPTURE", m_rating > AI_RATING_HARD );
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** Insane and above: while the first capturer works the derrick nearest home, a second takes the next one
+	* inside the rung's expansion reach.  One soldier doing the rounds took the derricks behind a base one at
+	* a time, 2,500 frames apart in an Insane Laser General's match.  With nothing left to take it sits on the nearest one we own. */
+void AIPlayer::doSecondCapturer( const Object *firstTarget )
+{
+	Object *second = TheGameLogic->findObjectByID( m_capturer2ID );
+	if( second && (second->isEffectivelyDead() || second->getControllingPlayer() != m_player) )
+		second = NULL;
+	if( second == NULL )
+		m_capturer2ID = INVALID_ID;
+
+	Object *target = nearestTechBuilding( &m_baseCenter, FALSE, firstTarget );
+	if( target && sqr( target->getPosition()->x - m_baseCenter.x ) + sqr( target->getPosition()->y - m_baseCenter.y ) >
+			sqr( getSkillProfile()->m_expansionReach ) )
+		target = NULL;
+
+	if( second == NULL )
+	{
+		if( target == NULL || firstTarget == NULL )
+			return;		// one to take, or none: the first capturer is enough
+		second = findCapturer();
+		if( second == NULL )
+		{
+			queueSupportUnit( cheapestCapturerTemplate( m_player ), "CAPTURE", TRUE );
+			return;
+		}
+		m_capturer2ID = second->getID();
+		second->getAI()->setIsRecruitable( FALSE );
+	}
+
+	if( second->isContained() )
+		return;
+	AIUpdateInterface *ai = second->getAI();
+	if( ai == NULL || !ai->isIdle() || second->testStatus( OBJECT_STATUS_IS_USING_ABILITY ) )
+		return;			// on its way, or already taking one
+
+	if( target == NULL )
+	{
+		Object *ours = nearestTechBuilding( second->getPosition(), TRUE );
+		if( ours )
+			ai->aiGuardObject( ours, GUARDMODE_NORMAL, CMD_FROM_AI );
+		return;
+	}
+
+	SpecialPowerModuleInterface *mod = second->findSpecialPowerModuleInterface( SPECIAL_INFANTRY_CAPTURE_BUILDING );
+	if( mod && TheActionManager->canCaptureBuilding( second, target, CMD_FROM_AI ) )
+	{
+		mod->doSpecialPowerAtObject( target, 0 );
+		DEBUG_LOG(("AI CAPTURE frame %d player %d second capturer capturing a '%s' %d\n", TheGameLogic->getFrame(), m_player->getPlayerIndex(),
+			target->getTemplate()->getName().str(), target->getID()));
+	}
+	else
+	{
+		ai->aiMoveToObject( target, CMD_FROM_AI );
+	}
 }
 
 /** How far a vehicle hacker will go for a target.  About a unit's sight: Black Lotus shuts a tank
@@ -19816,7 +25415,7 @@ Object *AIPlayer::findHijacker( void )
 		Object *obj = iter.cur();
 		if( obj == NULL || obj->isEffectivelyDead() || obj->isContained() || obj->getAI() == NULL )
 			continue;
-		if( obj->getID() == m_capturerID )
+		if( isCapturer( obj->getID() ) )
 			continue;			// out taking a derrick
 		if( !carriesHijackModule( obj ) )
 			continue;
@@ -19843,7 +25442,7 @@ Object *AIPlayer::findHijacker( void )
  * Nearest, not richest: a thief walks, and the Humvee it reaches is worth more than the Overlord it
  * dies halfway to.
  */
-Object *AIPlayer::nearestStealableVehicle( const Coord3D *from, Real reach )
+Object *AIPlayer::nearestStealableVehicle( const Coord3D *from, Real reach, Bool foreignDozersOnly )
 {
 	if( ThePlayerList == NULL || from == NULL )
 		return NULL;
@@ -19880,6 +25479,8 @@ Object *AIPlayer::nearestStealableVehicle( const Coord3D *from, Real reach )
 						continue;
 					if( obj->isKindOf( KINDOF_AIRCRAFT ) || obj->isKindOf( KINDOF_DRONE ) )
 						continue;			// neither a hijacker nor a hacker is allowed either of those
+					if( foreignDozersOnly && (!obj->isKindOf( KINDOF_DOZER ) || !isForeignTemplate( obj->getTemplate() )) )
+						continue;
 					if( !observerKnowsAbout( obj, myNdx ) )
 						continue;
 
@@ -19970,7 +25571,11 @@ void AIPlayer::doHijack( void )
 	if( thief )
 		from = *thief->getPosition();
 
-	Object *target = nearestStealableVehicle( &from, HIJACK_REACH );
+	// ForeignTech 2: another side's dozer in reach goes first, nearer tanks or not; it is that side's tree
+	Object *target = wantsForeignDozer() ? nearestStealableVehicle( &from, HIJACK_REACH, TRUE ) : NULL;
+	const Bool foreignPrey = target != NULL;
+	if( target == NULL )
+		target = nearestStealableVehicle( &from, HIJACK_REACH );
 	if( target == NULL )
 		return;			// nothing in reach; the thief waits where it is rather than walk into the fog
 
@@ -19997,7 +25602,544 @@ void AIPlayer::doHijack( void )
 		ai->aiEnter( target, CMD_FROM_AI );
 		DEBUG_LOG(("AI player %d sends a '%s' after a '%s'\n", m_player->getPlayerIndex(),
 							 thief->getTemplate()->getName().str(), target->getTemplate()->getName().str()));
+		if( foreignPrey )
+			DEBUG_LOG(("AI FOREIGN frame %d player %d hijacker '%s' %d goes after a foreign '%s' %d\n", TheGameLogic->getFrame(),
+				m_player->getPlayerIndex(), thief->getTemplate()->getName().str(), thief->getID(), target->getTemplate()->getName().str(), target->getID()));
 	}
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** How often doForeignTech looks, in game time. */
+#define FOREIGN_CHECK_RATE ((Int)(2 * LOGICFRAMES_PER_GAME_SECOND))
+/** The log's quiet spell between two lines of waiting on the bank, on room or on a dozer. */
+#define FOREIGN_LOG_GAP ((UnsignedInt)(30 * LOGICFRAMES_PER_GAME_SECOND))
+/** How far from one of our soldiers an emptied foreign dozer is worth the walk to crew it. */
+static const Real FOREIGN_CREW_REACH = 600.0f;
+/** How far from the capturer an enemy building is weighed for a capture. */
+static const Real FOREIGN_CAPTURE_LEASH = 1500.0f;
+/** An enemy building has to be worth this many times the capturer's price: a Ranger traded for a wall is no trade. */
+static const Real FOREIGN_CAPTURE_FLOOR = 2.0f;
+/** The foreign base, in the order it goes up off the foreign dozer's buttons; a kind whose building waits on
+	* another puts that one up first (missingPrerequisite), a USA barracks its power plant. */
+static const Int FOREIGN_BASE_KIND_COUNT = 3;
+static const KindOfType FOREIGN_BASE_KINDS[ FOREIGN_BASE_KIND_COUNT ] = { KINDOF_FS_SUPPLY_CENTER, KINDOF_FS_BARRACKS, KINDOF_FS_WARFACTORY };
+
+/** What of another side this player holds: its dozers (crewed, out in the open), its Command Centers standing or
+	* going up, its sites, its finished barracks and war factories.  In the player's own object order. */
+struct ForeignTally
+{
+	const AIPlayer *ai;
+	std::vector<Object *> dozers;
+	std::vector<Object *> centers;
+	std::vector<Object *> sites;
+	std::vector<Object *> factories;
+};
+
+static void tallyForeign( Object *obj, void *userData )
+{
+	ForeignTally *tally = (ForeignTally *)userData;
+	if( obj->isEffectivelyDead() || obj->testStatus( OBJECT_STATUS_SOLD ) || !tally->ai->isForeignTemplate( obj->getTemplate() ) )
+		return;
+	if( obj->isKindOf( KINDOF_DOZER ) )
+	{
+		if( !obj->isContained() && obj->getAI() && obj->getAI()->getDozerAIInterface() && !obj->isDisabledByType( DISABLED_UNMANNED ) )
+			tally->dozers.push_back( obj );
+		return;
+	}
+	if( !obj->isKindOf( KINDOF_STRUCTURE ) )
+		return;
+	if( obj->isKindOf( KINDOF_COMMANDCENTER ) )
+		tally->centers.push_back( obj );
+	if( obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) )
+		tally->sites.push_back( obj );
+	else if( (obj->isKindOf( KINDOF_FS_BARRACKS ) || obj->isKindOf( KINDOF_FS_WARFACTORY )) && obj->getProductionUpdateInterface() )
+		tally->factories.push_back( obj );
+}
+
+/** The dozer is on its way to, or working on, this site. */
+static Bool dozerBuilds( Object *dozer, const Object *site )
+{
+	DozerAIInterface *dozerAI = dozer && dozer->getAI() ? dozer->getAI()->getDozerAIInterface() : NULL;
+	return dozerAI && dozerAI->isTaskPending( DOZER_TASK_BUILD ) && dozerAI->getTaskTarget( DOZER_TASK_BUILD ) == site->getID();
+}
+
+/** The dozer has a build of any kind on its hands. */
+static Bool dozerBusyBuilding( Object *dozer )
+{
+	DozerAIInterface *dozerAI = dozer->getAI() ? dozer->getAI()->getDozerAIInterface() : NULL;
+	return dozerAI && dozerAI->isTaskPending( DOZER_TASK_BUILD );
+}
+
+struct OwnFreeDozerSearch
+{
+	const AIPlayer *ai;
+	Coord3D at;
+	ObjectID site;
+	ObjectID skip;
+	ObjectID repair;									///< the bridge repair's dozer, left to it
+	std::vector<ObjectID> builders;		///< builders of our other sites: the base builder sends each back to its own
+	Object *dozer;
+	Real distSqr;
+};
+
+/** The builders of this player's sites, all but one. */
+static void collectSiteBuilders( Object *obj, void *userData )
+{
+	OwnFreeDozerSearch *search = (OwnFreeDozerSearch *)userData;
+	if( obj->isKindOf( KINDOF_STRUCTURE ) && obj->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) && !obj->isEffectivelyDead() &&
+			obj->getBuilderID() != INVALID_ID && obj->getID() != search->site )
+		search->builders.push_back( obj->getBuilderID() );
+}
+
+/** The nearest of this side's own dozers with no building on its hands and no other site of ours to go back to.
+	* Idle alone left out a dozer on a repair or on its walk to a site the bank had not paid for yet, and a China
+	* Command Center at home in a Hard USA base waited for its China dozer to drive 1,700 in from the base it was
+	* trained in, nobody taking it over.  The rule considerDozer keeps for a worker carrying supplies holds here. */
+static void findOwnFreeDozer( Object *obj, void *userData )
+{
+	OwnFreeDozerSearch *search = (OwnFreeDozerSearch *)userData;
+	if( !obj->isKindOf( KINDOF_DOZER ) || obj->isEffectivelyDead() || obj->getID() == search->skip || obj->getID() == search->repair ||
+			obj->isContained() || search->ai->isForeignTemplate( obj->getTemplate() ) || obj->getAI() == NULL ||
+			std::find( search->builders.begin(), search->builders.end(), obj->getID() ) != search->builders.end() )
+		return;
+	DozerAIInterface *dozerAI = obj->getAI()->getDozerAIInterface();
+	if( dozerAI == NULL || dozerAI->isTaskPending( DOZER_TASK_BUILD ) )
+		return;
+	SupplyTruckAIInterface *supplyTruckAI = obj->getAI()->getSupplyTruckAIInterface();
+	if( !dozerAI->isAnyTaskPending() && supplyTruckAI && (supplyTruckAI->isCurrentlyFerryingSupplies() || supplyTruckAI->isForcedIntoWantingState()) )
+		return;
+	const Real distSqr = sqr( obj->getPosition()->x - search->at.x ) + sqr( obj->getPosition()->y - search->at.y );
+	if( search->dozer == NULL || distSqr < search->distSqr || (distSqr == search->distSqr && obj->getID() < search->dozer->getID()) )
+	{
+		search->dozer = obj;
+		search->distSqr = distSqr;
+	}
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** ForeignTech 2 wants one, and there is no foreign dozer or Command Center of ours to build on yet. */
+Bool AIPlayer::wantsForeignDozer( void ) const
+{
+	if( foreignTechRung() < 2 )
+		return FALSE;
+	ForeignTally tally;
+	tally.ai = this;
+	m_player->iterateObjects( tallyForeign, &tally );
+	return tally.dozers.empty() && tally.centers.empty();
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** Jarmen Kell's snipe leaves a dozer empty and neutral, and any soldier who walks into it owns it: the nearest
+	* idle one of ours within FOREIGN_CREW_REACH does, one a dozer. */
+void AIPlayer::crewEmptyDozers( void )
+{
+	Player *neutral = ThePlayerList->getNeutralPlayer();
+	if( neutral == NULL )
+		return;
+	std::vector<Object *> empty;
+	neutral->iterateObjects( collectOwned, &empty );
+	std::sort( empty.begin(), empty.end(), aiAbilityByID );		// team list order moves on capture and on load
+	std::vector<Object *> ours;
+	const Int me = m_player->getPlayerIndex();
+	for( size_t e = 0; e < empty.size(); ++e )
+	{
+		Object *dozer = empty[ e ];
+		if( dozer->isEffectivelyDead() || !dozer->isKindOf( KINDOF_DOZER ) || !dozer->isDisabledByType( DISABLED_UNMANNED ) ||
+				!isForeignTemplate( dozer->getTemplate() ) || !observerKnowsAbout( dozer, me ) )
+			continue;
+		if( ours.empty() )
+		{
+			m_player->iterateObjects( collectOwned, &ours );
+			std::sort( ours.begin(), ours.end(), aiAbilityByID );
+		}
+		Object *best = NULL;
+		Real bestSqr = sqr( FOREIGN_CREW_REACH );
+		Bool sent = FALSE;
+		for( size_t o = 0; o < ours.size() && !sent; ++o )
+		{
+			Object *soldier = ours[ o ];
+			// not a worker: the base builder takes it back for the next building before it gets there
+			if( soldier->isEffectivelyDead() || !soldier->isKindOf( KINDOF_INFANTRY ) || soldier->isKindOf( KINDOF_HERO ) ||
+					soldier->isKindOf( KINDOF_DOZER ) || soldier->isKindOf( KINDOF_REJECT_UNMANNED ) || soldier->isContained() || soldier->getAI() == NULL )
+				continue;
+			if( soldier->getAI()->getGoalObject() == dozer )
+				sent = TRUE;			// one is on its way
+			else if( soldier->getAI()->isIdle() && !abilityUnitBusy( soldier ) )
+			{
+				const Real distSqr = sqr( soldier->getPosition()->x - dozer->getPosition()->x ) + sqr( soldier->getPosition()->y - dozer->getPosition()->y );
+				if( distSqr < bestSqr && TheActionManager->canEnterObject( soldier, dozer, CMD_FROM_AI, DONT_CHECK_CAPACITY ) )
+				{
+					best = soldier;
+					bestSqr = distSqr;
+				}
+			}
+		}
+		if( sent || best == NULL )
+			continue;
+		best->getAI()->aiEnter( dozer, CMD_FROM_AI );
+		DEBUG_LOG(("AI FOREIGN frame %d player %d sends '%s' %d to crew the empty '%s' %d, %.0f away\n", TheGameLogic->getFrame(), me,
+			best->getTemplate()->getName().str(), best->getID(), dozer->getTemplate()->getName().str(), dozer->getID(), sqrt( bestSqr )));
+	}
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** A spot round center the building fits and the dozer told to put it up there, the bank paying as for any
+	* building the purchase queue lets through.  Not on the build list: the base builder hands its entries to
+	* any dozer of ours that can build them, and only this one can. */
+Bool AIPlayer::placeForeign( Object *dozer, const ThingTemplate *tmpl, const Coord3D *center, Real innerRadius, const char *what )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Int cost = tmpl->calcCostToBuild( m_player );
+	const Int bank = (Int)m_player->getMoney()->countMoney();
+	// the queue is asked before the bank is read, so a short bank saves for it: asked only once the bank held the
+	// price, nothing was ever saved for a foreign building, and every other spender took the income first.  The
+	// Command Center is the whole foreign tree's root and is bought as the dozer it makes is, ahead of the base and
+	// the army
+	const AIPurchaseKind kind = tmpl->isKindOf( KINDOF_COMMANDCENTER ) ? AIBUY_DOZER : purchaseKindOf( tmpl );
+	if( !purchaseAllowed( tmpl->getTemplateID(), cost, kind, TRUE, tmpl->getName() ) || bank < cost )
+	{
+		if( now >= m_logForeignWaitFrame )
+		{
+			DEBUG_LOG(("AI FOREIGN frame %d player %d waits for %s for a foreign '%s' (%s), %d of %d\n", now,
+				m_player->getPlayerIndex(), bank < cost ? "the bank" : "the purchase queue", tmpl->getName().str(), what, bank, cost));
+			m_logForeignWaitFrame = now + FOREIGN_LOG_GAP;
+		}
+		return FALSE;
+	}
+	if( TheBuildAssistant->canMakeUnit( dozer, tmpl ) != CANMAKE_OK )
+		return FALSE;
+	// a full base has no room on the rings round center by the time a captured Command Center's dozer drives in
+	// (a China one in a USA base, frame 3050 on): the bands half a base and a whole base further out are tried
+	// too, since the war factory found none round that Command Center, which itself stood 560 out.  A Command
+	// Center past isAtHome would read as a captured one, and be sold, with another put up at home
+	Coord3D spot;
+	Bool found = FALSE;
+	for( Int band = 0; band < 3 && !found; ++band )
+		found = placeNear( tmpl, center, innerRadius + 0.5f * band * m_baseRadius, FALSE, &spot ) &&
+			(!tmpl->isKindOf( KINDOF_COMMANDCENTER ) || isAtHome( &spot ));
+	if( !found )
+	{
+		if( now >= m_logForeignWaitFrame )
+		{
+			DEBUG_LOG(("AI FOREIGN frame %d player %d has no room for a foreign '%s' (%s) by (%.0f,%.0f)\n", now,
+				m_player->getPlayerIndex(), tmpl->getName().str(), what, center->x, center->y));
+			m_logForeignWaitFrame = now + FOREIGN_LOG_GAP;
+		}
+		return FALSE;
+	}
+	spot.z = TheTerrainLogic->getGroundHeight( spot.x, spot.y );
+	Object *site = TheBuildAssistant->buildObjectNow( dozer, tmpl, &spot, tmpl->getPlacementViewAngle(), m_player );
+	TheTerrainVisual->removeAllBibs();
+	if( site == NULL )
+	{
+		DEBUG_LOG(("AI FOREIGN frame %d player %d: its '%s' %d was refused a foreign '%s' at (%.0f,%.0f)\n", now,
+			m_player->getPlayerIndex(), dozer->getTemplate()->getName().str(), dozer->getID(), tmpl->getName().str(), spot.x, spot.y));
+		return FALSE;
+	}
+	purchased( tmpl->getTemplateID(), cost, kind, tmpl->getName() );
+	DEBUG_LOG(("AI FOREIGN frame %d player %d places a foreign '%s' %d (%s) at (%.0f,%.0f) with its '%s' %d, %.0f from home, %d left in the bank\n", now,
+		m_player->getPlayerIndex(), site->getTemplate()->getName().str(), site->getID(), what, spot.x, spot.y,
+		dozer->getTemplate()->getName().str(), dozer->getID(), sqrt( sqr( spot.x - m_baseCenter.x ) + sqr( spot.y - m_baseCenter.y ) ),
+		m_player->getMoney()->countMoney()));
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** The foreign base round its Command Center: a supply centre, a barracks, a war factory, each the first of
+	* its kind on the dozer's buttons and one of each; a kind whose building waits on another puts that up
+	* first.  TRUE when a kind was due, placed or waiting on the bank, so the look goes no further. */
+Bool AIPlayer::growForeignBase( Object *dozer, Object *center )
+{
+	for( Int k = 0; k < FOREIGN_BASE_KIND_COUNT; ++k )
+	{
+		const ThingTemplate *tmpl = buildableOfKind( dozer, GUI_COMMAND_DOZER_CONSTRUCT, FOREIGN_BASE_KINDS[ k ], TRUE );
+		const Bool waitsOn = tmpl == NULL;
+		if( waitsOn )
+			tmpl = missingPrerequisite( dozer, FOREIGN_BASE_KINDS[ k ] );
+		if( tmpl == NULL )
+			continue;
+		Int owned = 0;
+		m_player->countObjectsByThingTemplate( 1, &tmpl, TRUE, &owned, FALSE );
+		if( owned > 0 )
+			continue;
+		static const char *kindNames[ FOREIGN_BASE_KIND_COUNT ] = { "supply", "barracks", "war factory" };
+		AsciiString what = kindNames[ k ];
+		if( waitsOn )
+			what.concat( ", what it waits on" );
+		placeForeign( dozer, tmpl, center->getPosition(), center->getGeometryInfo().getBoundingCircleRadius(), what.str() );
+		return TRUE;
+	}
+	return FALSE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** ForeignTech 2: the enemy building best worth a capture from here, its worth (walkUpWorth, a wanted Command
+	* Center doubled) halved every FOREIGN_CAPTURE_HALF_AT of the walk.  Only one no armed enemy guards
+	* (abilityGuarded) and, with the map up, one the walker can reach along ground the map says is ours. */
+Object *AIPlayer::enemyBuildingToCapture( const Coord3D *from, Object *walker, Real *bestScoreOut )
+{
+	*bestScoreOut = 0.0f;
+	std::vector<Object *> enemies;
+	abilityEnemiesNear( m_player, from, FOREIGN_CAPTURE_LEASH, &enemies );
+	const ThingTemplate *capturerTmpl = walker ? walker->getTemplate() : cheapestCapturerTemplate( m_player );
+	const Real floor = capturerTmpl ? FOREIGN_CAPTURE_FLOOR * INT_TO_REAL( capturerTmpl->calcCostToBuild( m_player ) ) : 0.0f;
+	const Bool wantCenter = wantsForeignDozer();
+	const Bool mapUp = walker != NULL && hasTacticalMap();
+	Object *best = NULL;
+	Real bestScore = 0.0f;
+	for( size_t t = 0; t < enemies.size(); ++t )
+	{
+		Object *target = enemies[ t ];
+		if( !target->isKindOf( KINDOF_STRUCTURE ) || target->isKindOf( KINDOF_IMMUNE_TO_CAPTURE ) || target->isKindOf( KINDOF_TECH_BUILDING ) ||
+				target->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || target->testStatus( OBJECT_STATUS_SOLD ) )
+			continue;			// a tech building is nearestTechBuilding's, enemy-held or not
+		Real worth = walkUpWorth( target );
+		if( wantCenter && target->isKindOf( KINDOF_COMMANDCENTER ) && isForeignTemplate( target->getTemplate() ) )
+			worth *= FOREIGN_CENTER_CAPTURE_SCALE;
+		if( worth < floor )
+			continue;
+		const Real distance = (Real)sqrt( sqr( target->getPosition()->x - from->x ) + sqr( target->getPosition()->y - from->y ) );
+		const Real score = AIForeign_captureScore( worth, distance, FOREIGN_CAPTURE_HALF_AT );
+		if( best && score <= bestScore )
+			continue;
+		if( abilityGuarded( m_player, target ) )
+			continue;
+		if( mapUp && !walkIsCovered( walker, target->getPosition() ) )
+			continue;
+		best = target;
+		bestScore = score;
+	}
+	*bestScoreOut = bestScore;
+	return best;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/** A soldier of ours away from home that can take buildings: TRUE while it takes one, or when it was just
+	* sent to the best within IDLE_CAPTURE_REACH (worth halved every FOREIGN_CAPTURE_HALF_AT of the walk).
+	* Paratroopers landed beside an enemy's buildings and stood there, or walked home under his guns: a
+	* Ranger's rifle cannot hurt a building, but the Ranger can own it.  Guarded ones count too: the soldier
+	* is there already, and the walk home is longer than the walk in. */
+static Bool aiCaptureNearby( const Player *player, Object *walker )
+{
+	SpecialPowerModuleInterface *mod = walker->findSpecialPowerModuleInterface( SPECIAL_INFANTRY_CAPTURE_BUILDING );
+	if( mod == NULL )
+		return FALSE;
+	// a capture in progress parks the unit's AI, which reads as idle: ordering it again restarts it
+	const SpecialAbilityUpdate *capture = walker->findSpecialAbilityUpdate( SPECIAL_INFANTRY_CAPTURE_BUILDING );
+	if( walker->testStatus( OBJECT_STATUS_IS_USING_ABILITY ) || (capture && capture->isActive()) )
+		return TRUE;
+	std::vector<Object *> targets;
+	abilityEnemiesNear( player, walker->getPosition(), IDLE_CAPTURE_REACH, &targets, TRUE );
+	Object *best = NULL;
+	Real bestScore = 0.0f;
+	for( size_t t = 0; t < targets.size(); ++t )
+	{
+		Object *target = targets[ t ];
+		if( !target->isKindOf( KINDOF_STRUCTURE ) || target->isKindOf( KINDOF_IMMUNE_TO_CAPTURE ) ||
+				target->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) || target->testStatus( OBJECT_STATUS_SOLD ) )
+			continue;
+		// the last capture ended on this one and it is still not ours: the walk in failed (ten Rangers stood
+		// 470 from an Arms Dealer, sent again every two seconds for a minute), so it hunts or goes home instead
+		if( capture && capture->getLastTargetID() == target->getID() )
+			continue;
+		const Real distance = (Real)sqrt( sqr( target->getPosition()->x - walker->getPosition()->x ) + sqr( target->getPosition()->y - walker->getPosition()->y ) );
+		const Real score = AIForeign_captureScore( walkUpWorth( target ), distance, FOREIGN_CAPTURE_HALF_AT );
+		if( best && score <= bestScore )
+			continue;
+		if( !TheActionManager->canCaptureBuilding( walker, target, CMD_FROM_AI ) )
+			continue;
+		best = target;
+		bestScore = score;
+	}
+	if( best == NULL )
+		return FALSE;
+	mod->doSpecialPowerAtObject( best, 0 );
+	DEBUG_LOG(("AI CAPTURE frame %d player %d '%s' %d out on the map takes a '%s' %d %.0f away\n", TheGameLogic->getFrame(),
+		player->getPlayerIndex(), walker->getTemplate()->getName().str(), walker->getID(), best->getTemplate()->getName().str(), best->getID(),
+		(Real)sqrt( sqr( best->getPosition()->x - walker->getPosition()->x ) + sqr( best->getPosition()->y - walker->getPosition()->y ) )));
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------------------------
+/**
+ * Another side's tech tree.  The owner: a computer that steals an enemy dozer or takes his Command Center
+ * should build on it, as a player does.  Nothing did: a hijacked dozer stood on the default team, the base
+ * builder kept picking it while idle, and buildObjectNow refused it this side's buildings every time.
+ *
+ * Once every FOREIGN_CHECK_RATE, out of what this player holds of another side (ForeignTally):
+ * every site of that side goes to one of our own dozers with no building on its hands, the foreign dozer
+ * keeping only what none of ours is free for and otherwise waiting at home; a Command Center of that side with no
+ * dozer of its kind trains one, and once one stands, a captured Command Center away from home is sold for the
+ * cash; each foreign dozer drives home and puts its side's Command Center up there, the purchase queue saving
+ * for it, then the base round it (growForeignBase); and an idle foreign barracks or war factory trains the
+ * unit surplusUnit picks, through the purchase queue like the rest of the army.  Nothing is remembered: the
+ * objects say it all, so a savegame carries it with them.
+ */
+void AIPlayer::doForeignTech( void )
+{
+	if( foreignTechRung() <= 0 || !m_baseCenterSet || !m_player->isPlayableSide() )
+		return;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	if( ( now + computeUpdatePhase( m_player->getPlayerIndex(), FOREIGN_CHECK_RATE ) ) % FOREIGN_CHECK_RATE != 0 )
+		return;
+	const Int me = m_player->getPlayerIndex();
+
+	crewEmptyDozers();
+
+	ForeignTally tally;
+	tally.ai = this;
+	m_player->iterateObjects( tallyForeign, &tally );
+	// by ObjectID: a captured or stolen object goes to the front of its team's list when it changes hands and
+	// somewhere else when a save loads, and the first of each list gets the site, the placement and the money
+	std::sort( tally.dozers.begin(), tally.dozers.end(), aiAbilityByID );
+	std::sort( tally.centers.begin(), tally.centers.end(), aiAbilityByID );
+	std::sort( tally.sites.begin(), tally.sites.end(), aiAbilityByID );
+	std::sort( tally.factories.begin(), tally.factories.end(), aiAbilityByID );
+	if( tally.dozers.empty() && tally.centers.empty() && tally.factories.empty() )
+		return;
+
+	// a computer player keeps canBuildUnits off between team orders, and canMakeUnit reads it
+	const Bool canBuildUnits = m_player->getCanBuildUnits();
+	m_player->setCanBuildUnits( TRUE );
+
+	// the sites first.  The owner: the foreign dozer will very likely be killed, so it only lays a foundation, and
+	// one of our own free dozers puts the building up while the foreign one waits at home for the next placement.
+	// A site whose builder died, changed hands or went off to something else gets one of ours the same way, and
+	// the foreign dozer itself only when none of ours is free.  It used to keep the site unless ours stood at
+	// half its distance, and drove every foundation's whole build out in the open itself
+	for( size_t s = 0; s < tally.sites.size(); ++s )
+	{
+		Object *site = tally.sites[ s ];
+		Object *builder = TheGameLogic->findObjectByID( site->getBuilderID() );
+		if( builder && (builder->isEffectivelyDead() || builder->getControllingPlayer() != m_player || !dozerBuilds( builder, site )) )
+			builder = NULL;
+		OwnFreeDozerSearch own;
+		own.ai = this;
+		own.at = *site->getPosition();
+		own.site = site->getID();
+		own.skip = builder ? builder->getID() : INVALID_ID;
+		own.repair = m_repairDozer;
+		own.dozer = NULL;
+		own.distSqr = 0.0f;
+		m_player->iterateObjects( collectSiteBuilders, &own );
+		m_player->iterateObjects( findOwnFreeDozer, &own );
+		if( builder )
+		{
+			const Real builderSqr = sqr( builder->getPosition()->x - own.at.x ) + sqr( builder->getPosition()->y - own.at.y );
+			if( own.dozer == NULL || !isForeignTemplate( builder->getTemplate() ) )
+				continue;
+			// the foreign dozer lets go first: the AI's own resume is refused while another builder works the site
+			builder->getAI()->getDozerAIInterface()->cancelTask( DOZER_TASK_BUILD );
+			own.dozer->getAI()->aiResumeConstruction( site, CMD_FROM_AI );
+			if( !isAtHome( builder->getPosition() ) )
+				aiOrderMove( builder->getAI(), &m_baseCenter );
+			DEBUG_LOG(("AI FOREIGN frame %d player %d hands its foreign '%s' %d to its own '%s' %d, %.0f away against the '%s' %d's %.0f\n", now, me,
+				site->getTemplate()->getName().str(), site->getID(), own.dozer->getTemplate()->getName().str(), own.dozer->getID(),
+				sqrt( own.distSqr ), builder->getTemplate()->getName().str(), builder->getID(), sqrt( builderSqr )));
+			continue;
+		}
+		// nobody on it: our own nearest free dozer, else a foreign dozer of ours not building
+		Object *next = own.dozer;
+		for( size_t d = 0; d < tally.dozers.size() && next == NULL; ++d )
+			if( !dozerBusyBuilding( tally.dozers[ d ] ) )
+				next = tally.dozers[ d ];
+		if( next == NULL )
+			continue;
+		next->getAI()->aiResumeConstruction( site, CMD_FROM_AI );
+		DEBUG_LOG(("AI FOREIGN frame %d player %d sends its '%s' %d to finish the foreign '%s' %d\n", now, me,
+			next->getTemplate()->getName().str(), next->getID(), site->getTemplate()->getName().str(), site->getID()));
+	}
+
+	// the Command Centers: each trains a dozer of its kind while there is none, and a captured one away from
+	// home is sold once one is out
+	for( size_t c = 0; c < tally.centers.size(); ++c )
+	{
+		Object *center = tally.centers[ c ];
+		if( center->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) )
+			continue;
+		Bool hasDozer = FALSE;
+		for( size_t d = 0; d < tally.dozers.size() && !hasDozer; ++d )
+		{
+			const ThingTemplate *onButtons = commandCenterOnButtons( tally.dozers[ d ] );
+			hasDozer = onButtons && onButtons->isEquivalentTo( center->getTemplate() );
+		}
+		if( !hasDozer )
+		{
+			ProductionUpdateInterface *pu = center->getProductionUpdateInterface();
+			const ThingTemplate *dozerTmpl = pu && pu->getProductionCount() == 0 ?
+				buildableOfKind( center, GUI_COMMAND_UNIT_BUILD, KINDOF_DOZER, TRUE ) : NULL;
+			if( dozerTmpl && buyUnit( pu, dozerTmpl, AIBUY_DOZER ) )
+				DEBUG_LOG(("AI FOREIGN frame %d player %d trains a '%s' at its foreign '%s' %d, %s\n", now, me,
+					dozerTmpl->getName().str(), center->getTemplate()->getName().str(), center->getID(),
+					isAtHome( center->getPosition() ) ? "at home" : "where it was taken"));
+			else if( now >= m_logForeignWaitFrame )
+			{
+				DEBUG_LOG(("AI FOREIGN frame %d player %d has no dozer of its foreign '%s' %d yet: %s, %d in the bank\n", now, me,
+					center->getTemplate()->getName().str(), center->getID(),
+					pu == NULL ? "no production" : pu->getProductionCount() > 0 ? "one on order" : dozerTmpl == NULL ? "none on its buttons it can make" : "the purchase queue holds it",
+					m_player->getMoney()->countMoney()));
+				m_logForeignWaitFrame = now + FOREIGN_LOG_GAP;
+			}
+			continue;
+		}
+		if( !isAtHome( center->getPosition() ) )
+		{
+			DEBUG_LOG(("AI FOREIGN frame %d player %d sells the captured '%s' %d where it stands, its dozer out, %d in the bank\n", now, me,
+				center->getTemplate()->getName().str(), center->getID(), m_player->getMoney()->countMoney()));
+			TheBuildAssistant->sellObject( center );
+		}
+	}
+
+	// each foreign dozer: home, its side's Command Center there, then the base round it.  One placement a look.
+	Bool placed = FALSE;
+	for( size_t d = 0; d < tally.dozers.size() && !placed; ++d )
+	{
+		Object *dozer = tally.dozers[ d ];
+		const ThingTemplate *centerTmpl = commandCenterOnButtons( dozer );
+		if( centerTmpl == NULL || dozerBusyBuilding( dozer ) )
+			continue;
+		Object *home = NULL;
+		for( size_t c = 0; c < tally.centers.size() && home == NULL; ++c )
+			if( tally.centers[ c ]->getTemplate()->isEquivalentTo( centerTmpl ) && isAtHome( tally.centers[ c ]->getPosition() ) )
+				home = tally.centers[ c ];
+		if( home == NULL )
+		{
+			if( !isAtHome( dozer->getPosition() ) && dozer->getAI()->isIdle() )
+			{
+				aiOrderMove( dozer->getAI(), &m_baseCenter );
+				DEBUG_LOG(("AI FOREIGN frame %d player %d drives its foreign '%s' %d home from (%.0f,%.0f)\n", now, me,
+					dozer->getTemplate()->getName().str(), dozer->getID(), dozer->getPosition()->x, dozer->getPosition()->y));
+			}
+			placed = placeForeign( dozer, centerTmpl, &m_baseCenter, 0.5f * m_baseRadius, "Command Center" );
+			continue;
+		}
+		if( home->testStatus( OBJECT_STATUS_UNDER_CONSTRUCTION ) )
+			continue;		// the sites above have it
+		placed = growForeignBase( dozer, home );
+	}
+
+	// the foreign army: an idle barracks or war factory of that side trains the unit surplusUnit picks, paid as the
+	// scripts' own army is, through the purchase queue.  Out of what was over the bank target alone, a Hard GLA's
+	// USA Barracks and War Factory trained nothing in 9,000 frames: its own army kept the bank under its 4,000 floor
+	if( !tally.factories.empty() )
+	{
+		std::vector<AIVisibleEnemy> army;
+		rememberedArmy( &army );
+		for( size_t f = 0; f < tally.factories.size(); ++f )
+		{
+			Object *factory = tally.factories[ f ];
+			ProductionUpdateInterface *pu = factory->getProductionUpdateInterface();
+			if( pu->getProductionCount() > 0 )
+				continue;
+			const ThingTemplate *unit = surplusUnit( factory, m_player, army, getSkillProfile()->m_counterCompositionWeight );
+			if( unit == NULL || !buyUnit( pu, unit, AIBUY_ARMY ) )
+				continue;
+			DEBUG_LOG(("AI FOREIGN frame %d player %d trains a foreign '%s' at its '%s' %d, %d in the bank\n", now, me,
+				unit->getName().str(), factory->getTemplate()->getName().str(), factory->getID(), m_player->getMoney()->countMoney()));
+		}
+	}
+
+	m_player->setCanBuildUnits( canBuildUnits );
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -20117,8 +26259,11 @@ void AIPlayer::queueDozer( void )
 	// If we need a dozer, turn on unit building for a moment.
 	m_player->setCanBuildUnits(true);
 	const ThingTemplate *tTemplate = TheThingFactory->firstTemplate();
+	// a foreign Command Center makes its own side's dozer, which this side's plan cannot use: doForeignTech
+	// trains that one there itself
+	const Bool ownSideOnly = foreignTechRung() > 0;
 	while (tTemplate) {
-		if (tTemplate->isKindOf(KINDOF_DOZER)) {
+		if (tTemplate->isKindOf(KINDOF_DOZER) && !(ownSideOnly && isForeignTemplate(tTemplate))) {
 			Object *factory = findFactory(tTemplate, true);
 			if (factory) {
 				// we can build one.
@@ -20189,13 +26334,88 @@ Bool AIPlayer::knobsOffHere( void ) const
 				 (parity == 2 || (ThePlayerList->getSlotIndex( m_player->getPlayerIndex() ) & 1) == parity);
 }
 
+/** The rung's UnitAbilities less -aiknobsoff's abilities, read without getSkillProfile's copy into
+	* m_measuredProfile, so another seat's matchup may ask it of this one (a personality never moves it). */
+Int AIPlayer::unitAbilitiesRung( void ) const
+{
+	if( knobsOffHere() && (TheGlobalData->m_aiKnobsOffMask & AIKNOB_ABILITIES) != 0 )
+		return 0;
+	return ratedProfile()->m_unitAbilities;
+}
+
+/** The rung's ForeignTech less -aiknobsoff's foreigntech, for the seat's own AI only. */
+Int AIPlayer::foreignTechRung( void ) const
+{
+	if( !const_cast<AIPlayer *>( this )->runsOwnAI() || (knobsOffHere() && (TheGlobalData->m_aiKnobsOffMask & AIKNOB_FOREIGN_TECH) != 0) )
+		return 0;
+	return ratedProfile()->m_foreignTech;
+}
+
+/** The template's side, as the player templates name its base side ("AmericaAirForceGeneral" is America),
+	* is not this player's.  A side no player template names (the civilians) is its own base side. */
+Bool AIPlayer::isForeignTemplate( const ThingTemplate *tmpl ) const
+{
+	if( tmpl == NULL || m_player == NULL || m_player->getBaseSide().isEmpty() )
+		return FALSE;
+	const AsciiString &side = tmpl->getDefaultOwningSide();
+	if( side.isEmpty() )
+		return FALSE;
+	AsciiString base = side;
+	for( Int i = 0; i < ThePlayerTemplateStore->getPlayerTemplateCount(); ++i )
+	{
+		const PlayerTemplate *pt = ThePlayerTemplateStore->getNthPlayerTemplate( i );
+		if( pt && pt->getSide() == side )
+		{
+			base = pt->getBaseSide();
+			break;
+		}
+	}
+	return !base.isEmpty() && base.compareNoCase( m_player->getBaseSide() ) != 0;
+}
+
+/** Object::onCapture sells every faction building a skirmish AI takes; a foreign Command Center (it trains that
+	* side's dozer, then doForeignTech sells it), barracks or war factory (that side's army) is kept. */
+Bool AIPlayer::keepsCaptured( const Object *building ) const
+{
+	return foreignTechRung() > 0 && isForeignTemplate( building->getTemplate() ) &&
+		(building->isKindOf( KINDOF_COMMANDCENTER ) || building->isKindOf( KINDOF_FS_BARRACKS ) || building->isKindOf( KINDOF_FS_WARFACTORY ));
+}
+
+/** Once per rating, never per read: another seat may read this one's profile while it plays. */
+void AIPlayer::refreshRatedProfile( void )
+{
+	AIDifficultyProfile scratch;
+	m_ratedProfile = *TheAI->getRatedProfile( m_rating, &scratch );
+	// the smallest attack stays Hard's above it (pressureHere): -aiknobsoff pressure puts it back (getSkillProfile)
+	if( m_rating > AI_RATING_HARD )
+	{
+		AIDifficultyProfile hardScratch;
+		const AIDifficultyProfile *hard = TheAI->getRatedProfile( AI_RATING_HARD, &hardScratch );
+		m_ratedProfile.m_minAttackPower = hard->m_minAttackPower;
+		// and a unit under fire answers it as Hard does: on the curve an Elo 4200 seat wanted 4.4 times the
+		// worth of what covers a gun before it would go for it, and every unit within 112 of one hit left with
+		// it, so its larger army spent the fights walking away (259 "still holding, let go" Red Guards in one
+		// 27,000-frame match against Elo 2600)
+		m_ratedProfile.m_fireChargeOdds = hard->m_fireChargeOdds;
+		m_ratedProfile.m_fireWordRadius = hard->m_fireWordRadius;
+		m_ratedProfile.m_retreatTtkRatio = hard->m_retreatTtkRatio;
+	}
+}
+
 const AIDifficultyProfile *AIPlayer::getSkillProfile( void ) const
 {
-	const AIDifficultyProfile *profile = TheAI->getDifficultyProfile( m_skillLevel );
+	const AIDifficultyProfile *profile = ratedProfile();
 	const Bool knobsOff = knobsOffHere();
-	if( !knobsOff && m_persona == AIPERSONA_NORMAL )
+	// above Hard, refreshRatedProfile held the smallest attack at Hard's; where the pressure is off it rises again
+	const Bool uncapped = m_rating > AI_RATING_HARD && !pressureHere();
+	if( !knobsOff && !uncapped && m_persona == AIPERSONA_NORMAL )
 		return profile;
 	m_measuredProfile = *profile;
+	if( uncapped )
+	{
+		AIDifficultyProfile scratch;
+		m_measuredProfile.m_minAttackPower = TheAI->getRatedProfile( m_rating, &scratch )->m_minAttackPower;
+	}
 	if( knobsOff )
 	{
 		const Int mask = TheGlobalData->m_aiKnobsOffMask;
@@ -20204,6 +26424,7 @@ const AIDifficultyProfile *AIPlayer::getSkillProfile( void ) const
 		if( mask & AIKNOB_MASS_UNIT )		m_measuredProfile.m_massUnit = FALSE;
 		if( mask & AIKNOB_BASE_WATCH )	m_measuredProfile.m_baseWatchSeconds = 0.0f;
 		if( mask & AIKNOB_STRIKE_DODGE )	m_measuredProfile.m_strikeDodgeSeconds = 0.0f;
+		if( mask & AIKNOB_ABILITIES )		m_measuredProfile.m_unitAbilities = 0;
 	}
 	if( m_persona == AIPERSONA_NORMAL )
 		return &m_measuredProfile;
@@ -20221,7 +26442,7 @@ const AIDifficultyProfile *AIPlayer::getSkillProfile( void ) const
 	p.m_counterCompositionWeight = p.m_counterCompositionWeight * w.m_counter + w.m_counterAdd;
 	p.m_upgradeStartSeconds *= w.m_upgradeStart;
 	// a Counter remembers the army it has seen from Medium up, which Medium alone does not
-	if( m_persona == AIPERSONA_COUNTER && m_skillLevel >= AISKILL_MEDIUM )
+	if( m_persona == AIPERSONA_COUNTER && aiRatingReaches( m_rating, AISKILL_MEDIUM ) )
 		p.m_answerArmy = TRUE;
 	return &m_measuredProfile;
 }
@@ -20229,12 +26450,12 @@ const AIDifficultyProfile *AIPlayer::getSkillProfile( void ) const
 //-------------------------------------------------------------------------------------------------
 /** A Rusher's one big attack, by rung: Easy the latest.  If it has not gone two minutes after, it
 	* never will, and the Rusher plays on as an Attacker. */
-static const Int RUSH_SECONDS[ AISKILL_COUNT ] = { 270, 225, 180 };
+static const AIRungInt RUSH_SECONDS = { { 270, 225, 180 }, AIKNOB_OPEN };
 #define RUSH_GIVE_UP_FRAMES ((UnsignedInt)(120 * LOGICFRAMES_PER_GAME_SECOND))
 
 UnsignedInt AIPlayer::rushFrame( void ) const
 {
-	return (UnsignedInt)( RUSH_SECONDS[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND );
+	return (UnsignedInt)( aiRatingLerp( m_rating, RUSH_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND );
 }
 
 Bool AIPlayer::rushPending( void ) const
@@ -20259,7 +26480,13 @@ void AIPlayer::setAIPersonality( AIPersonality persona )
 		persona = AIPERSONA_NORMAL;
 	// only a Random seat draws, so a Normal seat's random stream is the one it always was
 	m_personaFromRandom = persona == AIPERSONA_RANDOM;
-	if( m_personaFromRandom )
+	if( m_personaFromRandom && runsOwnAI() && !( knobsOffHere() && ( TheGlobalData->m_aiKnobsOffMask & AIKNOB_PLANS ) != 0 ) )
+	{
+		// the lobby's five by the general's own lean (-aiknobsoff plans), one draw, as the thirteen-way draw below takes
+		const Int roll = GameLogicRandomValue( 0, 99 );
+		persona = aiRandomPersona( AIIdentity::generalOfSide( m_player->getSide() ), roll );
+	}
+	else if( m_personaFromRandom )
 		persona = (AIPersonality)GameLogicRandomValue( AIPERSONA_ATTACKER, AIPERSONA_COUNTER );
 	m_persona = persona;
 	const AIPersonaWeights &w = aiPersonaWeights( persona );
@@ -20332,7 +26559,15 @@ void AIPlayer::notePersonaProgress( void )
 	* With no gatherer known it drives at a supply depot, attacking what it meets on the way, which is
 	* the gatherers at it.  Easy sends the fewest, the latest and the least often. */
 //-------------------------------------------------------------------------------------------------
-static const Int RAID_EVERY_SECONDS[ AISKILL_COUNT ] = { 60, 40, 30 };
+static const AIRungInt RAID_EVERY_SECONDS = { { 60, 40, 30 }, AIKNOB_OPEN };
+/** Every other personality raids too (-aiknobsoff harass), smaller and less often: a party of HARASS_PARTY from
+	* Medium up, rising past Hard, every HARASS_EVERY_SECONDS.  Only the Raider used to touch the enemy's economy,
+	* and a person playing any other seat never had a truck shot at by anything but the main army. */
+static const AIRungInt HARASS_PARTY = { { 0, 1, 2 }, AIKNOB_OPEN };
+static const AIRungInt HARASS_EVERY_SECONDS = { { 180, 120, 90 }, AIKNOB_OPEN };
+/** A raider away from home goes back below this share of its health, or where the map shows more enemy reach
+	* than friends; the default team it stands on is no squad, so doRetreats never pulled one. */
+static const Real RAID_WITHDRAW_HEALTH = 0.4f;
 static const Int RAID_MAX_GUNS_OVER_TARGET = 1;
 static const Real RAID_GUN_MARGIN = 50.0f;
 /** How far a raider looks round itself for a gatherer to turn on, and how near a supply centre a pile
@@ -20354,16 +26589,30 @@ static Bool raidsFasterFirst( Object *a, Object *b )
 	return sa != sb ? sa > sb : a->getID() < b->getID();
 }
 
+Int AIPlayer::raidPartySize( void )
+{
+	if( m_persona == AIPERSONA_RAIDER )
+		return aiRatingLerp( m_rating, RAID_PARTY );
+	return harassHere() ? aiRatingLerp( m_rating, HARASS_PARTY ) : 0;
+}
+
 void AIPlayer::doPersonaRaids( void )
 {
 	const UnsignedInt now = TheGameLogic->getFrame();
-	if( !m_baseCenterSet || now + 60 * LOGICFRAMES_PER_GAME_SECOND < (UnsignedInt)( RAID_START_SECONDS[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND ) )
+	if( !m_baseCenterSet || now + 60 * LOGICFRAMES_PER_GAME_SECOND < (UnsignedInt)( aiRatingLerp( m_rating, RAID_START_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ) )
 		return;
+	const Int partySize = raidPartySize();
+	const Int everySeconds = m_persona == AIPERSONA_RAIDER ? aiRatingLerp( m_rating, RAID_EVERY_SECONDS ) : aiRatingLerp( m_rating, HARASS_EVERY_SECONDS );
+	if( partySize < 2 )
+		return;		// never one alone, below
 
 	// the raiders are its own, two sorties' worth, so the waves and the home guard do not take them: the
 	// first version picked from whatever stood idle at home, which the next wave had already taken, and
-	// raided four times a match.  The fastest ground vehicles idle or on guard at home fill the empty places
-	const Int keep = 2 * RAID_PARTY[ m_skillLevel ];
+	// raided four times a match.  The fastest ground vehicles idle or on guard at home fill the empty places.
+	// The party knob rises past Hard (5 at Brutal), and two of them ran off the end of m_raider into
+	// m_chatFrame: the frame of the last chat line read back as a raider's ID found a tree or a building,
+	// and its missing AI crashed the sortie (v4.2.0, 20 reports)
+	const Int keep = min( 2 * partySize, (Int)MAX_PERSONA_RAIDERS );
 	Int free = 0;
 	for( Int r = 0; r < keep; ++r )
 	{
@@ -20403,14 +26652,17 @@ void AIPlayer::doPersonaRaids( void )
 	}
 
 	huntGatherers();
+	// with a tunnel beside his gatherers' road the raiders wait in the network and spring from it (GLA)
+	if( ambushHere() && doTunnelAmbush( keep ) )
+		return;
 
-	if( isBaseUnderAttack() || now < (UnsignedInt)( RAID_START_SECONDS[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND ) ||
-			(m_raidFrame != 0 && now - m_raidFrame < (UnsignedInt)( RAID_EVERY_SECONDS[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND )) )
+	if( isBaseUnderAttack() || now < (UnsignedInt)( aiRatingLerp( m_rating, RAID_START_SECONDS ) * LOGICFRAMES_PER_GAME_SECOND ) ||
+			(m_raidFrame != 0 && now - m_raidFrame < (UnsignedInt)( everySeconds * LOGICFRAMES_PER_GAME_SECOND )) )
 		return;
 
 	// the sortie: the raiders with nothing to do, wherever they stand, a party's worth
 	std::vector<Object *> party;
-	for( Int r = 0; r < keep && (Int)party.size() < RAID_PARTY[ m_skillLevel ]; ++r )
+	for( Int r = 0; r < keep && (Int)party.size() < partySize; ++r )
 	{
 		Object *raider = TheGameLogic->findObjectByID( m_raider[ r ] );
 		if( raider == NULL || raider->isContained() )
@@ -20439,6 +26691,11 @@ void AIPlayer::doPersonaRaids( void )
 	Real bestScore = 0.0f;
 	Int bestGuns = 0;
 	Bool bestWorker = FALSE;
+	// with the map layers, of two as covered the one with more of his worth round it less the still guns over it
+	// (the worth and still layers), then the nearest; 0 for every target without them
+	const Bool weighWorth = layersHere() && hasTacticalMap();
+	const AIThreatMix raidMix = readMix( AITHREAT_COST_MIX );
+	Real bestWorth = 0.0f;
 	for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
 	{
 		const Bool worker = isGroundGatherer( obj );
@@ -20454,13 +26711,16 @@ void AIPlayer::doPersonaRaids( void )
 		if( worker && covering > RAID_MAX_GUNS_OVER_TARGET )
 			continue;
 		const Real score = (Real)sqrt( sqr( at->x - m_baseCenter.x ) + sqr( at->y - m_baseCenter.y ) );
+		const Real worth = weighWorth ? m_influence.valueAt( at->x, at->y ) - m_influence.staticAt( at->x, at->y, raidMix ) : 0.0f;
 		if( target == NULL || (worker && !bestWorker) ||
-				(worker == bestWorker && (covering < bestGuns || (covering == bestGuns && score < bestScore))) )
+				(worker == bestWorker && (covering < bestGuns ||
+					(covering == bestGuns && (worth > bestWorth || (worth == bestWorth && score < bestScore))))) )
 		{
 			target = obj;
 			bestScore = score;
 			bestGuns = covering;
 			bestWorker = worker;
+			bestWorth = worth;
 		}
 	}
 
@@ -20481,7 +26741,7 @@ void AIPlayer::doPersonaRaids( void )
 		const Int count = possibleEnemyStarts( starts, &known );
 		if( count == 0 )
 			return;
-		const Int sortie = (Int)( now / ( RAID_EVERY_SECONDS[ m_skillLevel ] * LOGICFRAMES_PER_GAME_SECOND ) );
+		const Int sortie = (Int)( now / max( 1, everySeconds * LOGICFRAMES_PER_GAME_SECOND ) );
 		guess = starts[ known > 0 ? sortie % known : sortie % count ];
 		from = &guess;
 	}
@@ -20533,11 +26793,48 @@ void AIPlayer::doPersonaRaids( void )
 void AIPlayer::huntGatherers( void )
 {
 	const Int me = m_player->getPlayerIndex();
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Bool withdraws = harassHere();
+	Bool friendsRead = FALSE;
+	AIThreatMix friendMix = AITHREAT_GROUND_MIX;
 	for( Int r = 0; r < MAX_PERSONA_RAIDERS; ++r )
 	{
 		Object *raider = TheGameLogic->findObjectByID( m_raider[ r ] );
 		if( raider == NULL || raider->isEffectivelyDead() || raider->isContained() || isAtHome( raider->getPosition() ) )
 			continue;
+		// the withdraw rule (-aiknobsoff harass): hurt, or where the map shows more enemy reach than friends, it
+		// drives home round what the map shows, and is left to the walk
+		if( withdraws )
+		{
+			const TacticalStep *row = findTacticalStep( raider->getID() );
+			if( row && row->fallbackFrame != 0 && now - row->fallbackFrame < RETREAT_HOME_WALK_FRAMES )
+				continue;
+			const BodyModuleInterface *body = raider->getBodyModule();
+			const Bool hurt = body && body->getHealth() < body->getMaxHealth() * RAID_WITHDRAW_HEALTH;
+			Bool outgunned = FALSE;
+			if( !hurt && hasTacticalMap() )
+			{
+				ensureInfluence();
+				if( !friendsRead )
+				{
+					friendMix = friendReadMix();
+					friendsRead = TRUE;
+				}
+				const Coord3D *at = raider->getPosition();
+				outgunned = m_influence.enemyAt( at->x, at->y, unitMix( raider ) ) > m_influence.friendAt( at->x, at->y, friendMix );
+			}
+			if( hurt || outgunned )
+			{
+				TacticalStep *step = tacticalStepFor( raider->getID() );
+				step->fallingBack = FALSE;
+				step->fallbackFrom = *raider->getPosition();
+				step->fallbackFrame = now;
+				walkCalmlyRound( raider, step, &m_baseCenter );
+				DEBUG_LOG(("AI RAIDER frame %d player %d pulls '%s' %d home, %s\n", now, me, raider->getTemplate()->getName().str(), raider->getID(),
+					hurt ? "hurt" : "outgunned"));
+				continue;
+			}
+		}
 		// a raider at an empty start crosses it off as a scout would, so the next sortie goes elsewhere
 		for( Int startNdx = 0; startNdx < MAX_PLAYER_COUNT; ++startNdx )
 		{
@@ -20578,6 +26875,83 @@ void AIPlayer::huntGatherers( void )
 			DEBUG_LOG(("AI RAIDER frame %d player %d turns '%s' %d on '%s' %d\n", TheGameLogic->getFrame(), me,
 				raider->getTemplate()->getName().str(), raider->getID(), obj->getTemplate()->getName().str(), obj->getID()));
 			break;
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Garrison clearing (-aiknobsoff garrison): no code here took an enemy-held building as a target of its own,
+	* so a wave walked past a Bunker of missile men or shelled the walls of a civilian block the men inside
+	* outlived.  Every wave look, each known enemy garrison with men in it that clearing reaches gets up to
+	* CLEAR_PER_GARRISON of our units out of home within CLEAR_REACH whose weapon clears one, by its damage type
+	* (KILL_GARRISONED, SURRENDER, flame, poison, microwave): the flashbang Ranger, the Dragon Tank, the Toxin
+	* Tractor and the Microwave Tank without a list.  One already shooting it is counted, not sent again.  A unit had
+	* to have the building in its weapon's reach already (ATTACKRESULT_POSSIBLE), which a short-ranged clearer 450
+	* away rarely has: 0 sends in 20 GLA matches on Tournament Urban, 24 in 20 China ones (2026-11-27). */
+static const Real CLEAR_REACH = 450.0f;
+static const Int CLEAR_PER_GARRISON = 3;
+
+static Bool clearsGarrison( const Object *obj )
+{
+	for( Int slot = PRIMARY_WEAPON; slot < WEAPONSLOT_COUNT; ++slot )
+	{
+		const Weapon *weapon = obj->getWeaponInWeaponSlot( (WeaponSlotType)slot );
+		if( weapon == NULL || (weapon->getTemplate()->getAntiMask() & WEAPON_ANTI_GROUND) == 0 )
+			continue;
+		const DamageType type = weapon->getDamageType();
+		if( type == DAMAGE_KILL_GARRISONED || type == DAMAGE_SURRENDER || type == DAMAGE_FLAME || type == DAMAGE_POISON ||
+				type == DAMAGE_MICROWAVE )
+			return TRUE;
+	}
+	return FALSE;
+}
+
+void AIPlayer::clearGarrisons( void )
+{
+	if( !m_baseCenterSet )
+		return;
+	const Int me = m_player->getPlayerIndex();
+	std::vector<Object *> clearers;
+	{
+		std::vector<Object *> owned;
+		m_player->iterateObjects( collectOwned, &owned );
+		for( size_t o = 0; o < owned.size(); ++o )
+		{
+			Object *obj = owned[ o ];
+			if( obj->getAI() == NULL || isAtHome( obj->getPosition() ) || !clearsGarrison( obj ) || !fightsOnItsOwn( obj ) )
+				continue;
+			clearers.push_back( obj );
+		}
+	}
+	if( clearers.empty() )
+		return;
+	std::vector<Bool> sent( clearers.size(), FALSE );
+	for( Object *building = TheGameLogic->getFirstObject(); building; building = building->getNextObject() )
+	{
+		if( !building->isKindOf( KINDOF_STRUCTURE ) || building->isEffectivelyDead() )
+			continue;
+		const ContainModuleInterface *contain = building->getContain();
+		if( contain == NULL || !contain->isGarrisonable() || contain->getContainCount() == 0 || contain->isImmuneToClearBuildingAttacks() ||
+				m_player->getRelationship( building->getTeam() ) != ENEMIES || !observerKnowsAbout( building, me ) )
+			continue;
+		const Coord3D *at = building->getPosition();
+		Int on = 0;
+		for( size_t c = 0; c < clearers.size(); ++c )
+			if( clearers[ c ]->getAI()->getCurrentVictim() == building || clearers[ c ]->getAI()->getGoalObject() == building )
+				++on;
+		for( size_t c = 0; c < clearers.size() && on < CLEAR_PER_GARRISON; ++c )
+		{
+			Object *unit = clearers[ c ];
+			if( sent[ c ] || unit->getAI()->getCurrentVictim() == building || unit->getAI()->getGoalObject() == building ||
+					sqr( unit->getPosition()->x - at->x ) + sqr( unit->getPosition()->y - at->y ) > sqr( CLEAR_REACH ) ||
+					unit->getAbleToAttackSpecificObject( ATTACK_NEW_TARGET, building, CMD_FROM_AI ) < ATTACKRESULT_POSSIBLE_AFTER_MOVING )
+				continue;
+			unit->getAI()->aiAttackObject( building, NO_MAX_SHOTS_LIMIT, CMD_FROM_AI );
+			sent[ c ] = TRUE;
+			++on;
+			DEBUG_LOG(("AI CLEAR frame %d player %d sends '%s' %d at '%s' %d, %d inside\n", TheGameLogic->getFrame(), me,
+				unit->getTemplate()->getName().str(), unit->getID(), building->getTemplate()->getName().str(), building->getID(),
+				(Int)contain->getContainCount()));
 		}
 	}
 }
@@ -20647,7 +27021,7 @@ void AIPlayer::defendAlly( void )
 	* poorest ally still in the game, the first in the player list of two alike.  The most each rung
 	* passes at a time, Easy the least. */
 //-------------------------------------------------------------------------------------------------
-static const Int SHARE_CAP[ AISKILL_COUNT ] = { 1000, 2000, 3000 };
+static const AIRungInt SHARE_CAP = { { 1000, 2000, 3000 }, AIKNOB_OPEN };
 #define SHARE_EVERY_FRAMES ((UnsignedInt)(60 * LOGICFRAMES_PER_GAME_SECOND))
 
 void AIPlayer::shareSurplusWithAllies( Int bank, Int target )
@@ -20655,7 +27029,7 @@ void AIPlayer::shareSurplusWithAllies( Int bank, Int target )
 	const UnsignedInt now = TheGameLogic->getFrame();
 	if( m_shareFrame != 0 && now - m_shareFrame < SHARE_EVERY_FRAMES )
 		return;
-	const Int amount = aiPersonaShareAmount( bank, target, SHARE_CAP[ m_skillLevel ] );
+	const Int amount = aiPersonaShareAmount( bank, target, aiRatingLerp( m_rating, SHARE_CAP ) );
 	if( amount <= 0 )
 		return;
 	Player *poorest = NULL;
@@ -20781,6 +27155,91 @@ void AIPlayer::postTeamRequests( void )
 		aiPostTeamRequest( m_player, AIREQ_MONEY, -1, &m_baseCenter );
 }
 
+/** A person's attack, read off his army: his units away from his buildings that are shooting at an enemy of ours,
+	* worth HUMAN_ATTACK_SHARE of a wave of ours against one enemy, are his posted attack on that enemy, at the
+	* middle of what they shoot.  A person posts only by beacon or chat command, and in a 2v2 with a computer none
+	* did: the computer went on with its own clock while its partner fought alone.  Read every wave look and noted
+	* at most every AI_COOP_JOIN_FRAMES per person, so a long fight is one call and a fresh one after it. */
+static const Real HUMAN_ATTACK_SHARE = 0.5f;
+static const Real HUMAN_HOME_REACH = 600.0f;	///< from the middle of his buildings, his own base
+
+void AIPlayer::readHumanAllyAttacks( void )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const AITeamRequest *last = freshRequest( AIREQ_ATTACK, AI_COOP_JOIN_FRAMES );
+	const Real least = HUMAN_ATTACK_SHARE * wavePower();
+	for( Int i = 0; i < ThePlayerList->getPlayerCount(); ++i )
+	{
+		Player *ally = ThePlayerList->getNthPlayer( i );
+		if( ally == m_player || ally->getPlayerType() != PLAYER_HUMAN || !ally->isPlayableSide() ||
+				ally->getRelationship( m_player->getDefaultTeam() ) != ALLIES || m_player->getRelationship( ally->getDefaultTeam() ) != ALLIES )
+			continue;
+		if( last && last->from == ally->getPlayerIndex() )
+			continue;		// his attack is already on the board
+		std::vector<Object *> owned;
+		ally->iterateObjects( collectOwned, &owned );
+		Coord3D home;
+		home.zero();
+		Real buildings = 0.0f;
+		for( size_t o = 0; o < owned.size(); ++o )
+		{
+			if( owned[ o ]->isKindOf( KINDOF_STRUCTURE ) && !owned[ o ]->isEffectivelyDead() )
+			{
+				home.x += owned[ o ]->getPosition()->x;
+				home.y += owned[ o ]->getPosition()->y;
+				buildings += 1.0f;
+			}
+		}
+		if( buildings <= 0.0f )
+			continue;
+		home.x /= buildings;
+		home.y /= buildings;
+		// what his units away from home shoot at, by the enemy it belongs to
+		Real power[ MAX_PLAYER_COUNT ];
+		Coord3D at[ MAX_PLAYER_COUNT ];
+		for( Int e = 0; e < MAX_PLAYER_COUNT; ++e )
+		{
+			power[ e ] = 0.0f;
+			at[ e ].zero();
+		}
+		for( size_t o = 0; o < owned.size(); ++o )
+		{
+			const Object *unit = owned[ o ];
+			const AIUpdateInterface *ai = unit->getAI();
+			if( ai == NULL || unit->isEffectivelyDead() || unit->isKindOf( KINDOF_STRUCTURE ) || unit->isKindOf( KINDOF_IMMOBILE ) ||
+					unit->isKindOf( KINDOF_DOZER ) || unit->isKindOf( KINDOF_HARVESTER ) || unit->isContained() )
+				continue;
+			if( sqr( unit->getPosition()->x - home.x ) + sqr( unit->getPosition()->y - home.y ) <= sqr( HUMAN_HOME_REACH ) )
+				continue;
+			const Object *victim = ai->getCurrentVictim();
+			if( victim == NULL || victim->isEffectivelyDead() || victim->getControllingPlayer() == NULL ||
+					!victim->getControllingPlayer()->isPlayableSide() || m_player->getRelationship( victim->getTeam() ) != ENEMIES )
+				continue;
+			const Int e = victim->getControllingPlayer()->getPlayerIndex();
+			if( e < 0 || e >= MAX_PLAYER_COUNT )
+				continue;
+			const Real worth = aiCombatPower( unit );
+			power[ e ] += worth;
+			at[ e ].x += victim->getPosition()->x * worth;
+			at[ e ].y += victim->getPosition()->y * worth;
+		}
+		Int best = -1;
+		for( Int e = 0; e < MAX_PLAYER_COUNT; ++e )
+			if( power[ e ] > 0.0f && ( best < 0 || power[ e ] > power[ best ] ) )
+				best = e;
+		if( best < 0 || power[ best ] < least )
+			continue;
+		Coord3D aim;
+		aim.x = at[ best ].x / power[ best ];
+		aim.y = at[ best ].y / power[ best ];
+		aim.z = TheTerrainLogic->getGroundHeight( aim.x, aim.y );
+		DEBUG_LOG(("AI COOP frame %d player %d reads person %d's attack on player %d at (%.0f,%.0f), %.0f of army (a wave of ours %.0f)\n", now,
+			m_player->getPlayerIndex(), ally->getPlayerIndex(), best, aim.x, aim.y, power[ best ], wavePower()));
+		noteTeamRequest( AIREQ_ATTACK, ally->getPlayerIndex(), best, &aim );
+		return;		// one call a look
+	}
+}
+
 /** An ally's call for help, answered by the Air AI with its idle aircraft at the attacker (an air raid
 	* too) and by the Attacker and Rusher with a counter-attack of what idles at home on the attacker's
 	* own base.  The Supporter has defendAlly, the Tech AI its powers (computeSuperweaponTarget), the
@@ -20845,7 +27304,12 @@ AsciiString AIPlayer::sneakyLane( const Coord3D *from, const AsciiString &reques
 			requested.compareNoCase( SKIRMISH_BACKDOOR ) != 0 )
 		return requested;
 	static const char *const SIDE_ROADS[ 2 ] = { SKIRMISH_BACKDOOR, SKIRMISH_FLANK };
-	const Int turn = (Int)( ( TheGameLogic->getFrame() / ( 60 * LOGICFRAMES_PER_GAME_SECOND ) ) % 2 );
+	Int turn = (Int)( ( TheGameLogic->getFrame() / ( 60 * LOGICFRAMES_PER_GAME_SECOND ) ) % 2 );
+	// the general's own taste may swap the order (AIIdentity::laneScore: the turn's road 0, the other 1)
+	if( identityOn() &&
+			m_identity->laneScore( AsciiString( SIDE_ROADS[ (turn + 1) % 2 ] ), from, 1.0f ) <
+			m_identity->laneScore( AsciiString( SIDE_ROADS[ turn ] ), from, 0.0f ) )
+		turn = (turn + 1) % 2;
 	for( Int k = 0; k < 2; ++k )
 	{
 		const char *lane = SIDE_ROADS[ (turn + k) % 2 ];
@@ -20967,6 +27431,10 @@ static void considerDozer( Object *obj, void *userData )
 	}
 	if (obj->getID() == search->repairDozer)
 		return; // don't steal the repair dozer.
+	// another side's dozer works that side's tree (doForeignTech): it has none of this side's buttons, and the
+	// dozer-fix and the bridge repair, which take any dozer, would pull it off its own Command Center between jobs
+	if (isOwnersForeignDozer(obj))
+		return;
 
 	search->needDozer = false; // dozer exists, may be busy.
 	if (dozerAI->isTaskPending(DOZER_TASK_BUILD))
@@ -21011,7 +27479,7 @@ Object * AIPlayer::findDozer( const Coord3D *pos )
 	return search.dozer;
 }
 
-/** The nearest live dozer, busy or not. */
+/** The nearest live dozer of this side's own, busy or not: a foreign one is doForeignTech's. */
 struct NearestDozerSearch
 {
 	Coord3D pos;
@@ -21022,7 +27490,7 @@ struct NearestDozerSearch
 static void considerAnyDozer( Object *obj, void *userData )
 {
 	NearestDozerSearch *search = (NearestDozerSearch *)userData;
-	if( !obj->isKindOf( KINDOF_DOZER ) || obj->isEffectivelyDead() || obj->getAI() == NULL )
+	if( !obj->isKindOf( KINDOF_DOZER ) || obj->isEffectivelyDead() || obj->getAI() == NULL || isOwnersForeignDozer( obj ) )
 		return;
 	const Real distSqr = sqr( obj->getPosition()->x - search->pos.x ) + sqr( obj->getPosition()->y - search->pos.y );
 	if( search->dozer == NULL || distSqr < search->distSqr )
@@ -21063,7 +27531,7 @@ void AIPlayer::xfer( Xfer *xfer )
 {
 
 	// version
-	XferVersion currentVersion = 36;		// 36: the doctrine's money and trust  35: the falling-behind income bonus  34: the word of a launch not yet acted on  2: scout 3: rung and role  4: scouting stamps  5: the capturer  6: parked waves  7: superweapon aims  8: the hijacker  9: tactical steps  10: the ferry and dropped riders  11: the outward placement ring  12: the pressure level  13: falling back  14: gunship Chinooks and the boarding wait  15: transport Chinooks and the lent one  16: healer and raider Helixes  17: the seen-enemy ledger  18: the fist  19: the Ambulances  20: the last Ambulance lost  21: the purchase queue's reservation  22: the measured income  23: the Ambulances bought  24: the starting fortune  25: the factory backlog clocks  26: the personality  27: the team request inbox  28: the last aircraft refused for parking  29: the watched sites and the cooled spots  30: the factory backlog as a window of passes  31: the factories that let a unit out since the last pass  32: the guns known by their shells, the answers to fire  33: the influence map being stamped
+	XferVersion currentVersion = 51;		// 51: the flank marches  50: the second capturer  49: the attention bank  48: the scouts' spots off the start positions  47: the general's identity (AIIdentity::xfer)  46: the USA identity's moves and battle plan clock on the AIPlayer  45: the dozer's search  44: the rating on Elo  43: the loss map and the guns' hold  42: the rating  41: a strike route kept once struck  40: the influence map's still, friendly-by-class, worth and hazard layers, the jets' strike routes  39: the heroes' charged buildings  38: hurt pull-outs  37: the influence map by target class  36: the doctrine's money and trust  35: the falling-behind income bonus  34: the word of a launch not yet acted on  2: scout 3: rung and role  4: scouting stamps  5: the capturer  6: parked waves  7: superweapon aims  8: the hijacker  9: tactical steps  10: the ferry and dropped riders  11: the outward placement ring  12: the pressure level  13: falling back  14: gunship Chinooks and the boarding wait  15: transport Chinooks and the lent one  16: healer and raider Helixes  17: the seen-enemy ledger  18: the fist  19: the Ambulances  20: the last Ambulance lost  21: the purchase queue's reservation  22: the measured income  23: the Ambulances bought  24: the starting fortune  25: the factory backlog clocks  26: the personality  27: the team request inbox  28: the last aircraft refused for parking  29: the watched sites and the cooled spots  30: the factory backlog as a window of passes  31: the factories that let a unit out since the last pass  32: the guns known by their shells, the answers to fire  33: the influence map being stamped
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -21284,7 +27752,7 @@ void AIPlayer::xfer( Xfer *xfer )
 	// that picks where to stand reads it before then.
 	if( version >= 9 )
 	{
-		m_influence.xfer( xfer );
+		m_influence.xfer( xfer, version );
 		UnsignedShort rows = (UnsignedShort)m_tactics.size();
 		xfer->xferUnsignedShort( &rows );
 		if( xfer->getXferMode() == XFER_LOAD )
@@ -21319,6 +27787,17 @@ void AIPlayer::xfer( Xfer *xfer )
 				xfer->xferUnsignedInt( &step.answerFrame );
 			else
 				step.answerFrame = 0;
+			// one pulled out hurt, so a loaded game still turns it back once it has mended
+			if( version >= 38 )
+			{
+				xfer->xferReal( &step.hurtAt );
+				xfer->xferUnsignedInt( &step.hurtTeam );
+			}
+			else
+			{
+				step.hurtAt = 0.0f;
+				step.hurtTeam = TEAM_ID_INVALID;
+			}
 		}
 	}
 	// the capturer's helicopter, and the riders a helicopter is putting down at a fight
@@ -21491,6 +27970,18 @@ void AIPlayer::xfer( Xfer *xfer )
 		xfer->xferUser( &m_skillLevel, sizeof( AISkillLevel ) );
 		xfer->xferUser( &m_role, sizeof( AIRole ) );
 	}
+	// the rating the rung was read from; a save before it plays its rung's anchor
+	if( version >= 42 )
+	{
+		xfer->xferReal( &m_rating );
+		// 42 and 43 wrote it on the scale before Elo
+		if( version < 44 && xfer->getXferMode() == XFER_LOAD )
+			m_rating = aiRatingOfLegacySave( m_rating );
+	}
+	else if( xfer->getXferMode() == XFER_LOAD )
+		m_rating = aiRatingOfSkill( m_skillLevel );
+	if( xfer->getXferMode() == XFER_LOAD )
+		refreshRatedProfile();
 	// the personality, drawn once like the role, and what it keeps
 	if( version >= 26 )
 	{
@@ -21599,7 +28090,7 @@ void AIPlayer::xfer( Xfer *xfer )
 
 	// the influence map half stamped, or a loaded game's next map would be missing the round's first half
 	if( version >= 33 )
-		m_influenceNext.xfer( xfer );
+		m_influenceNext.xfer( xfer, version );
 
 	if( version >= 34 )
 		xfer->xferUnsignedInt( &m_strikeNoticeFrame );
@@ -21630,6 +28121,209 @@ void AIPlayer::xfer( Xfer *xfer )
 		}
 	}
 
+	// the buildings the heroes charged lately, sorted by target, so a loaded game leaves the same ones alone
+	if( version >= 39 )
+	{
+		UnsignedShort charged = (UnsignedShort)m_heroCharges.size();
+		xfer->xferUnsignedShort( &charged );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_heroCharges.resize( charged );
+		for( UnsignedShort c = 0; c < charged; ++c )
+		{
+			xfer->xferObjectID( &m_heroCharges[ c ].target );
+			xfer->xferUnsignedInt( &m_heroCharges[ c ].frame );
+		}
+	}
+	else
+		m_heroCharges.clear();
+
+	// the jets flying round the anti-air to a strike, or a loaded one would strike nothing at its turn
+	if( version >= 40 )
+	{
+		UnsignedShort routes = (UnsignedShort)m_strikeRoutes.size();
+		xfer->xferUnsignedShort( &routes );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_strikeRoutes.resize( routes );
+		for( UnsignedShort r = 0; r < routes; ++r )
+		{
+			StrikeRoute &route = m_strikeRoutes[ r ];
+			xfer->xferObjectID( &route.aircraft );
+			xfer->xferObjectID( &route.target );
+			xfer->xferCoord3D( &route.at );
+			xfer->xferCoord3D( &route.via );
+			xfer->xferUnsignedInt( &route.frame );
+			if( version >= 41 )
+				xfer->xferBool( &route.struck );
+			else if( xfer->getXferMode() == XFER_LOAD )
+				route.struck = FALSE;
+		}
+	}
+	else
+		m_strikeRoutes.clear();
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_foeMixFrame = 0;
+
+	// where its units died, fading, and since when the guns have held its attacks back; an older save starts
+	// with no losses and nothing held
+	if( version >= 43 )
+	{
+		m_lossMap.xfer( xfer );
+		xfer->xferUnsignedInt( &m_gunHoldSince );
+	}
+	else if( xfer->getXferMode() == XFER_LOAD )
+	{
+		m_lossMap = AILossMap();
+		m_gunHoldSince = 0;
+	}
+
+	// the dozer's search half walked, or a loaded game starts it again from the spot and places the
+	// building frames later than the game it was saved from
+	if( version >= 45 )
+	{
+		AsciiString planName = m_buildSearchPlan ? m_buildSearchPlan->getName() : AsciiString::TheEmptyString;
+		xfer->xferAsciiString( &planName );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_buildSearchPlan = planName.isEmpty() ? NULL : TheThingFactory->findTemplate( planName, FALSE );
+		xfer->xferCoord3D( &m_buildProbePos );
+		xfer->xferInt( &m_buildSearchNext );
+		// the widest square any search covers; a count past it is a corrupt save, refused before it allocates
+		const UnsignedInt wideSeen = (UnsignedInt)( ( 2*SKIRMISH_BUILD_SEARCH_CELLS + 1 )*( 2*SKIRMISH_BUILD_SEARCH_CELLS + 1 ) );
+		const UnsignedInt narrowSeen = (UnsignedInt)( ( 2*BUILD_SEARCH_CELLS + 1 )*( 2*BUILD_SEARCH_CELLS + 1 ) );
+		UnsignedInt cells = (UnsignedInt)m_buildSearchCells.size();
+		xfer->xferUnsignedInt( &cells );
+		if( xfer->getXferMode() == XFER_LOAD )
+		{
+			if( cells > wideSeen )
+				throw XFER_INVALID_PARAMETERS;
+			m_buildSearchCells.resize( cells );
+		}
+		for( UnsignedInt c = 0; c < cells; ++c )
+			xfer->xferICoord2D( &m_buildSearchCells[ c ] );
+		UnsignedInt seen = (UnsignedInt)m_buildSearchSeen.size();
+		xfer->xferUnsignedInt( &seen );
+		if( xfer->getXferMode() == XFER_LOAD )
+		{
+			if( seen > wideSeen )
+				throw XFER_INVALID_PARAMETERS;
+			m_buildSearchSeen.resize( seen );
+		}
+		if( seen > 0 )
+			xfer->xferUser( &m_buildSearchSeen[ 0 ], seen );
+		// a plan the load cannot name, or a search whose square, queue and cursor do not agree, starts over
+		if( xfer->getXferMode() == XFER_LOAD &&
+				( m_buildSearchPlan == NULL || ( seen != wideSeen && seen != narrowSeen ) || cells > seen ||
+					m_buildSearchNext < 0 || m_buildSearchNext > (Int)cells ) )
+		{
+			m_buildSearchCells.clear();
+			m_buildSearchSeen.clear();
+			m_buildSearchNext = 0;
+			m_buildSearchPlan = NULL;
+		}
+	}
+	else if( xfer->getXferMode() == XFER_LOAD )
+	{
+		m_buildSearchCells.clear();
+		m_buildSearchPlan = NULL;
+	}
+
+	// version 46 only: the USA identity's moves and plan clock, kept on the AIPlayer for one commit; read and
+	// dropped, and the identity starts afresh at the next turn
+	if( version == 46 )
+	{
+		UnsignedInt moves = 0, waveFrame = 0, switchFrame = 0;
+		Bool drawn = FALSE;
+		Int wanted = 0;
+		xfer->xferUnsignedInt( &moves );
+		xfer->xferBool( &drawn );
+		xfer->xferUnsignedInt( &waveFrame );
+		xfer->xferInt( &wanted );
+		xfer->xferUnsignedInt( &switchFrame );
+	}
+	// the general's identity, which saves its own state under its own version; an older save makes it afresh
+	if( version >= 47 )
+	{
+		xfer->xferBool( &m_identityStarted );
+		Bool has = m_identity != NULL;
+		xfer->xferBool( &has );
+		if( has )
+		{
+			if( xfer->getXferMode() == XFER_LOAD )
+				ensureIdentity();
+			m_identity->xfer( xfer );
+		}
+	}
+	else if( xfer->getXferMode() == XFER_LOAD )
+	{
+		delete m_identity;
+		m_identity = NULL;
+		m_identityStarted = FALSE;
+	}
+
+	// where the scouts last looked off the start positions; an older save has looked nowhere yet
+	if( version >= 48 )
+	{
+		for( Int s = 0; s < MAX_AI_SCOUTS; ++s )
+		{
+			xfer->xferCoord3D( &m_scoutExtraAt[ s ] );
+			xfer->xferUnsignedInt( &m_scoutExtraFrame[ s ] );
+		}
+	}
+	else if( xfer->getXferMode() == XFER_LOAD )
+	{
+		for( Int s = 0; s < MAX_AI_SCOUTS; ++s )
+		{
+			m_scoutExtraAt[ s ].zero();
+			m_scoutExtraFrame[ s ] = 0;
+		}
+	}
+
+	// the attention bank; an older save starts it empty, filled in a few seconds
+	if( version >= 49 )
+		xfer->xferReal( &m_attention );
+	else if( xfer->getXferMode() == XFER_LOAD )
+		m_attention = 0.0f;
+	if( version >= 50 )
+		xfer->xferObjectID( &m_capturer2ID );
+	else if( xfer->getXferMode() == XFER_LOAD )
+		m_capturer2ID = INVALID_ID;
+
+	// the flank marches; an older save has none, and its flank waves walk their path as they were sent
+	if( version >= 51 )
+	{
+		UnsignedShort marches = (UnsignedShort)m_flankMarches.size();
+		xfer->xferUnsignedShort( &marches );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_flankMarches.resize( marches );
+		for( UnsignedShort m = 0; m < marches; ++m )
+		{
+			FlankMarch &march = m_flankMarches[ m ];
+			UnsignedShort units = (UnsignedShort)march.units.size();
+			xfer->xferUnsignedShort( &units );
+			if( xfer->getXferMode() == XFER_LOAD )
+				march.units.resize( units );
+			for( UnsignedShort u = 0; u < units; ++u )
+				xfer->xferObjectID( &march.units[ u ] );
+			UnsignedShort legs = (UnsignedShort)march.legs.size();
+			xfer->xferUnsignedShort( &legs );
+			if( xfer->getXferMode() == XFER_LOAD )
+				march.legs.resize( legs );
+			for( UnsignedShort l = 0; l < legs; ++l )
+				xfer->xferCoord3D( &march.legs[ l ] );
+			xfer->xferInt( &march.next );
+			xfer->xferUnsignedInt( &march.since );
+		}
+		// a march whose legs a damaged save lost is let go
+		for( size_t m = 0; m < m_flankMarches.size(); )
+		{
+			if( m_flankMarches[ m ].legs.empty() || m_flankMarches[ m ].next < 0 || m_flankMarches[ m ].next >= (Int)m_flankMarches[ m ].legs.size() )
+				m_flankMarches.erase( m_flankMarches.begin() + m );
+			else
+				++m;
+		}
+	}
+	else if( xfer->getXferMode() == XFER_LOAD )
+		m_flankMarches.clear();
+
 }  // end xfer
 
 // ------------------------------------------------------------------------------------------------
@@ -21644,6 +28338,7 @@ void AIPlayer::loadPostProcess( void )
 	m_knownGunsFrame = 0;
 	m_lookFrame = 0;
 	m_lookTurnFrame = 0;
+	m_tacticsTurnFrame = 0;
 	m_lookDefencesFrame = 0;
 	forgetStampTurns();
 }  // end loadPostProcess
@@ -22065,4 +28760,103 @@ void AIPlayer::getPlayerStructureBounds( Region2D *bounds, Int playerNdx, Bool c
 		// aimed at the map corner.)
 		*bounds = objBounds;
 	}
+}
+
+//----------------------------------------------------------------------------------------------------------
+// every table of three the game reads at a rating, by its constant's name (aiRatingTables)
+extern const AIRungInt SUPERWEAPON_MOST_DEFENSES;
+extern const AIRungInt SURRENDER_EARLIEST_MINUTE;
+extern const AIRungInt SURRENDER_WORTH_PERCENT;
+extern const AIRungInt SURRENDER_HOLD_SECONDS;
+
+#define AI_TABLE_REAL( name ) { #name, &name, NULL }
+#define AI_TABLE_INT( name ) { #name, NULL, &name }
+static const AIRatingTable s_ratingTables[] =
+{
+	{ "PERSONA_SHARE_TARGET[VEHICLE]", &PERSONA_SHARE_TARGET[ SHARE_VEHICLE ], NULL },
+	{ "PERSONA_SHARE_TARGET[INFANTRY]", &PERSONA_SHARE_TARGET[ SHARE_INFANTRY ], NULL },
+	{ "PERSONA_SHARE_TARGET[AIR]", &PERSONA_SHARE_TARGET[ SHARE_AIR ], NULL },
+	{ "PERSONA_SHARE_TARGET[STEALTH]", &PERSONA_SHARE_TARGET[ SHARE_STEALTH ], NULL },
+	{ "PERSONA_SHARE_TARGET[AIR_ANALOGUE]", &PERSONA_SHARE_TARGET[ SHARE_AIR_ANALOGUE ], NULL },
+	AI_TABLE_INT( PERSONA_SKIP_BANK ),
+	AI_TABLE_REAL( DOCTRINE_SHARE_TARGET ),
+	AI_TABLE_REAL( DOCTRINE_DRAIN ),
+	AI_TABLE_INT( MAX_WORKING_CENTERS ),
+	AI_TABLE_REAL( GATHERER_SCALE ),
+	AI_TABLE_INT( TURTLE_CHOKES ),
+	AI_TABLE_REAL( TURTLE_DEFENSE_SCALE ),
+	AI_TABLE_INT( TURTLE_MINED_GUNS ),
+	AI_TABLE_INT( TURTLE_DEMO_TRAPS ),
+	AI_TABLE_INT( PERSONA_SURPLUS_DEPTH ),
+	AI_TABLE_INT( RICH_SURPLUS_DEPTH ),
+	AI_TABLE_INT( PERSONA_FAVOURED_FACTORIES ),
+	AI_TABLE_INT( RAID_PARTY ),
+	AI_TABLE_INT( RAID_START_SECONDS ),
+	AI_TABLE_INT( AIR_AA_DEFENSES ),
+	AI_TABLE_INT( MONEY_UNITS_IN_THE_OPEN ),
+	AI_TABLE_REAL( FIRST_INCOME_SECONDS ),
+	AI_TABLE_INT( INCOME_BUILDINGS ),
+	AI_TABLE_INT( SCRIPTLESS_SUPERWEAPON_SECONDS ),
+	AI_TABLE_REAL( KILL_ZONE_WEIGHT ),
+	AI_TABLE_REAL( OUTSIDE_BASE_ODDS ),
+	AI_TABLE_REAL( DEFEND_ODDS ),
+	AI_TABLE_INT( BUILDER_FLOOR ),
+	AI_TABLE_REAL( REPAIR_HEALTH ),
+	AI_TABLE_INT( PERSONA_FAVOURED_DEPTH ),
+	AI_TABLE_INT( KIND_FAVOURED_DEPTH ),
+	AI_TABLE_INT( INFANTRY_FAVOURED_DEPTH ),
+	AI_TABLE_INT( DOCTRINE_DEPTH ),
+	AI_TABLE_INT( DOCTRINE_FACTORIES ),
+	AI_TABLE_INT( DOCTRINE_FACTORIES_MAX ),
+	AI_TABLE_INT( DOCTRINE_RICH_DEPTH ),
+	AI_TABLE_REAL( DOCTRINE_AIR_FLOOR ),
+	AI_TABLE_INT( DOCTRINE_AIR_GUNS ),
+	AI_TABLE_REAL( DOCTRINE_AIR_GUN_SHARE ),
+	AI_TABLE_REAL( WAVE_GUN_ODDS ),
+	AI_TABLE_REAL( DEFENCE_PRESSURE_SHARE ),
+	AI_TABLE_REAL( HOME_GUARD_SHARE ),
+	AI_TABLE_INT( SPARE_GUARD_SECONDS ),
+	AI_TABLE_INT( GUN_HOLD_SECONDS ),
+	AI_TABLE_REAL( ALLY_ARMY_SHARE ),
+	AI_TABLE_REAL( GARRISON_FRONT_REACH ),
+	AI_TABLE_REAL( GARRISON_FRONT_REACH_INFANTRY ),
+	AI_TABLE_REAL( GARRISON_LEAVE_HEALTH ),
+	AI_TABLE_INT( IDLE_CALLUP_SECONDS ),
+	AI_TABLE_INT( PERSONA_SORTIE_SECONDS ),
+	AI_TABLE_INT( KIND_SORTIE_SECONDS ),
+	AI_TABLE_REAL( KIND_SORTIE_POWER ),
+	AI_TABLE_INT( INFANTRY_TRANSPORTS ),
+	AI_TABLE_REAL( AIR_STEER_SECONDS ),
+	AI_TABLE_REAL( SUPERWEAPON_AIR_SECONDS ),
+	AI_TABLE_REAL( SUPERWEAPON_AIR_SHARE ),
+	AI_TABLE_REAL( SUPERWEAPON_STRIKE_WEIGHT ),
+	AI_TABLE_REAL( POWER_WAIT_SECONDS ),
+	AI_TABLE_INT( AMBULANCE_HIT_SECONDS ),
+	AI_TABLE_REAL( AMBULANCE_MARGIN_SHARE ),
+	AI_TABLE_REAL( AMBULANCE_MARGIN_MIN ),
+	AI_TABLE_REAL( AMBULANCE_MARGIN_MAX ),
+	AI_TABLE_INT( AMBULANCE_REBUY_SECONDS ),
+	AI_TABLE_INT( AMBULANCE_MATCH_CAP ),
+	AI_TABLE_REAL( EDGE_ODDS ),
+	AI_TABLE_REAL( DEAR_PULL_HEALTH ),
+	AI_TABLE_REAL( POWER_VALUE_FLOOR ),
+	AI_TABLE_INT( HARASS_PARTY ),
+	AI_TABLE_INT( HARASS_EVERY_SECONDS ),
+	AI_TABLE_REAL( ATTENTION_PER_SECOND ),
+	AI_TABLE_INT( RUSH_SECONDS ),
+	AI_TABLE_INT( RAID_EVERY_SECONDS ),
+	AI_TABLE_INT( SHARE_CAP ),
+	AI_TABLE_INT( SUPERWEAPON_MOST_DEFENSES ),
+	AI_TABLE_REAL( SUPERWEAPON_SPARE_BANK ),
+	AI_TABLE_INT( SURRENDER_EARLIEST_MINUTE ),
+	AI_TABLE_INT( SURRENDER_WORTH_PERCENT ),
+	AI_TABLE_INT( SURRENDER_HOLD_SECONDS ),
+};
+#undef AI_TABLE_REAL
+#undef AI_TABLE_INT
+
+const AIRatingTable *aiRatingTables( Int *count )
+{
+	*count = (Int)( sizeof( s_ratingTables ) / sizeof( s_ratingTables[ 0 ] ) );
+	return s_ratingTables;
 }

@@ -677,7 +677,8 @@ AsciiString CustomMatchPreferences::getPreferredMap(void)
 
 	ret = QuotedPrintableToAsciiString(it->second);
 	ret.trim();
-	if (ret.isEmpty() || !isValidMap(ret, TRUE))
+	// a mode's generated map is that mode room's, never a classic room's starting map
+	if (ret.isEmpty() || !isValidMap(ret, TRUE) || IsDirectStrikeMap(ret) || IsApocalypseMap(ret) || IsAodMap(ret))
 	{	//map is invalid, use default instead
 		ret = getDefaultOfficialMap();
 		return ret;
@@ -733,11 +734,8 @@ Money CustomMatchPreferences::getStartingCash(void) const
   {
     return TheMultiplayerSettings->getDefaultStartingMoney();
   }
-  
-  Money money;
-  money.deposit( strtoulAsWindows( it->second.str() ), FALSE  );
-  
-  return money;
+
+  return TheMultiplayerSettings->getListedStartingMoney( strtoulAsWindows( it->second.str() ) );
 }
 
 void CustomMatchPreferences::setStartingCash( const Money & startingCash )

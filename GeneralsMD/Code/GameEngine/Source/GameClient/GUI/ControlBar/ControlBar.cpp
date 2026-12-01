@@ -75,8 +75,11 @@
 #include "GameLogic/ScriptEngine.h"
 
 #include "GameClient/AnimateWindowManager.h"
+#include "Common/OptionsCatalog.h"
 #include "GameClient/ControlBar.h"
+#include "GameClient/ControlBarKeyGrid.h"
 #include "GameClient/ControlBarScheme.h"
+#include "GameClient/ControlBarSidebar.h"
 #include "GameClient/Drawable.h"
 #include "GameClient/Display.h"
 #include "GameClient/DisplayStringManager.h"
@@ -85,6 +88,7 @@
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/GameText.h"
 #include "GameClient/GroupPanel.h"
+#include "GameClient/GrownRadarSize.h"
 #include "GameClient/GadgetPushButton.h"
 #include "GameClient/GadgetProgressBar.h"
 #include "GameClient/GadgetStaticText.h"
@@ -421,6 +425,329 @@ void ControlBar_orderKeyPlaces( const Int *places, Int count, Bool fights, Int *
 }
 
 //-------------------------------------------------------------------------------------------------
+const Int KEY_GRID_RIDER_PLACES[ 11 ] =
+{
+	COMMAND_PLACE_N, COMMAND_PLACE_B, COMMAND_PLACE_V, COMMAND_PLACE_C, COMMAND_PLACE_X,
+	COMMAND_PLACE_H, COMMAND_PLACE_G, COMMAND_PLACE_F, COMMAND_PLACE_D, COMMAND_PLACE_S, COMMAND_PLACE_A
+};
+
+//-------------------------------------------------------------------------------------------------
+Bool ControlBar_keyGridPlaces( const KeyGridSlot *slots, Int count, Int *places )
+{
+	enum { ROWS = COMMAND_PLACE_COUNT / COMMAND_PLACE_COLUMNS, RIDER_PLACES = 11 };
+	count = MIN( count, (Int)MAX_COMMANDS_PER_SET );
+	Bool builder = FALSE;
+	for( Int slot = 0; slot < count; slot++ )
+	{
+		places[ slot ] = -1;
+		builder = builder || slots[ slot ].type == GUI_COMMAND_DOZER_CONSTRUCT;
+	}
+
+	// a set that builds nothing: today's rows for all but the passengers, who go round the corner
+	if( !builder )
+	{
+		Int types[ MAX_COMMANDS_PER_SET ], groups[ MAX_COMMANDS_PER_SET ], pinned[ MAX_COMMANDS_PER_SET ];
+		auto isUpgrade = []( Int type ) { return type == GUI_COMMAND_PLAYER_UPGRADE || type == GUI_COMMAND_OBJECT_UPGRADE; };
+		auto isSkill = []( Int type )
+		{
+			switch( type )
+			{
+				case GUI_COMMAND_FIRE_WEAPON:
+				case GUI_COMMAND_SPECIAL_POWER:
+				case GUI_COMMAND_SPECIAL_POWER_FROM_SHORTCUT:
+				case GUI_COMMAND_SPECIAL_POWER_CONSTRUCT:
+				case GUI_COMMAND_SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT:
+				case GUI_COMMAND_HACK_INTERNET:
+				case GUI_COMMAND_TOGGLE_OVERCHARGE:
+				case GUI_COMMAND_COMBATDROP:
+				case GUI_COMMAND_SWITCH_WEAPON:
+				case GUICOMMANDMODE_HIJACK_VEHICLE:
+				case GUICOMMANDMODE_CONVERT_TO_CARBOMB:
+				case GUICOMMANDMODE_SABOTAGE_BUILDING:
+					return TRUE;
+			}
+			return FALSE;
+		};
+		Bool fights = FALSE, makes = FALSE, skills = FALSE;
+		for( Int slot = 0; slot < count; slot++ )
+		{
+			const Bool rider = slots[ slot ].type == GUI_COMMAND_EXIT_CONTAINER;
+			types[ slot ] = rider ? (Int)GUI_COMMAND_NONE : slots[ slot ].type;
+			groups[ slot ] = slots[ slot ].group;
+			pinned[ slot ] = rider ? -1 : slots[ slot ].pinned;
+			fights = fights || slots[ slot ].type == GUI_COMMAND_ATTACK_MOVE;
+			makes = makes || isUpgrade( slots[ slot ].type ) || slots[ slot ].type == GUI_COMMAND_UNIT_BUILD;
+			skills = skills || ( pinned[ slot ] < 0 && ( isSkill( types[ slot ] ) || slots[ slot ].upgradesPower ) );
+		}
+		Bool used[ COMMAND_PLACE_COUNT ] = { FALSE };
+		if( skills || ( makes && !fights ) )
+		{
+			// The owner's of 2026-11-28: the pinned and fixed buttons (and A, C, V on a set that attack moves),
+			// then the units on the top rows as a block, the skills a family to a row under them, down a row
+			// when one fills, the upgrades on theirs, Z from the left and up a row when it fills; whatever is
+			// left a column at a time over the rows none of those stands on, then on any free place
+			if( fights )
+				used[ COMMAND_PLACE_ATTACK ] = used[ COMMAND_PLACE_HOLD ] = used[ COMMAND_PLACE_MOVE ] = TRUE;
+			for( Int slot = 0; slot < count; slot++ )
+			{
+				places[ slot ] = -1;
+				const Int place = pinned[ slot ] >= 0 ? pinned[ slot ] : fixedCommandPlace( types[ slot ] );
+				if( types[ slot ] != GUI_COMMAND_NONE && place >= 0 && !used[ place ] )
+				{
+					places[ slot ] = place;
+					used[ place ] = TRUE;
+				}
+			}
+			Bool ownRow[ ROWS ] = { FALSE };
+			// a family's skills (or with -1 the upgrades) onto the first free place of the rows from `first` on,
+			// read down (or up), left to right in each; the last row one landed on, or -1
+			auto rowsOfTheirOwn = [ & ]( Int family, Int first, Bool up ) -> Int
+			{
+				Int last = -1;
+				for( Int slot = 0; slot < count; slot++ )
+				{
+					// an upgrade to a power (the MOAB to the Daisy Cutter) stands with the powers, not the upgrades
+					const Bool powerUpgrade = isUpgrade( types[ slot ] ) && slots[ slot ].upgradesPower;
+					const Bool wanted = family < 0 ? isUpgrade( types[ slot ] ) && !powerUpgrade
+						: ( isSkill( types[ slot ] ) || powerUpgrade ) && slots[ slot ].family == family;
+					if( places[ slot ] >= 0 || !wanted )
+						continue;
+					for( Int row = first; row >= 0 && row < ROWS && places[ slot ] < 0; row += up ? -1 : 1 )
+						for( Int column = 0; column < COMMAND_PLACE_COLUMNS && places[ slot ] < 0; column++ )
+						{
+							const Int place = row * COMMAND_PLACE_COLUMNS + column;
+							if( !used[ place ] )
+							{
+								places[ slot ] = place;
+								used[ place ] = TRUE;
+								ownRow[ row ] = TRUE;
+								last = row;
+							}
+						}
+				}
+				return last;
+			};
+			// the units a building trains first (the owner's of 2026-11-28): the fewest top rows that hold them,
+			// a column at a time from the left, so a long list is a block under the left hand
+			Int units = 0;
+			for( Int slot = 0; slot < count; slot++ )
+				units += places[ slot ] < 0 && types[ slot ] == GUI_COMMAND_UNIT_BUILD ? 1 : 0;
+			Int unitRows = 0;
+			for( Int room = 0; unitRows < ROWS && room < units; unitRows++ )
+				for( Int column = 0; column < COMMAND_PLACE_COLUMNS; column++ )
+					room += used[ unitRows * COMMAND_PLACE_COLUMNS + column ] ? 0 : 1;
+			for( Int slot = 0; slot < count; slot++ )
+			{
+				if( places[ slot ] >= 0 || types[ slot ] != GUI_COMMAND_UNIT_BUILD )
+					continue;
+				for( Int column = 0; column < COMMAND_PLACE_COLUMNS && places[ slot ] < 0; column++ )
+					for( Int row = 0; row < unitRows && places[ slot ] < 0; row++ )
+					{
+						const Int place = row * COMMAND_PLACE_COLUMNS + column;
+						if( !used[ place ] )
+						{
+							places[ slot ] = place;
+							used[ place ] = TRUE;
+							ownRow[ row ] = TRUE;
+						}
+					}
+			}
+			// a family of skills to a row: plans, modes, then the other powers, each from the row under the
+			// last family's (under the units'); a family that finds no row left goes with the leftovers below
+			static const Int FAMILIES[ KEY_GRID_FAMILY_COUNT ] = { KEY_GRID_FAMILY_PLAN, KEY_GRID_FAMILY_MODE, KEY_GRID_FAMILY_POWER };
+			Int nextRow = unitRows;
+			for( Int each = 0; each < KEY_GRID_FAMILY_COUNT; each++ )
+			{
+				const Int last = rowsOfTheirOwn( FAMILIES[ each ], nextRow, FALSE );
+				if( last >= 0 )
+					nextRow = last + 1;
+			}
+			rowsOfTheirOwn( -1, ROWS - 1, TRUE );
+			for( Int pass = 0; pass < 2; pass++ )
+				for( Int slot = 0; slot < count; slot++ )
+				{
+					if( places[ slot ] >= 0 || types[ slot ] == GUI_COMMAND_NONE )
+						continue;
+					for( Int column = 0; column < COMMAND_PLACE_COLUMNS && places[ slot ] < 0; column++ )
+						for( Int row = 0; row < ROWS && places[ slot ] < 0; row++ )
+						{
+							const Int place = row * COMMAND_PLACE_COLUMNS + column;
+							if( !used[ place ] && ( pass == 1 || !ownRow[ row ] ) )
+							{
+								places[ slot ] = place;
+								used[ place ] = TRUE;
+							}
+						}
+				}
+		}
+		else
+		{
+			fights = ControlBar_commandPlaces( types, groups, pinned, count, places );
+			for( Int slot = 0; slot < count; slot++ )
+				if( places[ slot ] >= 0 )
+					used[ places[ slot ] ] = TRUE;
+			if( fights )
+				used[ COMMAND_PLACE_ATTACK ] = used[ COMMAND_PLACE_HOLD ] = used[ COMMAND_PLACE_MOVE ] = TRUE;
+		}
+		Int next = 0;
+		for( Int slot = 0; slot < count; slot++ )
+		{
+			if( slots[ slot ].type != GUI_COMMAND_EXIT_CONTAINER )
+				continue;
+			while( next < RIDER_PLACES && used[ KEY_GRID_RIDER_PLACES[ next ] ] )
+				next++;
+			if( next < RIDER_PLACES )
+			{
+				places[ slot ] = KEY_GRID_RIDER_PLACES[ next ];
+				used[ KEY_GRID_RIDER_PLACES[ next ] ] = TRUE;
+				continue;
+			}
+			// past the corner's places (a fighting transport keeps only five of them: A, C, V held, S, D, X
+			// its orders), the last free place back from N, so an eight-seat Battle Bus shows every rider
+			for( Int place = COMMAND_PLACE_COUNT - 1; place >= 0 && places[ slot ] < 0; place-- )
+				if( !used[ place ] )
+				{
+					places[ slot ] = place;
+					used[ place ] = TRUE;
+				}
+		}
+		return fights;
+	}
+
+	Bool taken[ COMMAND_PLACE_COUNT ] = { FALSE };
+	Bool fights = FALSE;
+	for( Int slot = 0; slot < count; slot++ )
+		fights = fights || slots[ slot ].type == GUI_COMMAND_ATTACK_MOVE;
+	taken[ COMMAND_PLACE_ATTACK ] = taken[ COMMAND_PLACE_HOLD ] = taken[ COMMAND_PLACE_MOVE ] = fights;
+
+	// the named and fixed buttons, then each GLA fake on its real building's place
+	for( Int slot = 0; slot < count; slot++ )
+	{
+		if( slots[ slot ].type == GUI_COMMAND_NONE )
+			continue;
+		const Int place = slots[ slot ].pinned >= 0 ? slots[ slot ].pinned : fixedCommandPlace( slots[ slot ].type );
+		if( place >= 0 && place < COMMAND_PLACE_COUNT && !taken[ place ] )
+		{
+			places[ slot ] = place;
+			taken[ place ] = TRUE;
+		}
+	}
+	for( Int slot = 0; slot < count; slot++ )
+	{
+		const Int place = slots[ slot ].mirror;
+		if( places[ slot ] < 0 && slots[ slot ].type != GUI_COMMAND_NONE && place >= 0 && place < COMMAND_PLACE_COUNT
+				&& !taken[ place ] )
+		{
+			places[ slot ] = place;
+			taken[ place ] = TRUE;
+		}
+	}
+
+	// each role's slots by prerequisite depth, then slot (an insertion that keeps slot order on a tie)
+	Int byRole[ KEY_GRID_ROLE_COMMAND_CENTER + 1 ][ MAX_COMMANDS_PER_SET ];
+	Int inRole[ KEY_GRID_ROLE_COMMAND_CENTER + 1 ] = { 0 };
+	for( Int slot = 0; slot < count; slot++ )
+	{
+		const Int role = slots[ slot ].role;
+		if( places[ slot ] >= 0 || slots[ slot ].type == GUI_COMMAND_NONE || role < 0 || role > KEY_GRID_ROLE_COMMAND_CENTER )
+			continue;
+		Int at = inRole[ role ]++;
+		while( at > 0 && slots[ byRole[ role ][ at - 1 ] ].depth > slots[ slot ].depth )
+		{
+			byRole[ role ][ at ] = byRole[ role ][ at - 1 ];
+			at--;
+		}
+		byRole[ role ][ at ] = slot;
+	}
+
+	// a slot onto the first free place of the first of three rows with one; the row, or -1
+	auto put = [ & ]( Int slot, Int first, Int second, Int third ) -> Int
+	{
+		const Int rows[ ROWS ] = { first, second, third };
+		for( Int r = 0; r < ROWS; r++ )
+			for( Int column = 0; column < COMMAND_PLACE_COLUMNS; column++ )
+			{
+				const Int place = rows[ r ] * COMMAND_PLACE_COLUMNS + column;
+				if( !taken[ place ] )
+				{
+					places[ slot ] = place;
+					taken[ place ] = TRUE;
+					return rows[ r ];
+				}
+			}
+		return -1;
+	};
+
+	// the build line along Q: economy, then production
+	Int last = 0;
+	for( Int role = KEY_GRID_ROLE_ECONOMY; role <= KEY_GRID_ROLE_BUILD; role++ )
+		for( Int i = 0; i < inRole[ role ]; i++ )
+		{
+			const Int row = put( byRole[ role ][ i ], 0, 2, 1 );
+			last = row >= 0 ? row : last;
+		}
+
+	// Z: the tech building, the extra the most objects name (a superweapon's refs are 0), then the rest
+	Int tech = -1;
+	for( Int i = 0; i < inRole[ KEY_GRID_ROLE_EXTRA ]; i++ )
+	{
+		const Int slot = byRole[ KEY_GRID_ROLE_EXTRA ][ i ];
+		if( slots[ slot ].refs > 0 && ( tech < 0 || slots[ slot ].refs > slots[ tech ].refs
+				|| ( slots[ slot ].refs == slots[ tech ].refs && slot < tech ) ) )
+			tech = slot;
+	}
+	if( tech >= 0 )
+	{
+		const Int row = put( tech, 2, 0, 1 );
+		last = row >= 0 ? row : last;
+	}
+	for( Int i = 0; i < inRole[ KEY_GRID_ROLE_EXTRA ]; i++ )
+	{
+		const Int slot = byRole[ KEY_GRID_ROLE_EXTRA ][ i ];
+		if( slot == tech )
+			continue;
+		const Int row = put( slot, 2, 0, 1 );
+		last = row >= 0 ? row : last;
+	}
+
+	// A: the defenses
+	for( Int i = 0; i < inRole[ KEY_GRID_ROLE_DEFENSE ]; i++ )
+		put( byRole[ KEY_GRID_ROLE_DEFENSE ][ i ], 1, 2, 0 );
+
+	// the command center, a rebuild and never the opening: the last free key of the row the line ended in
+	for( Int i = 0; i < inRole[ KEY_GRID_ROLE_COMMAND_CENTER ]; i++ )
+	{
+		const Int slot = byRole[ KEY_GRID_ROLE_COMMAND_CENTER ][ i ];
+		const Int rows[ ROWS + 1 ] = { last, 2, 1, 0 };
+		for( Int r = 0; r < ROWS + 1 && places[ slot ] < 0; r++ )
+			for( Int column = COMMAND_PLACE_COLUMNS - 1; column >= 0; column-- )
+			{
+				const Int place = rows[ r ] * COMMAND_PLACE_COLUMNS + column;
+				if( !taken[ place ] )
+				{
+					places[ slot ] = place;
+					taken[ place ] = TRUE;
+					break;
+				}
+			}
+	}
+
+	// anything else a builder carries: the last free place
+	for( Int i = 0; i < inRole[ KEY_GRID_ROLE_OTHER ]; i++ )
+	{
+		const Int slot = byRole[ KEY_GRID_ROLE_OTHER ][ i ];
+		for( Int place = COMMAND_PLACE_COUNT - 1; place >= 0; place-- )
+			if( !taken[ place ] )
+			{
+				places[ slot ] = place;
+				taken[ place ] = TRUE;
+				break;
+			}
+	}
+	return fights;
+}
+
+//-------------------------------------------------------------------------------------------------
 void ControlBar::getOrderKeyPlaces( Int *keys ) const
 {
 	Int places[ MAX_COMMANDS_PER_SET ];
@@ -431,6 +758,10 @@ void ControlBar::getOrderKeyPlaces( Int *keys ) const
 //-------------------------------------------------------------------------------------------------
 Bool ControlBar::getCommandPlaces( Int *places ) const
 {
+	// Key Grid stands a builder's structures in the order they open and the passengers round the corner
+	if( m_keyGridLayout )
+		return getKeyGridPlaces( places );
+
 	// a context without the command group hides the group's parent.  Its buttons stay as the last
 	// selection set them and are not on the bar.
 	const Bool groupShown = !m_contextParent[ CP_COMMAND ]->winIsHidden();
@@ -497,6 +828,13 @@ void ControlBar::pressCommandButton( Int place )
 	if( m_commandTab != COMMAND_TAB_NONE )
 		return;
 
+	// Key Grid's deck showing the chosen squad's build tray: the place's key builds that entry
+	if( keyGridTrayView() )
+	{
+		GroupPanel_pressTrayEntry( KeyGrid_trayPlace( place ) );
+		return;
+	}
+
 	// the page's stance key stands where no button does
 	Int keys[ ORDER_KEY_EXTRAS ];
 	getOrderKeyPlaces( keys );
@@ -513,6 +851,15 @@ void ControlBar::pressCommandButton( Int place )
 	GameWindow *win = ( slot == SLOT_NOTHING ) ? NULL : m_commandWindows[ slot ];
 	if( win == NULL )
 		win = contextButtonAtPlace( place );
+	// a builder standing in for an empty selection lends its buildings to the places and nothing else,
+	// as setControlCommand gives its orders no letter: nobody selected it
+	if( m_keyGridLayout && win != NULL && slot != SLOT_NOTHING && m_standInBuilderID != INVALID_DRAWABLE_ID && m_currentSelectedDrawable
+			&& m_currentSelectedDrawable->getID() == m_standInBuilderID )
+	{
+		const CommandButton *lent = (const CommandButton *)GadgetButtonGetData( win );
+		if( lent != NULL && lent->getCommandType() != GUI_COMMAND_DOZER_CONSTRUCT )
+			win = NULL;
+	}
 	const CommandButton *command = win ? (const CommandButton *)GadgetButtonGetData( win ) : NULL;
 	const GameMessage::Type order = orderAtPlace( place );
 	if( order != GameMessage::MSG_INVALID && ( command == NULL || fixedCommandPlace( command->getCommandType() ) == place ) )
@@ -742,7 +1089,7 @@ void ControlBar::populatePurchaseScienceRank( Player *player, const CommandSet *
 // a tooltip and a disabled plate behave like any button's.
 //-------------------------------------------------------------------------------------------------
 void drawFittedLabel( FittedLabel &label, const UnicodeString &text, Int points, const IRegion2D &well, Color color,
-											Bool wrap, Int align )
+											Bool wrap, Int align, Int dropAlpha )
 {
 	if( text.isEmpty() )
 		return;
@@ -770,7 +1117,7 @@ void drawFittedLabel( FittedLabel &label, const UnicodeString &text, Int points,
 	Int w, h;
 	label.string->getSize( &w, &h );
 	const Int x = align == FITTED_ALIGN_LEFT ? well.lo.x : ( align == FITTED_ALIGN_RIGHT ? well.hi.x - w : ( well.lo.x + well.hi.x - w ) / 2 );
-	label.string->draw( x, ( well.lo.y + well.hi.y - h ) / 2, color, GameMakeColor( 0, 0, 0, 255 ) );
+	label.string->draw( x, ( well.lo.y + well.hi.y - h ) / 2, color, GameMakeColor( 0, 0, 0, dropAlpha ) );
 }
 
 namespace
@@ -794,8 +1141,31 @@ namespace
 
 	/// the window's own text, one FittedLabel a line
 	enum { LABEL_PLATE = 0, LABEL_NODE = TALENT_SCIENCE_COUNT, LABEL_CAPTION = LABEL_NODE + TALENT_ROW_COUNT,
-				 LABEL_WAITING, LABEL_HINT, LABEL_RANK, LABEL_RANK_NUMERAL, LABEL_COUNT };
+				 LABEL_WAITING, LABEL_HINT, LABEL_RANK, LABEL_RANK_NUMERAL, LABEL_SHORT,
+				 LABEL_COUNT = LABEL_SHORT + TALENT_SCIENCE_COUNT };
+	// a plate with a short line: the name and the gist as one block, each a line its font's height tall
+	// (14 and 10 points, Arial's own leading is the gap between them), centred in the face inside the
+	// bevel (about 9 texels at the sides and foot, the waiting stripe 11 at the top); both from the plate's top
+	const Int TALENT_TEXT_INSET_X = 15;
+	const Int TALENT_NAME_BAND[ 2 ] = { 20, 44 };
+	const Int TALENT_SHORT_BAND[ 2 ] = { 44, 61 };
+	// a card with a picture shows it 5:4 in the left of its face, inside the bevel and under the
+	// waiting stripe, and its text starts right of it; both from the plate's top left
+	const Int theTalentPictureX[ 2 ] = { 10, 80 };
+	const Int theTalentPictureY[ 2 ] = { 12, 68 };
+	const Int TALENT_PICTURE_TEXT_X = 88;
 	FittedLabel theTalentLabels[ LABEL_COUNT ];
+
+	/// the whole window's opacity: 255 but while the opening fade draws it (fadeTalentWindow)
+	Int theTalentAlpha = 255;
+
+	/// a colour at the window's opacity
+	Color faded( Color color )
+	{
+		UnsignedByte r, g, b, a;
+		GameGetColorComponents( color, &r, &g, &b, &a );
+		return GameMakeColor( r, g, b, (UnsignedByte)( a * theTalentAlpha / 255 ) );
+	}
 
 	/// where the window's design rect lands on the screen
 	struct TalentMap
@@ -819,6 +1189,24 @@ namespace
 			return NULL;
 		const ScienceVec &talents = player->getPlayerTemplate()->getTalentSciences();
 		return talents.size() == TALENT_SCIENCE_COUNT ? &talents : NULL;
+	}
+
+	/// each card's picture, the mapped image carrying its science's name (TRPowers.ini has Turkiye's),
+	/// NULL for a card without one. The tree is the player template's, data that never changes in a
+	/// match, so the draw may read it without the snapshot; looked up again only when the tree does.
+	const Image *const *talentPictures( const Player *player )
+	{
+		static const ScienceVec *cachedFor = NULL;
+		static const Image *pictures[ TALENT_SCIENCE_COUNT ];
+		const ScienceVec *talents = talentsOf( player );
+		if( talents != cachedFor )
+		{
+			cachedFor = talents;
+			for( Int i = 0; i < TALENT_SCIENCE_COUNT; i++ )
+				pictures[ i ] = talents && TheMappedImageCollection
+					? TheMappedImageCollection->findImageByName( TheScienceStore->getInternalNameForScience( ( *talents )[ i ] ) ) : NULL;
+		}
+		return talents ? pictures : NULL;
 	}
 
 	/// what logic says of that card for that player; a general with no talents has every plate locked
@@ -857,7 +1245,7 @@ namespace
 	void drawTalentLabel( Int which, const UnicodeString &text, Int points, const IRegion2D &well, Color color, Bool wrap,
 												Int align = ALIGN_CENTRE )
 	{
-		drawFittedLabel( theTalentLabels[ which ], text, points, well, color, wrap, align );
+		drawFittedLabel( theTalentLabels[ which ], text, points, well, faded( color ), wrap, align, theTalentAlpha );
 	}
 
 	void drawTalentNothing( GameWindow *window, WinInstanceData *instData )
@@ -879,16 +1267,17 @@ namespace
 
 		const ControlBarSchemeManager *schemes = TheControlBar ? TheControlBar->getControlBarSchemeManager() : NULL;
 		const Image *const *art = schemes ? schemes->getTalentImages() : NULL;
+		const Color tint = faded( GameMakeColor( 255, 255, 255, 255 ) );
 		if( art )
-			TheDisplay->drawImage( art[ ControlBarScheme::TALENT_WINDOW ], origin.x, origin.y, origin.x + size.x, origin.y + size.y );
+			TheDisplay->drawImage( art[ ControlBarScheme::TALENT_WINDOW ], origin.x, origin.y, origin.x + size.x, origin.y + size.y, tint );
 		else
 		{
 			// the side's 542 wide painting where it was drawn for, the right half a plain panel
 			const IRegion2D left = map.rect( 0, 0, POWERS_DESIGN_W, TALENT_DESIGN_H );
 			if( window->winGetEnabledImage( 0 ) )
-				TheDisplay->drawImage( window->winGetEnabledImage( 0 ), left.lo.x, left.lo.y, left.hi.x, left.hi.y );
+				TheDisplay->drawImage( window->winGetEnabledImage( 0 ), left.lo.x, left.lo.y, left.hi.x, left.hi.y, tint );
 			const IRegion2D right = map.rect( POWERS_DESIGN_W, 0, TALENT_DESIGN_W, TALENT_DESIGN_H );
-			TheDisplay->drawFillRect( right.lo.x, right.lo.y, right.hi.x - right.lo.x, right.hi.y - right.lo.y, GameMakeColor( 20, 22, 26, 235 ) );
+			TheDisplay->drawFillRect( right.lo.x, right.lo.y, right.hi.x - right.lo.x, right.hi.y - right.lo.y, faded( GameMakeColor( 20, 22, 26, 235 ) ) );
 		}
 
 		// the snapshot only: this runs while the logic tick may be adding sciences to that very player
@@ -904,19 +1293,29 @@ namespace
 		const Real scale = map.sy;
 		const Int rank = view.rank;
 		const Int *state = view.state;
+		const Image *const *pictures = talentPictures( TheControlBar->getWatchedPlayer() );
 
-		// plates
+		// plates, and on each the card's picture: full colour while it waits or is picked, dimmed
+		// while locked or lost to the other card of its row
 		for( Int i = 0; i < TALENT_SCIENCE_COUNT; i++ )
 		{
 			const Int *y = theTalentRowY[ i / 2 ], *x = theTalentPlateX[ i % 2 ];
 			const IRegion2D r = map.rect( x[ 0 ], y[ 0 ], x[ 1 ], y[ 1 ] );
 			if( art )
-				TheDisplay->drawImage( art[ ControlBarScheme::TALENT_PLATE + state[ i ] ], r.lo.x, r.lo.y, r.hi.x, r.hi.y );
+				TheDisplay->drawImage( art[ ControlBarScheme::TALENT_PLATE + state[ i ] ], r.lo.x, r.lo.y, r.hi.x, r.hi.y, tint );
 			else
 			{
-				TheDisplay->drawFillRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, fillPlate[ state[ i ] ] );
+				TheDisplay->drawFillRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, faded( fillPlate[ state[ i ] ] ) );
 				TheDisplay->drawOpenRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, 1.0f,
-					state[ i ] == TALENT_WAITING ? gold : GameMakeColor( 90, 94, 100, 255 ) );
+					faded( state[ i ] == TALENT_WAITING ? gold : GameMakeColor( 90, 94, 100, 255 ) ) );
+			}
+			if( pictures && pictures[ i ] )
+			{
+				const IRegion2D p = map.rect( x[ 0 ] + theTalentPictureX[ 0 ], y[ 0 ] + theTalentPictureY[ 0 ],
+					x[ 0 ] + theTalentPictureX[ 1 ], y[ 0 ] + theTalentPictureY[ 1 ] );
+				const Bool lit = state[ i ] == TALENT_WAITING || state[ i ] == TALENT_PICKED;
+				TheDisplay->drawImage( pictures[ i ], p.lo.x, p.lo.y, p.hi.x, p.hi.y,
+					faded( lit ? GameMakeColor( 255, 255, 255, 255 ) : GameMakeColor( 110, 112, 116, 255 ) ) );
 			}
 		}
 
@@ -927,7 +1326,7 @@ namespace
 		{
 			const IRegion2D r = map.rect( theTalentSpineX[ 0 ], nodeY, theTalentSpineX[ 1 ],
 				( theTalentRowY[ reached ][ 0 ] + theTalentRowY[ reached ][ 1 ] ) / 2 );
-			TheDisplay->drawImage( art[ ControlBarScheme::TALENT_SPINE ], r.lo.x, r.lo.y, r.hi.x, r.hi.y );
+			TheDisplay->drawImage( art[ ControlBarScheme::TALENT_SPINE ], r.lo.x, r.lo.y, r.hi.x, r.hi.y, tint );
 		}
 		for( Int row = 0; art && row < TALENT_ROW_COUNT; row++ )
 		{
@@ -937,7 +1336,7 @@ namespace
 				if( state[ 2 * row + side ] != TALENT_PICKED )
 					continue;
 				const IRegion2D r = map.rect( theTalentArmX[ side ][ 0 ], cy - TALENT_ARM_HALF_H, theTalentArmX[ side ][ 1 ], cy + TALENT_ARM_HALF_H );
-				TheDisplay->drawImage( art[ ControlBarScheme::TALENT_ARM_LEFT + side ], r.lo.x, r.lo.y, r.hi.x, r.hi.y );
+				TheDisplay->drawImage( art[ ControlBarScheme::TALENT_ARM_LEFT + side ], r.lo.x, r.lo.y, r.hi.x, r.hi.y, tint );
 			}
 		}
 
@@ -948,18 +1347,32 @@ namespace
 			const Int cy = ( theTalentRowY[ row ][ 0 ] + theTalentRowY[ row ][ 1 ] ) / 2;
 			const IRegion2D r = map.rect( theTalentNodeX[ 0 ], cy - TALENT_NODE_HALF_H, theTalentNodeX[ 1 ], cy + TALENT_NODE_HALF_H );
 			if( art )
-				TheDisplay->drawImage( art[ ControlBarScheme::TALENT_NODE + rowState ], r.lo.x, r.lo.y, r.hi.x, r.hi.y );
+				TheDisplay->drawImage( art[ ControlBarScheme::TALENT_NODE + rowState ], r.lo.x, r.lo.y, r.hi.x, r.hi.y, tint );
 			const Color c = rowState == TALENT_WAITING ? gold : ( view.hasTree && rank >= row + 6 ? white : plateText[ TALENT_LOCKED ] );
 			drawTalentLabel( LABEL_NODE + row, view.numeral[ row ], REAL_TO_INT( 20 * scale + 0.5f ), r, c, FALSE );
 		}
 
-		// the cards' names in their plates' wells
+		// the cards' names in their plates' wells, and under each the gist in a smaller, quieter line
+		static const Color shortText[ 4 ] = { GameMakeColor( 84, 88, 94, 255 ), GameMakeColor( 206, 196, 160, 255 ),
+			GameMakeColor( 180, 198, 222, 255 ), GameMakeColor( 140, 138, 132, 255 ) };
 		for( Int i = 0; i < TALENT_SCIENCE_COUNT; i++ )
 		{
 			const Int *y = theTalentRowY[ i / 2 ], *x = theTalentPlateX[ i % 2 ];
-			const IRegion2D well = map.rect( x[ 0 ] + TALENT_FACE_INSET, y[ 0 ] + TALENT_FACE_INSET - 1,
-				x[ 1 ] - TALENT_FACE_INSET, y[ 1 ] - TALENT_FACE_INSET + 1 );
-			drawTalentLabel( LABEL_PLATE + i, view.name[ i ], REAL_TO_INT( 14 * scale + 0.5f ), well, plateText[ state[ i ] ], TRUE );
+			const Int namePoints = REAL_TO_INT( 14 * scale + 0.5f );
+			const Bool pictured = pictures && pictures[ i ];
+			if( view.shortLine[ i ].isEmpty() )
+			{
+				const IRegion2D well = map.rect( x[ 0 ] + ( pictured ? TALENT_PICTURE_TEXT_X : TALENT_FACE_INSET ), y[ 0 ] + TALENT_FACE_INSET - 1,
+					x[ 1 ] - TALENT_FACE_INSET, y[ 1 ] - TALENT_FACE_INSET + 1 );
+				drawTalentLabel( LABEL_PLATE + i, view.name[ i ], namePoints, well, plateText[ state[ i ] ], TRUE );
+				continue;
+			}
+			// one line each, shrunk to the band's width rather than wrapped into the other band
+			const Int left = x[ 0 ] + ( pictured ? TALENT_PICTURE_TEXT_X : TALENT_TEXT_INSET_X ), right = x[ 1 ] - TALENT_TEXT_INSET_X;
+			drawTalentLabel( LABEL_PLATE + i, view.name[ i ], namePoints,
+				map.rect( left, y[ 0 ] + TALENT_NAME_BAND[ 0 ], right, y[ 0 ] + TALENT_NAME_BAND[ 1 ] ), plateText[ state[ i ] ], FALSE );
+			drawTalentLabel( LABEL_SHORT + i, view.shortLine[ i ], REAL_TO_INT( 10 * scale + 0.5f ),
+				map.rect( left, y[ 0 ] + TALENT_SHORT_BAND[ 0 ], right, y[ 0 ] + TALENT_SHORT_BAND[ 1 ] ), shortText[ state[ i ] ], FALSE );
 		}
 
 		// the caption band: TALENTS on its left, the picks still owed in gold on its right; the hint
@@ -1019,6 +1432,7 @@ void ControlBar::initTalentWindows( GameWindow *root )
 		name.format( "GeneralsExpPoints.wnd:ButtonTalent%d%c", i / 2 + 6, 'A' + i % 2 );
 		button->winSetWindowId( NAMEKEY( name ) );
 		button->winSetDrawFunc( drawTalentNothing );
+		button->setTooltipDelay( 0 );		// the card's whole text at once: Mouse.ini's 800 ms wait read as no tooltip at all
 		m_talentWindows[ i ] = button;
 	}
 }
@@ -1053,8 +1467,22 @@ void ControlBar::populateTalents( Player *player )
 		view.state[ i ] = talentState( player, i );
 		UnicodeString description;
 		view.name[ i ].clear();
+		view.shortLine[ i ].clear();
 		if( talents )
+		{
 			TheScienceStore->getNameAndDescription( ( *talents )[ i ], view.name[ i ], description );
+			// SCIENCE_TurkiyeTalent6A's gist is SCIENCE:TurkiyeTalent6AShort; a label no layer has stays off the plate
+			const AsciiString internal = TheScienceStore->getInternalNameForScience( ( *talents )[ i ] );
+			if( internal.startsWith( "SCIENCE_" ) )
+			{
+				AsciiString label;
+				label.format( "SCIENCE:%sShort", internal.str() + 8 );
+				Bool exists = FALSE;
+				const UnicodeString line = TheGameText->fetch( label, &exists );
+				if( exists )
+					view.shortLine[ i ] = line;
+			}
+		}
 		GameWindow *win = m_talentWindows[ i ];
 		if( win )
 			win->winSetTooltip( description );
@@ -1104,11 +1532,61 @@ Bool ControlBar::purchaseTalent( GameWindow *control )
 		return TRUE;
 
 	GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_PURCHASE_SCIENCE );
-	msg->appendIntegerArgument( ( *talents )[ index ] );
+	msg->appendIntegerArgument( TheScienceStore->getScienceMessageID( ( *talents )[ index ] ) );
 	m_talentPendingRow = index / 2;
 	m_talentPendingFrame = TheGameLogic->getFrame();
 	populateTalents( player );
 	markUIDirty();
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** EA's WINFADE holds the window hidden while it fades and draws the window's one image over its
+	* whole rect, which here is the left panel's 542 painting stretched across both panels, with the
+	* tree and every cameo popping in once the fade ends.  The promotion window fades as itself instead:
+	* its own draw at the step's alpha, then the children the hidden flag keeps off (the cameos, the
+	* close button, the rank captions) at the same alpha.  A disabled cameo is greyscale in the real
+	* draw, which ignores alpha, so for the fade's few frames it is the same picture darkened. */
+//-------------------------------------------------------------------------------------------------
+Bool ControlBar::drawFadingPurchaseScience( GameWindow *window, Int alpha )
+{
+	if( window == NULL || m_scienceLayout == NULL || window != m_scienceLayout->getFirstWindow() )
+		return FALSE;
+
+	theTalentAlpha = MAX( 0, MIN( alpha, 255 ) );
+	drawTalentWindow( window, window->winGetInstanceData() );
+	for( GameWindow *child = window->winGetChild(); child; child = child->winGetNext() )
+	{
+		if( child->winIsHidden() )
+			continue;
+		ICoord2D pos, size;
+		child->winGetScreenPosition( &pos.x, &pos.y );
+		child->winGetSize( &size.x, &size.y );
+
+		const Image *image = child->winGetEnabledImage( 0 );
+		if( image && BitTest( child->winGetStatus(), WIN_STATUS_IMAGE ) )
+		{
+			const Bool grey = !child->winGetEnabled() && !BitTest( child->winGetStatus(), WIN_STATUS_ALWAYS_COLOR );
+			const UnsignedByte shade = grey ? 128 : 255;
+			TheDisplay->drawImage( image, pos.x, pos.y, pos.x + size.x, pos.y + size.y, faded( GameMakeColor( shade, shade, shade, 255 ) ) );
+		}
+
+		// the cameo's frame in its command colour, which otherwise came on with the last step
+		const PushButtonData *button = BitTest( child->winGetStyle(), GWS_PUSH_BUTTON ) ? (const PushButtonData *)child->winGetUserData() : NULL;
+		if( button && button->drawBorder && button->colorBorder != GAME_COLOR_UNDEFINED )
+			TheDisplay->drawOpenRect( pos.x - 1, pos.y - 1, size.x + 2, size.y + 2, 1, faded( button->colorBorder ) );
+
+		const TextData *data = BitTest( child->winGetStyle(), GWS_STATIC_TEXT ) ? (const TextData *)child->winGetUserData() : NULL;
+		if( data && data->text && data->text->getTextLength() > 0 )
+		{
+			Int w, h;
+			data->text->getSize( &w, &h );
+			const Int x = data->centered ? pos.x + ( size.x - w ) / 2 : pos.x + data->leftMargin;
+			const Int y = data->centeredVertically ? pos.y + ( size.y - h ) / 2 : pos.y + data->topMargin;
+			data->text->draw( x, y, faded( child->winGetEnabledTextColor() ), faded( child->winGetEnabledTextBorderColor() ) );
+		}
+	}
+	theTalentAlpha = 255;
 	return TRUE;
 }
 
@@ -1283,7 +1761,7 @@ void ControlBar::updateContextPurchaseScience( void )
 		if (st != SCIENCE_INVALID)
 		{
 			GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_PURCHASE_SCIENCE );
-			msg->appendIntegerArgument( st );
+			msg->appendIntegerArgument( TheScienceStore->getScienceMessageID( st ) );
 		}
 
 		switchToContext( CB_CONTEXT_NONE, NULL );
@@ -1715,6 +2193,20 @@ ControlBar::ControlBar( void )
 		m_panelRect[ i ].hi.x = m_panelRect[ i ].hi.y = 0;
 	}
 	m_panelOrigin.x = m_panelOrigin.y = 0;
+	m_sidebarLayout = FALSE;
+	m_sidebarBlockSaved = FALSE;
+	m_sidebarBlockEnabled = FALSE;
+	m_keyGridLayout = FALSE;
+	m_keyGridTrayView = FALSE;
+	m_keyGridSwitchParent = NULL;
+	m_keyGridPlacedOwner = NULL;
+	m_keyGridPlacesFight = FALSE;
+	m_keyGridPlacesKnown = FALSE;
+	for( i = 0; i < MAX_COMMANDS_PER_SET; i++ )
+	{
+		m_keyGridPlacedCommands[ i ] = NULL;
+		m_keyGridPlaces[ i ] = -1;
+	}
 	for( i = 0; i < MAX_COMMANDS_PER_SET; i++ )
 	{
 		m_commandWindows[ i ] = NULL;
@@ -1896,11 +2388,31 @@ static const Real thePanelAnchorDesignX[ ControlBar::CB_PANEL_COUNT ] = { 0.0f, 
 static const Real HUD_ART_ASPECT = 1920.0f / 1080.0f;		///< what ControlBar Pro was painted at
 static const Real theHudSeamDesignX[ ControlBar::CB_PANEL_COUNT - 1 ] = { 182.0f, 616.0f };	///< drawPainting's seams
 
+/// the HudWidth area (HudAreaForScreen) of a screen this size: the pieces anchor to its edges, not the screen's
+static IRegion2D controlBarArea( Real dispW, Real dispH )
+{
+	return HudAreaForScreen( REAL_TO_INT( dispW ), REAL_TO_INT( dispH ),
+		TheGlobalData ? TheGlobalData->m_hudWidth : (Int)HUD_WIDTH_FULL );
+}
+
+/// controlBarArea for the display that is up, an empty region without one
+static IRegion2D displayHudArea( void )
+{
+	if( TheDisplay == NULL )
+	{
+		IRegion2D none = { { 0, 0 }, { 0, 0 } };
+		return none;
+	}
+	return controlBarArea( (Real)TheDisplay->getWidth(), (Real)TheDisplay->getHeight() );
+}
+
 void ControlBarHudPieceTransform( Int panel, Real dispW, Real dispH, Real *sx, Real *sy, Real *originX )
 {
 	*sy = dispH / CONTROL_BAR_DESIGN_H;
 	*sx = *sy * HUD_ART_ASPECT * CONTROL_BAR_DESIGN_H / CONTROL_BAR_DESIGN_W;
-	*originX = dispW * thePanelAnchorFraction[ panel ] - thePanelAnchorDesignX[ panel ] * *sx;
+	// the anchor lands on that fraction of the HudWidth area, the whole screen at Full
+	const IRegion2D area = controlBarArea( dispW, dispH );
+	*originX = area.lo.x + area.width() * thePanelAnchorFraction[ panel ] - thePanelAnchorDesignX[ panel ] * *sx;
 }
 
 /// the piece of ControlBar Pro's bar a window whose middle is at this design x belongs to
@@ -2013,10 +2525,18 @@ void ControlBarLayoutUniform( GameWindow *root, Real anchorFracX, Real anchorFra
 	//
 	// The anchor is a point that does not move: the same fraction of the screen and of the design
 	// space.  (1,1) keeps the bottom right corner where it was however wide the screen is, which is
-	// what a bar hanging off the right edge above the command bar wants.
+	// what a bar hanging off the right edge above the command bar wants.  The fraction is of the world
+	// the interface leaves open (HudLayoutRects::play): the HudWidth area under Classic, left of the
+	// sidebar and above the strip under the sidebar.
 	//
-	const Real originX = dispW * anchorFracX - CONTROL_BAR_DESIGN_W * anchorFracX * sx;
-	const Real originY = dispH * anchorFracY - CONTROL_BAR_DESIGN_H * anchorFracY * sy;
+	HudLayoutRects hud;
+	if( TheControlBar != NULL )
+		TheControlBar->getHudLayoutRects( &hud );
+	else
+		HudLayoutForScreen( REAL_TO_INT( dispW ), REAL_TO_INT( dispH ), HUD_LAYOUT_CLASSIC,
+			TheGlobalData ? TheGlobalData->m_hudWidth : (Int)HUD_WIDTH_FULL, &hud );
+	const Real originX = hud.play.lo.x + hud.play.width() * anchorFracX - CONTROL_BAR_DESIGN_W * anchorFracX * sx;
+	const Real originY = hud.play.lo.y + hud.play.height() * anchorFracY - CONTROL_BAR_DESIGN_H * anchorFracY * sy;
 
 	ICoord2D rootOrigin;
 	root->winGetScreenPosition( &rootOrigin.x, &rootOrigin.y );
@@ -2067,13 +2587,15 @@ Bool ControlBarPanelDesignToScreen( Int panel, const IRegion2D *design,
 	// The screen has three edges the bar touches and each belongs to one panel: the left panel owns
 	// the left edge, the right panel the right, and all three stand on the bottom.  The centre
 	// panel's own left and right are interior - at 4:3 they are where it meets the other two - so
-	// they are left where the arithmetic put them.
+	// they are left where the arithmetic put them.  Under a HudWidth narrower than the screen the left
+	// and right edges are the area's (HudAreaForScreen).
 	//
+	const IRegion2D area = controlBarArea( dispW, dispH );
 	if( panel == ControlBar::CB_PANEL_LEFT && design->lo.x <= CONTROL_BAR_EDGE_SNAP )
-		rectOut->lo.x = 0;
+		rectOut->lo.x = area.lo.x;
 	if( panel == ControlBar::CB_PANEL_RIGHT &&
 			design->hi.x >= REAL_TO_INT( CONTROL_BAR_DESIGN_W ) - CONTROL_BAR_EDGE_SNAP )
-		rectOut->hi.x = displayWidth;
+		rectOut->hi.x = area.hi.x;
 	if( design->hi.y >= REAL_TO_INT( CONTROL_BAR_DESIGN_H ) - CONTROL_BAR_EDGE_SNAP )
 		rectOut->hi.y = displayHeight;
 
@@ -2358,6 +2880,10 @@ Bool ControlBar::holdsRaisedRadarPoint( const GameWindow *window, Int x, Int y )
 //-------------------------------------------------------------------------------------------------
 Bool ControlBar::letsClickThrough( GameWindow *window, Int x, Int y )
 {
+	// the sidebar's blockers are its plates, rectangles to the pixel: nothing over them is the world's
+	if( m_sidebarLayout )
+		return FALSE;
+
 	GameWindow *frame = window->winGetParent();
 	if( frame == NULL || m_controlBarSchemeManager == NULL || TheDisplay == NULL )
 		return FALSE;
@@ -2628,13 +3154,18 @@ void ControlBar_logPlacement( const char *tag, Int frame )
 			tip->hide( TRUE );
 	}
 
+	// the layout the bar stands in, and the sidebar's rectangle under it (0,0 0x0 under Classic)
+	HudLayoutRects hud;
+	TheControlBar->getHudLayoutRects( &hud );
+
 	// what the bar shows against what is selected: an empty selection showing a command set is a
 	// builder standing in, which only Reforged has
-	DEBUG_LOG(("UIDRILL: frame %d %s top %d money %d origin (%d,%d) marker (%d,%d) live (%d,%d) tip (%d,%d %dx%d) screen %dx%d selected %d context %d\n",
+	DEBUG_LOG(("UIDRILL: frame %d %s top %d money %d origin (%d,%d) marker (%d,%d) live (%d,%d) tip (%d,%d %dx%d) screen %dx%d selected %d context %d layout %d sidebar (%d,%d %dx%d)\n",
 		frame, tag, top, money, origin->x, origin->y, markX, markY, liveX, liveY,
 		tipX, tipY, tipW, tipH,
 		TheDisplay->getWidth(), TheDisplay->getHeight(),
-		TheInGameUI ? TheInGameUI->getSelectCount() : -1, (Int)TheControlBar->getCurrentContext()));
+		TheInGameUI ? TheInGameUI->getSelectCount() : -1, (Int)TheControlBar->getCurrentContext(),
+		hud.layout, hud.sidebar.lo.x, hud.sidebar.lo.y, hud.sidebar.width(), hud.sidebar.height()));
 }
 
 void ControlBar::forEachPlacedWindow( Int *topOut, Int *moneyOut )
@@ -2659,6 +3190,12 @@ void ControlBar::layoutPanels( void )
 
 	// what the .wnd loader already multiplied every x coordinate by, so we can divide it back out
 	const Real loadScaleX = dispW / CONTROL_BAR_DESIGN_W;
+
+	// The sidebar does not slide (ShowControlBar): a slide still running from the Classic bar is put
+	// at its rest now, before the frame's position is read, or it would go on moving the frame the
+	// sidebar is about to stand at the screen's top
+	if( wantsSidebarLayout() && m_animateWindowManager != NULL )
+		m_animateWindowManager->reset();
 
 	Int p;
 	for( p = 0; p < CB_PANEL_COUNT; p++ )
@@ -2709,7 +3246,44 @@ void ControlBar::layoutPanels( void )
 		placeInPanel( child, panelForWindow( shortWindowName( child ), designCenterX ),
 									barOrigin.x, barOrigin.y, 0, parentTop );	}
 
-	fitRadarToMap( TRUE );
+	// the general's powers tray is placed again by the next update's arrangement, against this layout
+	m_trayLaidOutMask = TRAY_NOT_LAID_OUT;
+	m_trayFramePlaced = FALSE;
+
+	//
+	// The sidebar always comes after the Classic pass above, never instead of it: the pass reads every
+	// window's authored rectangle out of theControlBarPlacement and writes it back there, and
+	// layoutSidebar moves windows only through placeWindowAt, which keeps that record true.  So a seat
+	// that drops to the Classic bar mid-match (a defeat, the observer's scheme) gets the Classic
+	// rectangles back from this same pass, not from the sidebar's.
+	//
+	const Bool sidebar = wantsSidebarLayout();
+	if( sidebar != m_sidebarLayout )
+		markUIDirty();
+	m_sidebarLayout = sidebar;
+	// Key Grid comes after the Classic pass the same way, its left half moved by layoutKeyGrid, which
+	// fitRadarToMap runs below (the radar box takes the map's shape)
+	const Bool keyGrid = !sidebar && wantsKeyGridLayout();
+	const Bool keyGridChanged = keyGrid != m_keyGridLayout;
+	if( keyGridChanged )
+		markUIDirty();
+	m_keyGridLayout = keyGrid;
+	m_keyGridPlacesKnown = FALSE;
+	// Key Grid's keys hold only while its bar is up (HotKey.cpp's schemeOf), so the keys follow the bar
+	if( keyGridChanged && TheGlobalData != NULL && TheGlobalData->m_hotkeyScheme == HOTKEY_SCHEME_GRID
+			&& TheMetaMap != NULL && TheHotKeyManager != NULL )
+		HotKeyManager::reloadKeys();
+	if( sidebar )
+		layoutSidebar();
+	else
+	{
+		restoreClassicWindows();
+		Sidebar_hide();
+		fitRadarToMap( TRUE );
+	}
+
+	// the stages put the frame back here (setDefaultControlBarConfig), so it is wherever this layout left it
+	parent->winGetPosition( &m_defaultControlBarPosition.x, &m_defaultControlBarPosition.y );
 
 }  // end layoutPanels
 
@@ -2797,6 +3371,20 @@ void ControlBar::fitRadarToMap( Bool fromLayout )
 		}
 	}
 
+	// Key Grid's whole left half follows the map's shape (layoutKeyGrid); with no radar or no map yet it
+	// stands on today's glass, 322x232
+	if( m_keyGridLayout )
+	{
+		if( TheRadar != NULL )
+		{
+			m_radarFitWidth = TheRadar->getMapExtent()->width();
+			m_radarFitHeight = TheRadar->getMapExtent()->height();
+		}
+		m_radarFitSize = TheGlobalData->m_minimapSize;
+		layoutKeyGrid();
+		return;
+	}
+
 	// ControlBar::init lays the bar out before GameEngine::init makes the radar; update() fits it then
 	if( TheRadar == NULL )
 		return;
@@ -2820,6 +3408,29 @@ void ControlBar::fitRadarToMap( Bool fromLayout )
 		box[ i ].hi.x += origin.x;
 		box[ i ].lo.y += origin.y;
 		box[ i ].hi.y += origin.y;
+	}
+
+	//
+	// The sidebar's radar box is a fixed well at every Minimap Size: the window takes the map's shape
+	// inside it, centred, so Radar::findDrawPositions finds nothing to letterbox.  The blocker is the
+	// sidebar's and stays; the under-attack lamp keeps the box's top right corner.
+	//
+	if( m_sidebarLayout )
+	{
+		enum { RADAR_BEZEL = 1 };	// W3DLeftHUDDraw paints the radar a pixel inside the window
+		const IRegion2D &square = box[ RADAR_FIT_RADAR ];
+		const Int boxW = square.width() - 2 * RADAR_BEZEL;
+		const Int boxH = square.height() - 2 * RADAR_BEZEL;
+		const Real aspect = m_radarFitWidth / m_radarFitHeight;
+		const Int insideW = MAX( 1, MIN( boxW, REAL_TO_INT( boxH * aspect + 0.5f ) ) );
+		const Int insideH = MAX( 1, MIN( boxH, REAL_TO_INT( boxW / aspect + 0.5f ) ) );
+		IRegion2D fit;
+		fit.lo.x = square.lo.x + ( boxW - insideW ) / 2;
+		fit.lo.y = square.lo.y + ( boxH - insideH ) / 2;
+		fit.hi.x = fit.lo.x + insideW + 2 * RADAR_BEZEL;
+		fit.hi.y = fit.lo.y + insideH + 2 * RADAR_BEZEL;
+		placeWindowAt( windows[ RADAR_FIT_RADAR ], fit );
+		return;
 	}
 
 	// a scheme without a frame keeps the square well, Minimap Size aside
@@ -2953,8 +3564,10 @@ void ControlBar::fitSquareRadar( GameWindow *const *windows, const IRegion2D *bo
 
 	// the picture's bottom left corner stays on the box's, far enough in that the frame stays on screen
 	enum { RADAR_BEZEL = 1 };	// W3DLeftHUDDraw paints the radar a pixel inside the window
+	// the left edge the frame keeps to is the HudWidth area's, the screen's at Full
+	const Int areaLeft = displayHudArea().lo.x;
 	IRegion2D fit;
-	fit.lo.x = pieces ? square.lo.x : MAX( square.lo.x, edge );
+	fit.lo.x = pieces ? square.lo.x : MAX( square.lo.x, areaLeft + edge );
 	fit.hi.y = pieces ? square.hi.y : MIN( square.hi.y, displayHeight - edge );
 
 	// The window takes the map's own shape, so no black bands: the height grows by the percent, the
@@ -2962,6 +3575,15 @@ void ControlBar::fitSquareRadar( GameWindow *const *windows, const IRegion2D *bo
 	// down in height instead of letterboxed.
 	const Real aspect = m_radarFitWidth / m_radarFitHeight;
 	Int insideHeight = REAL_TO_INT( ( square.hi.y - square.lo.y - 2 * RADAR_BEZEL ) * sizePercent / 100.0f + 0.5f );
+	// The side's own frame is laid round the picture joined with the painted glass, so a picture
+	// narrower than that glass left a band of bare glass down its right side (Twilight Flame at 125,
+	// 24 pixels of it at 1080).  The picture starts at the glass's width and ramps from there
+	// (GrownRadar_insideHeight), so a tall map has no dead stretch of the slider.
+	if( pieces != NULL )
+	{
+		const Int glassHeight = REAL_TO_INT_CEIL( ( square.hi.x - square.lo.x - 2 * RADAR_BEZEL ) / aspect );
+		insideHeight = GrownRadar_insideHeight( square.hi.y - square.lo.y - 2 * RADAR_BEZEL, glassHeight, sizePercent );
+	}
 	// The frame and the blocker stop a pixel short of the production plate's blocker, so a press on
 	// the plate's left edge stays a build button's.  With no plate the box's own width is the limit.
 	Int widthCap = MAX( square.hi.x, block.hi.x ) - fit.lo.x - 2 * RADAR_BEZEL;
@@ -3007,7 +3629,7 @@ void ControlBar::fitSquareRadar( GameWindow *const *windows, const IRegion2D *bo
 		well.lo.y = MIN( fit.lo.y, square.lo.y );
 		well.hi.x = MAX( fit.hi.x, square.hi.x );
 		well.hi.y = MAX( fit.hi.y, square.hi.y );
-		frame.lo.x = 0;
+		frame.lo.x = areaLeft;
 		frame.lo.y = well.lo.y - m_controlBarSchemeManager->getGrownRadarLedge();
 		frame.hi.x = well.hi.x + lip;
 		frame.hi.y = displayHeight;
@@ -3092,7 +3714,7 @@ Bool ControlBar::getGrownRadarFrame( IRegion2D *outer, IRegion2D *inner, Bool *l
 		inner->lo.y = MIN( inner->lo.y, box.lo.y + origin.y );
 		inner->hi.x = MAX( inner->hi.x, box.hi.x + origin.x );
 		inner->hi.y = MAX( inner->hi.y, box.hi.y + origin.y );
-		outer->lo.x = 0;
+		outer->lo.x = displayHudArea().lo.x;	// the screen's left edge, the HudWidth area's when narrower
 		outer->lo.y = inner->lo.y - m_controlBarSchemeManager->getGrownRadarLedge();
 		outer->hi.x = inner->hi.x + m_controlBarSchemeManager->getGrownRadarRight();
 		outer->hi.y = TheDisplay ? TheDisplay->getHeight() : inner->hi.y;
@@ -3142,6 +3764,14 @@ void ControlBar::shutdownWindows( void )
 	// the next layout's fitRadarToMap places the radar again
 	m_radarRaised = FALSE;
 	m_radarSquareGrown = FALSE;
+
+	// the windows come back from ControlBar.wnd as the Classic bar has them; the next layout decides
+	m_sidebarLayout = FALSE;
+	m_sidebarHidden.clear();
+	m_sidebarBlockSaved = FALSE;
+	m_keyGridLayout = FALSE;
+	m_keyGridTrayView = FALSE;
+	shutdownKeyGrid();
 
 	if( m_scienceLayout )
 	{
@@ -3628,6 +4258,11 @@ void ControlBar::update( void )
 			clearSpecialPowerShortcutRow();
 	}
 
+	// the seat may have lost or won the sidebar since the last layout (a defeat, the match starting
+	// after the scheme was set); a scheme change usually lays the bar out again, this catches the rest
+	if( wantsSidebarLayout() != m_sidebarLayout || ( !m_sidebarLayout && wantsKeyGridLayout() != m_keyGridLayout ) )
+		layoutPanels();
+
 	// the scheme lays the bar out before the map is loaded, so the radar takes the map's shape here
 	// and its size here when Minimap Size moved
 	const Region3D *radarExtent = TheRadar->getMapExtent();
@@ -3734,7 +4369,10 @@ void ControlBar::update( void )
 
 		return;
 	}
-		
+
+	// the sidebar's cameos, their clocks and counts: every client frame, as the bar's own buttons
+	if( m_sidebarLayout )
+		Sidebar_update();
 
 	const Bool flashTick = logicTick && (logicNow % ConvertRetailFramesWall( 10U ) == 0);
 
@@ -3803,7 +4441,8 @@ void ControlBar::update( void )
 	// nothing selected and nothing standing in: a builder that is made or bought later, or the
 	// option switched on, gets the bar, which no selection event would announce either
 	//
-	else if( logicTick && ( logicNow % LOGICFRAMES_PER_SECOND ) == 0
+	// (the sidebar has no stand-in: its cameos build without one)
+	else if( logicTick && ( logicNow % LOGICFRAMES_PER_SECOND ) == 0 && !m_sidebarLayout
 					 && ( buildingsTab || ( TheInGameUI->getSelectCount() == 0 && m_commandTab == COMMAND_TAB_NONE ) )
 					 && m_currentSelectedDrawable == NULL && findStandInBuilder( FALSE ) )
 	{
@@ -3820,8 +4459,19 @@ void ControlBar::update( void )
 		evaluateContextUI();
 		populateSpecialPowerShortcut(ThePlayerList->getLocalPlayer());
 		// if we have a build tooltip layout, update it with the new data.
-		repopulateBuildTooltipLayout(); 
+		repopulateBuildTooltipLayout();
 	}
+
+	// the sidebar card's name, rank and health, from the selection the bar has just settled on, and the
+	// strip's buttons by role (a transport's or a garrison's slots change without a context switch)
+	if( m_sidebarLayout )
+	{
+		updateSelectionCardReadout();
+		arrangeStripByRole();
+	}
+	// and Key Grid's cells by place, for the same reason, with the squad tray's switch
+	arrangeKeyGrid();
+	updateKeyGridSwitch();
 
 	// nothing below here can change without either a logic tick or a rebuilt UI, and the rest
 	// of it is the expensive half: a pass over every command button in the current context.
@@ -3978,19 +4628,29 @@ const Image *ControlBar::getStarImage(void )
 	GameWindow *win= TheWindowManager->winGetWindowFromId( NULL, TheNameKeyGenerator->nameToKey( "ControlBar.wnd:ButtonGeneral" ) );
 	if(!win)
 		return NULL;
+
+	// the sidebar's General key flashes between its own off and lit states where the sheet has them
+	const Image *enable = m_generalButtonEnable;
+	const Image *highlight = m_generalButtonHighlight;
+	if( m_sidebarLayout && Sidebar_image( "KeyGeneral" ) != NULL )
+	{
+		enable = Sidebar_image( "KeyGeneral" );
+		highlight = Sidebar_image( "KeyGeneralH" ) ? Sidebar_image( "KeyGeneralH" ) : enable;
+	}
+
 	if(!m_genStarFlash)
 	{
-		GadgetButtonSetEnabledImage(win, m_generalButtonEnable);
+		GadgetButtonSetEnabledImage(win, enable);
 		return NULL;
 	}
 
 	if(TheGameLogic->getFrame()% LOGICFRAMES_PER_SECOND > LOGICFRAMES_PER_SECOND/2)
 	{
-		GadgetButtonSetEnabledImage(win, m_generalButtonHighlight);
+		GadgetButtonSetEnabledImage(win, highlight);
 		return NULL;
 	}
 
-	GadgetButtonSetEnabledImage(win, m_generalButtonEnable);
+	GadgetButtonSetEnabledImage(win, enable);
 
 	return NULL;
 
@@ -4066,7 +4726,8 @@ void ControlBar::evaluateContextUI( void )
 	// the builder it is already showing.
 	//
 	// a unit tab: every unit the player's factories offer, in pages over the grid
-	if( ( m_commandTab == COMMAND_TAB_GROUND || m_commandTab == COMMAND_TAB_AIRCRAFT ) && !m_isObserverCommandBar )
+	if( ( m_commandTab == COMMAND_TAB_GROUND || m_commandTab == COMMAND_TAB_AIRCRAFT ) && !m_isObserverCommandBar
+			&& !m_sidebarLayout )
 	{
 		m_standInBuilderID = INVALID_DRAWABLE_ID;
 		m_contextParent[ CP_COMMAND ]->winHide( FALSE );
@@ -4076,9 +4737,11 @@ void ControlBar::evaluateContextUI( void )
 
 	// the buildings tab is the stand-in builder's bar, whatever is selected and whatever
 	// BuildWithoutWorker says: the tab is the player asking for it
-	if( ( TheInGameUI->getSelectCount() == 0 || m_commandTab == COMMAND_TAB_BUILDINGS ) && !m_isObserverCommandBar )
+	// The sidebar's cameos build without a stand-in, so there an empty selection is an empty strip
+	if( ( TheInGameUI->getSelectCount() == 0 || ( m_commandTab == COMMAND_TAB_BUILDINGS && !m_sidebarLayout ) )
+			&& !m_isObserverCommandBar )
 	{
-		Drawable *builder = findStandInBuilder( FALSE );
+		Drawable *builder = m_sidebarLayout ? NULL : findStandInBuilder( FALSE );
 		m_standInBuilderID = builder ? builder->getID() : INVALID_DRAWABLE_ID;
 		if( builder )
 			switchToContext( CB_CONTEXT_COMMAND, builder );
@@ -4956,11 +5619,9 @@ void ControlBar::switchToContext( ControlBarContext context, Drawable *draw )
 			m_contextParent[ CP_UNDER_CONSTRUCTION ]->winHide( TRUE );
 			m_contextParent[ CP_OCL_TIMER ]->winHide( TRUE );
 			m_contextParent[ CP_OBSERVER_INFO ]->winHide( TRUE );
-			m_contextParent[ CP_OBSERVER_LIST ]->winHide( FALSE );
-
-
-			// fill the specific UI info
-			populateObserverList();
+			// the column of player buttons is gone: a watcher picks a player on the standings, their
+			// follow tabs or the queue's badges (InGameUI), which list every seat MAX_SLOTS allows
+			m_contextParent[ CP_OBSERVER_LIST ]->winHide( TRUE );
 			break;
 
 		}  // end multi select
@@ -4978,6 +5639,10 @@ void ControlBar::switchToContext( ControlBarContext context, Drawable *draw )
 
 	// save our context
 	m_currContext = context;
+
+	// the sidebar's strip stands its buttons by role, not by slot, and Key Grid by place
+	arrangeStripByRole();
+	arrangeKeyGrid();
 
 }  // end switchToContext
 
@@ -5372,7 +6037,8 @@ void ControlBar::setPortraitByObject( Object *obj )
 void ControlBar::showRallyPoint( const Coord3D *loc )
 {
 
-	// if loc is NULL, destroy any rally point drawble we have shown
+	// if loc is NULL, destroy any rally point drawble we have shown.  EA's flag stands in every look:
+	// under the Reforged graphics W3DRallyMarkers draws the line and the ring round it (2026-11-30)
 	if( loc == NULL )
 	{
 
@@ -5438,11 +6104,21 @@ void ControlBar::showIdleButtons( Bool show )
 		NAMEKEY( "ControlBar.wnd:ButtonIdleAircraft" ),
 		NAMEKEY( "ControlBar.wnd:ButtonSelectArmy" ),
 	};
+	// the Classic layout (HUD_LAYOUT_RETAIL) keeps the original game's worker key alone: no select
+	// army or idle infantry, vehicle and aircraft column (issue #232); their hotkeys still work
+	const Bool classic = TheGlobalData->m_hudLayout == HUD_LAYOUT_RETAIL;
 	for( Int i = 0; i < 5; i++ )
 	{
 		GameWindow *win = TheWindowManager->winGetWindowFromId( NULL, ids[ i ] );
-		if( win )
-			win->winHide( !show );
+		// the Red Alert style sidebar has no idle keys (layoutSidebar); restoreClassicWindows brings them back
+		if( win && show && m_sidebarLayout )
+			hideForSidebar( win );
+		// Key Grid has the worker key on its shelf and no select army or idle infantry, vehicle and
+		// aircraft column (layoutKeyGrid); restoreClassicWindows brings them back
+		else if( win && show && m_keyGridLayout && i > 0 )
+			hideForSidebar( win );
+		else if( win )
+			win->winHide( !show || ( classic && i > 0 ) );
 	}
 }
 
@@ -5476,7 +6152,11 @@ void ControlBar::setControlBarSchemeByPlayer(Player *p)
 		showIdleButtons( TRUE );
 		if (buttonGeneral)
 		{
-			buttonGeneral->winHide(FALSE);
+			// the sidebar has no General button (layoutSidebar); restoreClassicWindows brings it back
+			if( m_sidebarLayout )
+				hideForSidebar( buttonGeneral );
+			else
+				buttonGeneral->winHide(FALSE);
 			buttonGeneral->winEnable(TRUE);
 		}
 	}
@@ -5525,7 +6205,11 @@ void ControlBar::setControlBarSchemeByPlayerTemplate( const PlayerTemplate *pt)
 		showIdleButtons( TRUE );
 		if (buttonGeneral)
 		{
-			buttonGeneral->winHide(FALSE);
+			// the sidebar has no General button (layoutSidebar); restoreClassicWindows brings it back
+			if( m_sidebarLayout )
+				hideForSidebar( buttonGeneral );
+			else
+				buttonGeneral->winHide(FALSE);
 			buttonGeneral->winEnable(TRUE);
 		}
 	}
@@ -5666,6 +6350,10 @@ void ControlBar::showPurchaseScience( void )
 	{
 		// a fade still running out is ended first, or it would hide the screen it just showed
 		TheTransitionHandler->remove("GenExpFade");
+		// so is the arrow a rank or a point sends down at this button: a fire-once group, so setGroup
+		// queues the fade behind it, and the screen sat hidden for the rest of the arrow's 22 steps
+		// before it began to fade in
+		TheTransitionHandler->remove("ControlBarArrow");
 		TheTransitionHandler->setGroup("GenExpFade");
 	}
 		//m_generalsScreenAnimate->registerGameWindow( m_contextParent[ CP_PURCHASE_SCIENCE ], WIN_ANIMATION_SLIDE_TOP, TRUE, 200 );
@@ -5925,6 +6613,8 @@ void ControlBar::togglePurchaseScience( void )
 
 void ControlBar::toggleControlBarStage( void )
 {
+	if( m_sidebarLayout )
+		return;
 	if(m_currentControlBarStage == CONTROL_BAR_STAGE_DEFAULT )
 		switchControlBarStage(CONTROL_BAR_STAGE_LOW);
 	else
@@ -5936,6 +6626,10 @@ void ControlBar::switchControlBarStage( ControlBarStages stage )
 {
 	if(stage < CONTROL_BAR_STAGE_DEFAULT || stage >= MAX_CONTROL_BAR_STAGES)
 		return;
+	// the sidebar does not minimise: its panels are drawn from HudLayoutRects and would stand still
+	// while the windows on them dropped away (toggleControlBarStage, restoreStageAfterScheme)
+	if( stage == CONTROL_BAR_STAGE_LOW && m_sidebarLayout )
+		stage = CONTROL_BAR_STAGE_DEFAULT;
 	// Retail returned here during playback, so a replay never laid its observer bar out: the command
 	// grid and the portrait plate stayed up, empty, over the battlefield.  A replay is watched like
 	// any observer seat, and the spectator page's replay strip stands where the grid was.
@@ -6120,6 +6814,7 @@ void ControlBar::drawTransitionHandler( void )
 //	if(m_transitionHandler)
 //		m_transitionHandler->draw();
 }
+
 void ControlBar::initSpecialPowershortcutBar( Player *player)
 {
 	LOGIC_CENSUS( CENSUS_CONTROLBAR );
@@ -6151,6 +6846,13 @@ void ControlBar::initSpecialPowershortcutBar( Player *player)
 	AsciiString layoutName, tempName, windowName, parentName;
 	layoutName = pt->getSpecialPowerShortcutWinName();
 	m_specialPowerLayout = TheWindowManager->winCreateLayout(layoutName);
+	if (m_specialPowerLayout == NULL)
+	{
+		// the side's GenPowersShortcutBar<side>.wnd is not in this install: no shortcut bar, no crash
+		DEBUG_LOG(("ControlBar::initSpecialPowershortcutBar - no layout '%s', the powers shortcut bar stays empty\n", layoutName.str()));
+		m_currentlyUsedSpecialPowersButtons = 0;
+		return;
+	}
 	m_specialPowerLayout->hide(TRUE);
 
 	tempName = layoutName;
@@ -6213,35 +6915,75 @@ void ControlBar::initSpecialPowershortcutBar( Player *player)
 	* edges, corners and step on whichever of its sides the tray's outline runs (TraySlot).  A slot
 	* draws only inside its own window, so the slots together are the outline and nothing overlaps. */
 //-------------------------------------------------------------------------------------------------
+/** How thick the edge closing the powers tray's outer side is: none on the screen's edge, where the
+	* tray was drawn open, the left edge's thickness where it stops short of it (the sidebar's left
+	* edge, a HudWidth area narrower than the screen). */
+static Int powerTrayClosingEdge( const HudLayoutRects &hud, Int left )
+{
+	return hud.play.hi.x < hud.screen.hi.x ? left : 0;
+}
+
+/// the mirror of one of the tray's pieces, "<side>ProTray<piece>" as InGameUI's trays name it; until a
+/// sheet draws it the unmirrored piece stands in
+static const Image *mirroredPowerTrayPiece( const char *piece, const Image *standIn )
+{
+	const AsciiString side = TheControlBar->getControlBarSchemeManager()->getCurrentSide();
+	const char *prefix = "America";
+	if( side.startsWith( "China" ) || side.startsWith( "Boss" ) )
+		prefix = "China";
+	else if( side.startsWith( "GLA" ) )
+		prefix = "Gla";
+	else if( side.startsWith( "Turkiye" ) )
+		prefix = "Turkiye";
+	AsciiString name;
+	name.format( "%sProTray%s", prefix, piece );
+	const Image *image = TheMappedImageCollection ? TheMappedImageCollection->findImageByName( name ) : NULL;
+	return image != NULL ? image : standIn;
+}
+
+/// the Classic tray's powers to a row: the Classic layout (HUD_LAYOUT_RETAIL) stands them in one column
+/// climbing from the bottom.  Only the picture: the two-key chords still read them three to a group
+static Int powerTrayColumns( void )
+{
+	return TheGlobalData != NULL && TheGlobalData->m_hudLayout == HUD_LAYOUT_RETAIL ? 1 : SPECIAL_POWER_SHORTCUT_COLS;
+}
+
 static void drawPowerTraySlot( GameWindow *window, WinInstanceData *instData )
 {
 	const ControlBar::TraySlot *slot = (const ControlBar::TraySlot *)window->winGetUserData();
-	const Image *const *tray = TheControlBar->getControlBarSchemeManager()->getPowerTray();
-	if( slot == NULL || tray == NULL )
+	if( slot == NULL )
 		return;
 
 	Int x, y;
 	window->winGetScreenPosition( &x, &y );
 	const Int x0 = x + slot->cell.lo.x, y0 = y + slot->cell.lo.y;
 	const Int x1 = x + slot->cell.hi.x, y1 = y + slot->cell.hi.y;
-	const Int l = slot->edgeLeft, t = slot->edgeTop, b = slot->edgeBottom;
-	struct Piece { Int image, lx, ly, hx, hy; Bool wanted; };
+
+	const Image *const *tray = TheControlBar->getControlBarSchemeManager()->getPowerTray();
+	if( tray == NULL )
+		return;
+	const Int l = slot->edgeLeft, t = slot->edgeTop, b = slot->edgeBottom, r = slot->edgeRight;
+	struct Piece { const Image *image; Int lx, ly, hx, hy; Bool wanted; };
 	const Piece pieces[] =
 	{
-		{ ControlBarScheme::TRAY_CELL, x0, y0, x1, y1, TRUE },
-		{ ControlBarScheme::TRAY_EDGE_TOP, x0, y0 - t, x1 - slot->stepRight, y0, t > 0 },
-		{ ControlBarScheme::TRAY_EDGE_LEFT, x0 - l, y0, x0, y1 - slot->stepBelow, l > 0 },
-		{ ControlBarScheme::TRAY_STEP, x0 - l, y1 - slot->stepBelow, x0, y1, slot->stepBelow > 0 },
-		{ ControlBarScheme::TRAY_CORNER_TL, x0 - l, y0 - t, x0, y0, l > 0 && t > 0 },
-		{ ControlBarScheme::TRAY_EDGE_BOTTOM, x0, y1, x1, y1 + b, b > 0 },
-		{ ControlBarScheme::TRAY_CORNER_BL, x0 - l, y1, x0, y1 + b, l > 0 && b > 0 },
+		{ tray[ ControlBarScheme::TRAY_CELL ], x0, y0, x1, y1, TRUE },
+		{ tray[ ControlBarScheme::TRAY_EDGE_TOP ], x0, y0 - t, x1 - slot->stepRight, y0, t > 0 },
+		{ tray[ ControlBarScheme::TRAY_EDGE_LEFT ], x0 - l, y0, x0, y1 - slot->stepBelow, l > 0 },
+		{ tray[ ControlBarScheme::TRAY_STEP ], x0 - l, y1 - slot->stepBelow, x0, y1, slot->stepBelow > 0 },
+		{ tray[ ControlBarScheme::TRAY_CORNER_TL ], x0 - l, y0 - t, x0, y0, l > 0 && t > 0 },
+		{ tray[ ControlBarScheme::TRAY_EDGE_BOTTOM ], x0, y1, x1, y1 + b, b > 0 },
+		{ tray[ ControlBarScheme::TRAY_CORNER_BL ], x0 - l, y1, x0, y1 + b, l > 0 && b > 0 },
+		// the outer side, closed only short of the screen's edge
+		{ r > 0 ? mirroredPowerTrayPiece( "EdgeRight", tray[ ControlBarScheme::TRAY_EDGE_LEFT ] ) : NULL, x1, y0, x1 + r, y1, r > 0 },
+		{ r > 0 && t > 0 ? mirroredPowerTrayPiece( "CornerTopRight", tray[ ControlBarScheme::TRAY_CORNER_TL ] ) : NULL, x1, y0 - t, x1 + r, y0, r > 0 && t > 0 },
+		{ r > 0 && b > 0 ? mirroredPowerTrayPiece( "CornerBottomRight", tray[ ControlBarScheme::TRAY_CORNER_BL ] ) : NULL, x1, y1, x1 + r, y1 + b, r > 0 && b > 0 },
 	};
 	for( Int i = 0; i < (Int)( sizeof( pieces ) / sizeof( pieces[ 0 ] ) ); i++ )
 	{
 		// a piece the art leaves out leaves the battlefield showing there
 		const Piece &p = pieces[ i ];
-		if( p.wanted && tray[ p.image ] )
-			TheDisplay->drawImage( tray[ p.image ], p.lx, p.ly, p.hx, p.hy );
+		if( p.wanted && p.image )
+			TheDisplay->drawImage( p.image, p.lx, p.ly, p.hx, p.hy );
 	}
 }
 
@@ -6271,16 +7013,36 @@ void ControlBar::arrangeSpecialPowerShortcutGrid( void )
 	const Image *const *tray = m_controlBarSchemeManager->getPowerTray();
 	m_trayLaidOutMask = visibleSpecialPowerShortcutMask();
 	m_trayLaidOutFor = tray;
+	if( m_sidebarLayout )
+	{
+		// No wing beside the sidebar (the owner's, 2026-11-20): the powers fire from its Upgrades and
+		// powers tab and from their keys.  The tray stays shown, since the keys and the two-key chords
+		// resolve only while it is (resolveSpecialPowerShortcutSlot) and the tab's cells fire its
+		// buttons (getShownPowerShortcut), but it stands past the screen's right edge, where it draws
+		// nothing and takes no click
+		m_specialPowerShortcutParent->winSetPosition( TheDisplay->getWidth() + 16, 0 );
+		m_trayFramePlaced = TRUE;
+		return;
+	}
+
 	if( tray == NULL )
 		return;
 
 	ICoord2D origin, cell;
 	Int left, top, foot, bottom;
 	powerTrayMetrics( tray, &origin, &cell, &left, &top, &foot, &bottom );
+	// the Classic layout's single column, in the same tray as the stacked one
+	const Bool column = powerTrayColumns() == 1;
+	// the world's right edge: the HudWidth area's, the screen's at Full.  Short of the screen's edge
+	// the tray is closed there by an edge of its own, and the cells stand that much further in
+	HudLayoutRects hud;
+	getHudLayoutRects( &hud );
+	const Int closing = powerTrayClosingEdge( hud, left );
+	const Int right = hud.play.hi.x - closing;
 	if( !m_trayFramePlaced )
 	{
 		m_specialPowerShortcutParent->winSetPosition( origin.x, origin.y );
-		m_specialPowerShortcutParent->winSetSize( TheDisplay->getWidth() - origin.x, bottom - origin.y );
+		m_specialPowerShortcutParent->winSetSize( hud.play.hi.x - origin.x, bottom - origin.y );
 		m_trayFramePlaced = TRUE;
 	}
 
@@ -6292,13 +7054,12 @@ void ControlBar::arrangeSpecialPowerShortcutGrid( void )
 			shown[ count++ ] = slotIndex;
 	}
 
-	const Int cols = SPECIAL_POWER_SHORTCUT_COLS;
+	const Int cols = powerTrayColumns();
 	const Int rows = ( count + cols - 1 ) / cols;
-	Int rowLength[ MAX_SPECIAL_POWER_SHORTCUTS / SPECIAL_POWER_SHORTCUT_COLS + 2 ];
+	Int rowLength[ MAX_SPECIAL_POWER_SHORTCUTS + 1 ];
 	for( Int r = 0; r <= rows; r++ )
 		rowLength[ r ] = r < rows ? MIN( cols, count - r * cols ) : 0;
 
-	const Int right = TheDisplay->getWidth();
 	for( Int i = 0; i < count; i++ )
 	{
 		GameWindow *slotWin = m_specialPowerShortcutButtonParents[ shown[ i ] ];
@@ -6315,10 +7076,12 @@ void ControlBar::arrangeSpecialPowerShortcutGrid( void )
 		slot.stepRight = !covered && place > 0 && place - 1 < rowLength[ row + 1 ] ? left : 0;
 		// and this, the short row's innermost cell, stands on a longer row
 		slot.stepBelow = innermost && row > 0 && place + 1 < rowLength[ row - 1 ] ? top : 0;
+		// the outermost column carries the closing edge, every row of it
+		slot.edgeRight = place == 0 ? closing : 0;
 
 		IRegion2D screen;
-		screen.hi.x = right - place * cell.x;
-		screen.lo.x = screen.hi.x - cell.x - slot.edgeLeft;
+		screen.hi.x = right - place * cell.x + slot.edgeRight;
+		screen.lo.x = screen.hi.x - slot.edgeRight - cell.x - slot.edgeLeft;
 		screen.hi.y = bottom - foot - row * cell.y + slot.edgeBottom;
 		screen.lo.y = screen.hi.y - slot.edgeBottom - cell.y - slot.edgeTop;
 		slot.cell.lo.x = slot.edgeLeft;
@@ -6326,14 +7089,34 @@ void ControlBar::arrangeSpecialPowerShortcutGrid( void )
 		slot.cell.hi.x = slot.edgeLeft + cell.x;
 		slot.cell.hi.y = slot.edgeTop + cell.y;
 
+		Int bw, bh;
+		button->winGetSize( &bw, &bh );
+		if( column )
+		{
+			// The column's slot window is its button and nothing more, so a click between two buttons
+			// or on the steel round one reaches the map.  The tray's cell and edges are drawn round it
+			// as ever (drawPowerTraySlot), from the cell's place given relative to the button
+			const Int bx = screen.lo.x + slot.edgeLeft + ( cell.x - bw ) / 2;
+			const Int by = screen.lo.y + slot.edgeTop + ( cell.y - bh ) / 2;
+			slot.cell.lo.x = screen.lo.x + slot.edgeLeft - bx;
+			slot.cell.lo.y = screen.lo.y + slot.edgeTop - by;
+			slot.cell.hi.x = slot.cell.lo.x + cell.x;
+			slot.cell.hi.y = slot.cell.lo.y + cell.y;
+			screen.lo.x = bx;
+			screen.lo.y = by;
+			screen.hi.x = bx + bw;
+			screen.hi.y = by + bh;
+		}
+
 		slotWin->winSetPosition( screen.lo.x - origin.x, screen.lo.y - origin.y );
 		slotWin->winSetSize( screen.hi.x - screen.lo.x, screen.hi.y - screen.lo.y );
 		slotWin->winSetUserData( &slot );
 		slotWin->winSetDrawFunc( drawPowerTraySlot );
 
-		Int bw, bh;
-		button->winGetSize( &bw, &bh );
-		button->winSetPosition( slot.edgeLeft + ( cell.x - bw ) / 2, slot.edgeTop + ( cell.y - bh ) / 2 );
+		if( column )
+			button->winSetPosition( 0, 0 );
+		else
+			button->winSetPosition( slot.edgeLeft + ( cell.x - bw ) / 2, slot.edgeTop + ( cell.y - bh ) / 2 );
 	}
 }
 
@@ -6382,10 +7165,12 @@ void ControlBar::powerTrayMetrics( const Image *const *tray, ICoord2D *origin, I
 	*top = edgeTop ? REAL_TO_INT_CEIL( edgeTop->getImageHeight() * k ) : 0;
 	*foot = edgeFoot ? REAL_TO_INT_CEIL( edgeFoot->getImageHeight() * k ) : 0;
 
-	const Int cols = SPECIAL_POWER_SHORTCUT_COLS;
+	const Int cols = powerTrayColumns();
 	const Int rows = ( MAX_SPECIAL_POWER_SHORTCUTS + cols - 1 ) / cols;
-	*bottom = TheDisplay->getHeight() - REAL_TO_INT( ( 1080 - POWER_TRAY_FOOT_Y ) * k );
-	origin->x = TheDisplay->getWidth() - cols * cell->x - *left;
+	*bottom =TheDisplay->getHeight() - REAL_TO_INT( ( 1080 - POWER_TRAY_FOOT_Y ) * k );
+	HudLayoutRects hud;
+	getHudLayoutRects( &hud );
+	origin->x = hud.play.hi.x - powerTrayClosingEdge( hud, *left ) - cols * cell->x - *left;
 	origin->y = *bottom - *foot - rows * cell->y - *top;
 }
 
@@ -6869,19 +7654,32 @@ void ControlBar::drawSpecialPowerShortcutMultiplierText()
 		if( command == NULL )
 			continue;
 
-		// the button's text: how many of its superweapons are ready, as the game shipped - a "1" is
-		// superfluous (Lorenzen)
-		UnicodeString text;
-
-		const SpecialPowerTemplate *spTemplate = command->getSpecialPowerTemplate();
-		Int numReady = 0;
-		if( spTemplate )
-			numReady = ThePlayerList->getLocalPlayer()->countReadyShortcutSpecialPowersOfType( spTemplate->getSpecialPowerType() );
-		if( numReady > 1 )
-			text.format( u"%d", numReady );
-
-		GadgetButtonSetText( win, text );
+		setShortcutReadyCount( win, command );
 	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** How many of the button's superweapons are ready, as the game shipped it: from two up the number
+	* is the button's text, a "1" being superfluous (Lorenzen, EA's comment), and the shortcut flag
+	* has W3DPushButton draw it as the gold badge in the top left corner, the key letter's look, so it
+	* is set here with the number (setControlCommand takes it off a button with no letter).  Nothing
+	* else writes a power button's text: a key letter there was wiped every frame by EA's code too. */
+//-------------------------------------------------------------------------------------------------
+void ControlBar::setShortcutReadyCount( GameWindow *win, const CommandButton *command ) const
+{
+	const SpecialPowerTemplate *spTemplate = command ? command->getSpecialPowerTemplate() : NULL;
+	Player *player = ThePlayerList ? ThePlayerList->getLocalPlayer() : NULL;
+	Int numReady = 0;
+	if( spTemplate != NULL && player != NULL )
+		numReady = player->countReadyShortcutSpecialPowersOfType( spTemplate->getSpecialPowerType() );
+
+	UnicodeString text;
+	if( numReady > 1 )
+	{
+		text.format( u"%d", numReady );
+		win->winSetStatus( WIN_STATUS_SHORTCUT_BUTTON );
+	}
+	GadgetButtonSetText( win, text );
 }
 
 void ControlBar::animateSpecialPowerShortcut( Bool isOn )
