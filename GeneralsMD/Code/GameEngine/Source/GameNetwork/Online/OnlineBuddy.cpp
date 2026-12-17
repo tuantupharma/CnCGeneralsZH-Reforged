@@ -28,6 +28,7 @@
 #include "GameNetwork/GameSpy/PingThread.h"
 #include "GameNetwork/GameSpy/ThreadUtils.h"
 #include "GameNetwork/Online/OnlineSession.h"
+#include "GameNetwork/NetPlatform.h"
 
 #include <algorithm>
 #include <deque>
@@ -157,6 +158,12 @@ Bool OnlineParseFriendRow( const OnlineMessage &m, OnlineFriendRow &out )
 	out.presence = m.getString( "presence", "offline" );
 	if (out.status != "accepted" || out.presence.empty())
 		out.presence = "offline";		// the server says presence only of a friend
+	if (out.presence != "offline")
+	{
+		out.plat = m.getString( "plat" );		// his platform mark while signed in; an older server sends none
+		out.hasBadges = m.has( "badges" );		// and his badges when he holds any; absent says nothing
+		out.badges = m.getString( "badges" );
+	}
 	if (out.presence == "room")
 	{
 		out.game = m.getInt( "game" );
@@ -195,9 +202,11 @@ void OnlineSession::noteFriendRow( const OnlineFriendRow &row )
 		}
 		return;
 	}
+	if (row.hasBadges)
+		noteBadges( row.nick, row.badges );		// the friends list and his card draw them from the card
 	if (had && before.status == row.status && before.dir == row.dir && before.presence == row.presence
 		&& before.game == row.game && before.name == row.name && before.joinable == row.joinable
-		&& before.locked == row.locked && before.nick == row.nick)
+		&& before.locked == row.locked && before.nick == row.nick && before.plat == row.plat)
 		return;
 	friendRows[row.id] = row;
 	++friendsSerial;
@@ -250,9 +259,11 @@ Bool OnlineSession::friendLine( const OnlineMessage &m )
 	if (t == "error")
 	{
 		const std::string what = m.getString( "for" );
-		if (!isFriendRequest( what ))
-			return FALSE;
 		const std::string code = m.getString( "code", "unknown" );
+		// a co-op mission not reached yet is said on the corner too, whatever asked (game.host, game.join)
+		const Bool friendRequest = isFriendRequest( what );
+		if (!friendRequest && code != "locked_mission")
+			return FALSE;
 		DEBUG_LOG(("ONLINE FRIEND refused %s: %s\n", what.c_str(), code.c_str()));
 		if (code == "unknown")
 			friendsOn = FALSE;		// a server that does not know them after all: as one that never said friends:1
@@ -260,7 +271,7 @@ Bool OnlineSession::friendLine( const OnlineMessage &m )
 		friendErrorCode = code;
 		friendErrorLastFor = what;
 		++friendErrorSerial;
-		return TRUE;
+		return friendRequest;		// a refused game.host or game.join goes on to the screen that asked
 	}
 	if (t != "friends" && t != "friend" && t != "friend.request" && t != "invite" && t != "invite.gone")
 		return FALSE;
@@ -422,6 +433,7 @@ UnsignedInt OnlineGetFriends( std::vector<OnlineFriend> &out )
 		f.roomName = UnicodeString( MultiByteToWideCharSingleLine( r.name.c_str() ).c_str() );
 		f.joinable = r.joinable;
 		f.locked = r.locked;
+		f.platform = r.plat.size() == 1 ? NetPlatformValid( r.plat[0] ) : 0;
 		out.push_back( f );
 	}
 	return s.friendsSerial;
@@ -523,6 +535,17 @@ void OnlineInviteFriend( Int to )
 		return;		// outside a room only a server with Team vs AI takes it: into our party
 	s.sendFriend( m );
 	DEBUG_LOG(("ONLINE INVITE to=%d game=%lld\n", to, s.gameId));
+}
+
+void OnlineInviteCoopMate( void )
+{
+	OnlineSession &s = OnlineSession::get();
+	if (!s.gameId)
+		return;
+	OnlineMessage m;
+	m.setString( "t", "invite" ).setBool( "mate", true ).setInt( "game", s.gameId );
+	s.sendFriend( m );
+	DEBUG_LOG(("ONLINE INVITE coop mate game=%lld\n", s.gameId));
 }
 
 UnsignedInt OnlinePeekFriendError( AsciiString &forWhat )

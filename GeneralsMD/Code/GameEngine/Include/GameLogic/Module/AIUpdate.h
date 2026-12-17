@@ -107,7 +107,8 @@ enum GuardTargetType
 enum TunnelTripEnd
 {
 	TUNNEL_TRIP_MOVE = 0,					// a move order: walk there
-	TUNNEL_TRIP_ATTACK_MOVE = 1		// a computer's attack: fight whatever is on the way
+	TUNNEL_TRIP_ATTACK_MOVE = 1,	// a computer's attack: fight whatever is on the way
+	TUNNEL_TRIP_ENTER = 2					// an enter order: go into the building or transport the trip was for
 };
 
 #ifdef DEFINE_LOCOMOTORSET_NAMES
@@ -517,6 +518,8 @@ public:
 		 needs: the width itself is measured off the map where the unit is, never stored. */
 	Bool hasLaneFraction(void) const {return m_laneFractionValid;}
 	Real getLaneFraction(void) const {return m_laneFraction;}
+	Int getCrowdLaneIdx(void) const {return m_crowdLaneIdx;}
+	Int getCrowdLaneOf(void) const {return m_crowdLaneOf;}
 
 	/** Told by the group that issued the order where this member sat across the group, as a
 			fraction of the group's own width.  It has to come from outside: every member is handed
@@ -637,6 +640,10 @@ public:
 	//that unit to stop. In this case, instead of the unit autoacquiring another unit, and preventing him from stealthing,
 	//we will instead delay the autoacquire until later to give him enough time to stealth properly.
 	void setNextMoodCheckTime( UnsignedInt frame );
+
+	/// An AI a disable halted is running again: its first look round lands at a spot of its own inside
+	/// one mood check, so a base whose power comes back does not search with every defence on one frame.
+	void spreadMoodCheckAfterDisable( void );
 
 	///< States should call this with calledByAI set true to prevent them from checking every frame
 	///< States that are doing idle checks should call with calledDuringIdle set true so that they check their
@@ -790,7 +797,11 @@ public:
 
 	/** Down `entrance`, out of the mouth nearest `goal`, and on to `goal` the way `end` says.  FALSE,
 			and nothing ordered, for a unit that cannot go into a tunnel. */
-	Bool takeTunnelTrip( Object *entrance, const Coord3D *goal, TunnelTripEnd end, CommandSourceType cmdSource );
+	Bool takeTunnelTrip( Object *entrance, const Coord3D *goal, TunnelTripEnd end, CommandSourceType cmdSource, ObjectID target = INVALID_ID );
+	/** Already on a trip: the goal changes and the trip stays.  Calling the order on a unit that is
+			held would end the trip and leave it at the mouth.  A computer's order leaves a reinforcement
+			tag; anyone else's clears it, as aiDoCommand would. */
+	void redirectTunnelTrip( const Coord3D *goal, TunnelTripEnd end, CommandSourceType cmdSource, ObjectID target = INVALID_ID );
 	Bool hasTunnelTrip() const { return m_hasTunnelTrip; }	///< on its way through the tunnel network to a move order's goal
 	void endTunnelTrip();	///< what the trip was for is gone: forget it, unless the unit is already underground
 	const Coord3D *getTunnelTripGoal() const { return &m_tunnelTripGoal; }	///< where the trip ends, once out of the far mouth
@@ -977,6 +988,7 @@ private:
 			to have been handed a lane by a group order. */
 	Int					m_noProgress;								///< consecutive frames wanting to move, not moving, not turning either.
 	Int					m_headOnFrames;							///< consecutive frames held up by somebody driving straight at us.
+	Int					m_heldFrames;								///< consecutive frames a flow route has held at a standstill by a hull in the way, turning or not.
 	Bool				m_headOnSeen;								///< a collision this frame was with somebody driving straight at us.
 	Coord2D			m_sideStep;									///< a soldier's way out of the vehicles he touched since the last move, summed.
 	Bool				m_sideStepSeen;							///< and whether he touched any.
@@ -1022,6 +1034,8 @@ private:
 	Coord3D			m_tunnelTripGoal;						///< Where a move order sent us before a tunnel shortened the way there.
 	Bool				m_hasTunnelTrip;						///< True from the order to enter a tunnel until the walk from the exit to m_tunnelTripGoal is ordered.
 	TunnelTripEnd	m_tunnelTripEnd;					///< How the last leg from the far mouth to m_tunnelTripGoal is walked.
+	ObjectID		m_tunnelTripTarget;					///< What a TUNNEL_TRIP_ENTER goes into once out of the far mouth.
+	ObjectID		m_tunnelTripEntrance;				///< The near mouth while a fighting trip attack-moves to it; the enter is ordered once it is idle there.
 	Bool				m_isSeekingGarrison;				///< True from the auto garrison key until the unit is inside, is out of seats or is given another order.
 	Coord3D			m_garrisonSearchCenter;			///< Where the unit stood when the key was pressed; the area it searches is around this.
 	std::vector<ObjectID>	m_garrisonSearchTried;	///< The buildings this search has walked to, each only once, which is what ends it.

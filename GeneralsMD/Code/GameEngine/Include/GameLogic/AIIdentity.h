@@ -36,7 +36,6 @@ enum AIGeneral
 	AIGENERAL_GLA_TOXIN,
 	AIGENERAL_GLA_DEMOLITION,
 	AIGENERAL_GLA_STEALTH,
-	AIGENERAL_TURKIYE,
 	AIGENERAL_COUNT
 };
 
@@ -44,7 +43,7 @@ enum AIGeneral
 	*
 	* Every hook's default leaves the shared decision as it is, to the bit, so a general with no moves plays the
 	* shared AI exactly.  A side group overrides them in its own file (AIIdentityUSA.cpp, AIIdentityChina.cpp,
-	* AIIdentityGLA.cpp, AIIdentityTurkiye.cpp), whose class AIPlayer and AISkirmishPlayer name as a friend, so it
+	* AIIdentityGLA.cpp), whose class AIPlayer and AISkirmishPlayer name as a friend, so it
 	* may read and order through their members without touching their files.  The hooks run only while
 	* AIPlayer::identityOn() holds: a seat with -aiknobsoff ... identity (skirmish only, never a network game) calls
 	* none of them, onStart included, so it draws nothing from the logic stream either.
@@ -98,6 +97,9 @@ public:
 	/// Return another to put it first: one the seat cannot afford yet stops the walk there and saves the points, as
 	/// the shared buyer does for its own list.  Asked once per place per walk, so keep it pure
 	virtual ScienceType sciencePick( ScienceType shared ) const { return shared; }
+	/// TRUE when a move of this general reads the Turtle's chokes (AIPlayer::turtleChokes), so their fields are
+	/// worth flooding ahead (AIPlayer::floodStartsAhead).  Keep it pure
+	virtual Bool asksChokes( void ) const { return FALSE; }
 	/// attack road: the score of a lane a wave weighs, lower taken first (chooseApproachLabel: the known firepower
 	/// along it, never negative for a road that exists; sneakyLane: 0 for the side road its turn takes, 1 for the
 	/// other).  Keep it pure and never negative
@@ -126,6 +128,5 @@ protected:
 AIIdentity *createUSAIdentity( AIPlayer *ai, AIGeneral general );
 AIIdentity *createChinaIdentity( AIPlayer *ai, AIGeneral general );
 AIIdentity *createGLAIdentity( AIPlayer *ai, AIGeneral general );
-AIIdentity *createTurkiyeIdentity( AIPlayer *ai, AIGeneral general );
 
 #endif

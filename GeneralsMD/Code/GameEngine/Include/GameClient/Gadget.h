@@ -388,6 +388,8 @@ typedef struct _ListboxData
 	// pixels - a few thousand chat lines or replays - used to wrap these to a negative number and
 	// the scrollbar jumped to the wrong end of the list.
 	Int					displayPos;				// Position of current display entry in pixels
+	Int					minRowHeight;			// the least height of a row in pixels, 0 for none: the phone UI's
+																// list row (TouchUI.h); set by gogoGadgetListBox, not the template
 
 } ListboxData;
 
@@ -439,9 +441,10 @@ typedef struct _PushButtonData
 	UnsignedByte drawClock;	///< We only want to draw the clock if, well, we want to
 	Int  percentClock;			///< The percentage of the clock we want to draw
 	Color colorClock;				///< The color to display the clock at
+	Int clockSeconds;				///< seconds the clock still has to run, drawn in the bottom left corner; -1 for none
 	Bool drawBorder;				///< We only want to draw the border if we want to
 	Color colorBorder;			///< The color for the border around the button
-	Int drawCount;					///< when > 0, a small number badge drawn in the bottom right corner
+	Int drawCount;					///< when not 0, a small number badge drawn in the bottom right corner; below 0 it reads "+N"
 	Bool drawRepeat;				///< a spinning repeat mark in the top right corner: the unit is built on repeat
 	void *userData;					///< random additional data we can set
 	const Image *overlayImage; ///< An overlay image (like a veterancy symbol)

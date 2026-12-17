@@ -24,6 +24,7 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
 
 #include "GameClient/UIStyle.h"
+#include "GameClient/TouchUI.h"
 #include "Common/GlobalData.h"
 #include "Common/NameKeyGenerator.h"
 #include "Common/PlayerTemplate.h"
@@ -812,7 +813,8 @@ const Image *factionPortrait( const PlayerTemplate *army )
 	if( army == NULL )
 		return NULL;
 	const AsciiString side = army->getSide();
-	if( side == "America" || side == "China" || side == "GLA" || side == "Turkiye" )
+	if( ( TheGlobalData == NULL || !TheGlobalData->m_disableAIContent )
+		&& ( side == "America" || side == "China" || side == "GLA" ) )
 	{
 		AsciiString name;
 		name.format( "FactionPortrait%s", side.str() );
@@ -848,10 +850,9 @@ void coverImage( const Image *image, Int x, Int y, Int width, Int height, const 
 		TheDisplay->setClipRegion( &box );
 		TheDisplay->drawImage( image, left, top, left + drawnWidth, top + drawnHeight );
 	}
-	if( within )
-		TheDisplay->setClipRegion( const_cast<IRegion2D *>( within ) );
-	else
-		TheDisplay->enableClipping( FALSE );
+	// off again whatever was asked: a clip left on outlives the window that drew it, and the touch HUD,
+	// drawn outside every window, then lost its keys to the Tab screen's last portrait box
+	TheDisplay->enableClipping( FALSE );
 }
 
 /// the languages that write a decimal comma; every one the game has but English
@@ -956,13 +957,16 @@ const Image *pingImage( Int ms )
 	return TheMappedImageCollection->findImageByName( ms < good ? "Ping03" : ( ms < bad ? "Ping02" : "Ping01" ) );
 }
 
+static DisplayString *cachedText( GameFont *font, const UnicodeString &text );
+
 /// a nick's badge icons in the site's order, from ReforgedBadges.ini; how many went into out
-static Int badgeImages( const AsciiString &nick, const Image *out[ 3 ] )
+static Int badgeImages( const OnlineBadges &b, const Image *out[ 4 ] )
 {
-	const OnlineBadges b = OnlineBadgesOf( nick );
 	Int n = 0;
 	if( b.count() == 0 || TheMappedImageCollection == NULL )
 		return 0;
+	if( b.admin && ( out[ n ] = TheMappedImageCollection->findImageByName( "ReforgedBadgeAdmin" ) ) != NULL )
+		n++;
 	if( b.supporter > 0 )
 	{
 		AsciiString name;
@@ -977,24 +981,155 @@ static Int badgeImages( const AsciiString &nick, const Image *out[ 3 ] )
 	return n;
 }
 
+static Int adminPillMetrics( Int size, DisplayString **labelOut, Int *textWOut, Int *textHOut, Int *pillHOut )
+{
+	GameFont *font = menuFont( MENU_TEXT_HINT, TRUE );
+	DisplayString *label = font != NULL && TheDisplayStringManager != NULL ? cachedText( font, UnicodeString( u"ADMIN" ) ) : NULL;
+	Int tw = 0, th = 0;
+	if( label != NULL )
+		label->getSize( &tw, &th );
+	const Int pad = max( 4, size / 3 );
+	const Int pillW = tw > 0 ? tw + pad * 2 : max( size * 2, 24 );
+	const Int pillH = max( size, th + 2 );
+	if( labelOut )
+		*labelOut = label;
+	if( textWOut )
+		*textWOut = tw;
+	if( textHOut )
+		*textHOut = th;
+	if( pillHOut )
+		*pillHOut = pillH;
+	return pillW;
+}
+
+Bool isAdminNick( const AsciiString &nick )
+{
+	return OnlineBadgesOf( nick ).admin;
+}
+
 Int badgesWidth( const AsciiString &nick, Int size, Int most )
 {
-	const Image *icons[ 3 ];
-	const Int n = min( most, badgeImages( nick, icons ) );
-	return n > 0 ? n * size + ( n - 1 ) * ( size / 5 ) : 0;
+	const OnlineBadges b = OnlineBadgesOf( nick );
+	const Image *icons[ 4 ];
+	const Int n = min( most, badgeImages( b, icons ) );
+	const Int iconsW = n > 0 ? n * size + ( n - 1 ) * ( size / 5 ) : 0;
+	if( !b.admin )
+		return iconsW;
+	const Int pillW = adminPillMetrics( size, NULL, NULL, NULL, NULL );
+	const Int gap = n > 0 ? max( 3, size / 4 ) : 0;
+	return pillW + gap + iconsW;
 }
 
 Int drawBadges( const AsciiString &nick, Int x, Int middle, Int size, Int most )
 {
-	const Image *icons[ 3 ];
-	const Int n = min( most, badgeImages( nick, icons ) );
+	const OnlineBadges b = OnlineBadgesOf( nick );
+	const Image *icons[ 4 ];
+	const Int n = min( most, badgeImages( b, icons ) );
+	Int cursor = x;
+	if( b.admin )
+	{
+		DisplayString *label = NULL;
+		Int tw = 0, th = 0, pillH = 0;
+		const Int pillW = adminPillMetrics( size, &label, &tw, &th, &pillH );
+		const Int py = middle - pillH / 2;
+		TheDisplay->drawFillRect( cursor, py, pillW, pillH, GameMakeColor( 118, 20, 18, 245 ) );
+		TheDisplay->drawOpenRect( cursor, py, pillW, pillH, 1.0f, GameMakeColor( 242, 194, 48, 255 ) );
+		if( label != NULL )
+			label->draw( cursor + ( pillW - tw ) / 2, middle - th / 2, GameMakeColor( 255, 224, 112, 255 ), GameMakeColor( 0, 0, 0, 200 ) );
+		cursor += pillW;
+		if( n > 0 )
+			cursor += max( 3, size / 4 );
+	}
 	const Int top = middle - size / 2;
 	for( Int i = 0; i < n; i++ )
 	{
-		const Int left = x + i * ( size + size / 5 );
+		const Int left = cursor + i * ( size + size / 5 );
 		TheDisplay->drawImage( icons[ i ], left, top, left + size, top + size );
 	}
-	return n > 0 ? n * size + ( n - 1 ) * ( size / 5 ) : 0;
+	const Int iconsW = n > 0 ? n * size + ( n - 1 ) * ( size / 5 ) : 0;
+	return ( cursor - x ) + iconsW;
+}
+
+/// a platform letter's mark from ReforgedPlatforms.ini, NULL for none
+static const Image *platformImage( char platform )
+{
+	if( TheMappedImageCollection == NULL )
+		return NULL;
+	switch( platform )
+	{
+		case 'w': return TheMappedImageCollection->findImageByName( "ReforgedPlatformWindows" );
+		case 'l': return TheMappedImageCollection->findImageByName( "ReforgedPlatformLinux" );
+		case 'm': return TheMappedImageCollection->findImageByName( "ReforgedPlatformMac" );
+		case 'a': return TheMappedImageCollection->findImageByName( "ReforgedPlatformAndroid" );
+	}
+	return NULL;
+}
+
+/// under this a mark minified from its 64 px cell blurs to a smudge: every mark is drawn at least this big
+static const Int PLATFORM_MIN_SIZE = 12;
+/// under this the Windows mark's four panes are filled rectangles on whole pixels, not the minified picture,
+/// which at 720p's lobby size merged its two columns into two bars
+static const Int PLATFORM_CRISP_SIZE = 24;
+static const Color PLATFORM_OUTLINE = GameMakeColor( 0, 0, 0, 170 );
+
+static Int platformSize( Int size )
+{
+	return size > 0 ? max( size, PLATFORM_MIN_SIZE ) : 0;
+}
+
+Int platformRoom( char platform, Int size )
+{
+	size = platformSize( size );
+	return platformImage( platform ) != NULL && size > 0 ? size + max( 2, size / 3 ) : 0;
+}
+
+/// the Windows mark's 2x2 panes snapped to whole pixels, each on a one-pixel dark edge like the picture's
+static void drawWindowsPanes( Int x, Int top, Int size, Color color )
+{
+	const Int gap = max( 1, size / 8 );
+	const Int pane = ( size - 2 - gap ) / 2;
+	const Int left = x + ( size - 2 * pane - gap ) / 2;
+	const Int upper = top + ( size - 2 * pane - gap ) / 2;
+	for( Int column = 0; column < 2; column++ )
+		for( Int row = 0; row < 2; row++ )
+		{
+			const Int paneX = left + column * ( pane + gap );
+			const Int paneY = upper + row * ( pane + gap );
+			TheDisplay->drawFillRect( paneX - 1, paneY - 1, pane + 2, pane + 2, PLATFORM_OUTLINE );
+		}
+	for( Int column = 0; column < 2; column++ )
+		for( Int row = 0; row < 2; row++ )
+			TheDisplay->drawFillRect( left + column * ( pane + gap ), upper + row * ( pane + gap ), pane, pane, color );
+}
+
+Int drawPlatform( char platform, Int x, Int middle, Int size, Color color )
+{
+	size = platformSize( size );
+	const Image *mark = size > 0 ? platformImage( platform ) : NULL;
+	if( mark == NULL )
+		return 0;
+	const Int top = middle - size / 2;
+	if( platform == 'w' && size < PLATFORM_CRISP_SIZE )
+		drawWindowsPanes( x, top, size, color );
+	else
+		TheDisplay->drawImage( mark, x, top, x + size, top + size, color );
+	return platformRoom( platform, size );
+}
+
+UnicodeString platformSpaces( char platform, Int size, GameFont *font )
+{
+	UnicodeString spaces;
+	const Int room = platformRoom( platform, size );
+	if( room <= 0 || font == NULL )
+		return spaces;
+	DisplayString *space = TheDisplayStringManager->newDisplayString();
+	space->setFont( font );
+	space->setText( UnicodeString( u" " ) );
+	const Int spaceWidth = space->getWidth();
+	TheDisplayStringManager->freeDisplayString( space );
+	for( Int at = 0; spaceWidth > 0 && at < room; at += spaceWidth )
+		spaces.concat( (WideChar)' ' );
+	return spaces;
 }
 
 /// the server's own words, which the site may write in UTF-8 (a city with an umlaut)
@@ -1090,6 +1225,7 @@ static void fill( const IRegion2D &r, Color color );
 static void outline( const IRegion2D &r, Color color );
 static Color black( Int alpha );
 static Int menuPx( Real at1080 );
+static GameFont *keyFont( Int px1080 );
 static void drawCentred( DisplayString *words, GameFont *font, const IRegion2D &box, Color color );
 
 /// a word the strings may not have yet: the key's, else the English
@@ -1131,7 +1267,8 @@ Bool onlinePageShowing( void )
 
 IRegion2D onlinePanel( void )
 {
-	if( s_openTab == ONLINE_TAB_NONE )
+	// the phone's login fills frame A's full panel like every other page
+	if( s_openTab == ONLINE_TAB_NONE && !TouchUI_enabled() )
 		return boardRect( ONLINE_LOGIN_LEFT, ONLINE_LOGIN_TOP, ONLINE_LOGIN_RIGHT, ONLINE_LOGIN_BOTTOM );
 	return boardRect( MENU_PANEL_LEFT, MENU_PANEL_TOP, MENU_PANEL_RIGHT, MENU_PANEL_BOTTOM );
 }
@@ -1374,7 +1511,7 @@ void onlinePageInit( GameWindow *parent, const char *layout, OnlineTab open )
 
 	// the tabs from the content's left edge on the tab row, each its words in capitals plus 28 a side,
 	// 8 apart (header.py); the master only stands them roughly there
-	GameFont *labelFont = menuFont( MENU_TEXT_LABEL + 2, TRUE );
+	GameFont *labelFont = keyFont( MENU_TEXT_LABEL + 2 );
 	const IRegion2D row = boardRect( ONLINE_LEFT, MENU_TABS_TOP, ONLINE_RIGHT, MENU_TABS_BOTTOM );
 	Int x = row.lo.x;
 	for( Int each = 0; each < ONLINE_TAB_COUNT; each++ )
@@ -1442,14 +1579,19 @@ void onlineHeader( const UnicodeString &title, const UnicodeString &subtitle )
 	s_friendsKeyRect.lo.x = s_friendsKeyRect.hi.x = 0;		// stood again by drawServerRow
 	s_friendsKeyRect.lo.y = s_friendsKeyRect.hi.y = 0;
 	const Bool signedOut = s_openTab == ONLINE_TAB_NONE;
+	const Bool touch = TouchUI_enabled();
+	const Bool loginBox = signedOut && !touch;		// the desktop's login dialog; the phone's is the full panel
 	const IRegion2D panel = onlinePanel();
 	glass( panel );
-	frameA( panel );
+	if( touch )
+		frameTouch( panel, 120 );
+	else
+		frameA( panel );
 
 	// every row keeps its offset from the panel's top left, so the login's dialog carries the same head
-	const Int dy = signedOut ? ONLINE_LOGIN_TOP - MENU_PANEL_TOP : 0;
-	const Int panelLeft = signedOut ? ONLINE_LOGIN_LEFT : MENU_PANEL_LEFT;
-	const Int panelRight = signedOut ? ONLINE_LOGIN_RIGHT : MENU_PANEL_RIGHT;
+	const Int dy = loginBox ? ONLINE_LOGIN_TOP - MENU_PANEL_TOP : 0;
+	const Int panelLeft = loginBox ? ONLINE_LOGIN_LEFT : MENU_PANEL_LEFT;
+	const Int panelRight = loginBox ? ONLINE_LOGIN_RIGHT : MENU_PANEL_RIGHT;
 	const IRegion2D row = boardRect( panelLeft + 28, MENU_TITLE_TOP + dy, panelRight - 28, MENU_TITLE_BOTTOM + dy );
 	const Int middle = ( row.lo.y + row.hi.y ) / 2;
 
@@ -1480,10 +1622,14 @@ void onlineHeader( const UnicodeString &title, const UnicodeString &subtitle )
 
 	const IRegion2D rule = boardRect( panelLeft + 2, MENU_HEADER_RULE + dy, panelRight - 2, MENU_HEADER_RULE + dy + 2 );
 	litLine( rule.lo.x, rule.lo.y, rule.hi.x - rule.lo.x, max( 1, rule.hi.y - rule.lo.y ), FRAME );
-	// the foot's faint rule, 90 over the panel's foot, the keys 14 under it
-	const Int footY = ( signedOut ? ONLINE_LOGIN_BOTTOM : MENU_PANEL_BOTTOM ) - ( MENU_PANEL_BOTTOM - MENU_FOOT_RULE );
-	const IRegion2D foot = boardRect( panelLeft + 28, footY, panelRight - 28, footY + 1 );
-	TheDisplay->drawFillRect( foot.lo.x, foot.lo.y, foot.hi.x - foot.lo.x, 1, withAlpha( FRAME, 110 ) );
+	// the foot's faint rule, 90 over the panel's foot, the keys 14 under it; the phone's taller keys
+	// (916-1028) would be crossed by it, so it has none
+	if( !touch )
+	{
+		const Int footY = ( loginBox ? ONLINE_LOGIN_BOTTOM : MENU_PANEL_BOTTOM ) - ( MENU_PANEL_BOTTOM - MENU_FOOT_RULE );
+		const IRegion2D foot = boardRect( panelLeft + 28, footY, panelRight - 28, footY + 1 );
+		TheDisplay->drawFillRect( foot.lo.x, foot.lo.y, foot.hi.x - foot.lo.x, 1, withAlpha( FRAME, 110 ) );
+	}
 
 	if( signedOut )
 	{
@@ -1582,6 +1728,9 @@ static Int menuPx( Real at1080 )
 Int menuTextPixels( Int px1080, Int screenWidth, Int screenHeight )
 {
 	const Int pixels = REAL_TO_INT( px1080 * boardFit( screenWidth, screenHeight ).scale + 0.5f );
+	// the phone's menus: the 13 dp floor of that screen in place of the desktop's
+	if( TouchUI_enabled() )
+		return max( pixels, TouchUI_dpOn( TOUCH_TEXT_SMALL_DP, screenWidth, screenHeight ) );
 	return max( pixels, MENU_TEXT_FLOOR );
 }
 
@@ -1595,6 +1744,16 @@ GameFont *menuFont( Int px1080, Bool bold )
 {
 	const Int em = menuTextPixels( px1080, TheDisplay->getWidth(), TheDisplay->getHeight() );
 	return TheFontLibrary->getFont( AsciiString( "Arial" ), menuFontPoints( em ), bold );
+}
+
+/// a key's or a tab's words, bold: on the phone at least the 16 dp body size, not the 13 dp floor
+static GameFont *keyFont( Int px1080 )
+{
+	if( !TouchUI_enabled() )
+		return menuFont( px1080, TRUE );
+	const Int screenWidth = TheDisplay->getWidth(), screenHeight = TheDisplay->getHeight();
+	const Int em = max( menuTextPixels( px1080, screenWidth, screenHeight ), TouchUI_dpOn( TOUCH_TEXT_BODY_DP, screenWidth, screenHeight ) );
+	return TheFontLibrary->getFont( AsciiString( "Arial" ), menuFontPoints( em ), TRUE );
 }
 
 static Color black( Int alpha )
@@ -1651,7 +1810,12 @@ Bool backdropBlurs( void )
 
 void glass( const IRegion2D &panel, Int alpha )
 {
-	TheDisplay->drawBackdropBlur( panel.lo.x, panel.lo.y, panel.hi.x, panel.hi.y );
+	const Bool blurred = TheDisplay->drawBackdropBlur( panel.lo.x, panel.lo.y, panel.hi.x, panel.hi.y );
+	// No blur (the SDL3 builds, so every phone, and -d3d9): a touch sheet's glass left the shell map
+	// sharp behind it, so it closes two thirds of what it leaves open instead (168 to 225, 216 to
+	// 241).  The desktop's dim stays as it was; a recorded overlay cannot know yet, and keeps its own.
+	if( !blurred && TouchUI_enabled() && !TheDisplay->isRecording() )
+		alpha = 255 - ( 255 - alpha ) / 3;
 	fill( panel, black( alpha ) );
 	// a panel stacked on this one frosts this one, not the world under both
 	TheDisplay->staleBackdrop();
@@ -1749,6 +1913,58 @@ void frameA( const IRegion2D &panel )
 	litLine( x0 + menuPx( 32.0f ), y0 - menuPx( 2.0f ), menuPx( 200.0f ), menuPx( 3.0f ), EDGE_LIT );
 }
 
+void frameTouch( const IRegion2D &panel, Int outsideAlpha )
+{
+	if( outsideAlpha > 0 )
+		dimOutside( panel, outsideAlpha );
+	// litLine's glow reaches two of its passes past the line: the edge stands that far in
+	const Int in = 2 * menuPx( 2.0f );
+	IRegion2D edge;
+	edge.lo.x = panel.lo.x + in;
+	edge.lo.y = panel.lo.y + in;
+	edge.hi.x = panel.hi.x - in;
+	edge.hi.y = panel.hi.y - in;
+	const Int x0 = edge.lo.x, y0 = edge.lo.y, x1 = edge.hi.x, y1 = edge.hi.y;
+	if( x1 - x0 < 4 || y1 - y0 < 4 )
+		return;
+	litEdge( edge, EDGE );
+
+	// the scale, read from the top left corner, pointing into the panel
+	for( Int i = 0; ; i++ )
+	{
+		const Int x = x0 + menuPx( (Real)( FRAME_TICK_STEP * i ) );
+		if( x >= x1 )
+			break;
+		const Int n = menuPx( (Real)frameTickLength( i ) );
+		TheDisplay->drawFillRect( x, y0 + 1, 1, n, tickColor( i ) );
+		TheDisplay->drawFillRect( x, y1 - 1 - n, 1, n, tickColor( i ) );
+	}
+	for( Int i = 0; ; i++ )
+	{
+		const Int y = y0 + menuPx( (Real)( FRAME_TICK_STEP * i ) );
+		if( y >= y1 )
+			break;
+		const Int n = menuPx( (Real)frameTickLength( i ) );
+		TheDisplay->drawFillRect( x0 + 1, y, n, 1, tickColor( i ) );
+		TheDisplay->drawFillRect( x1 - 1 - n, y, n, 1, tickColor( i ) );
+	}
+
+	// the corners' returns: a heavier L on each corner, its arms three returns long
+	const Int arm = min( 3 * menuPx( (Real)FRAME_RETURN ), min( x1 - x0, y1 - y0 ) / 2 );
+	const Int t = max( 2, menuPx( 3.0f ) );
+	litLine( x0, y0, arm, t, EDGE );
+	litLine( x0, y0, t, arm, EDGE );
+	litLine( x1 - arm, y0, arm, t, EDGE );
+	litLine( x1 - t, y0, t, arm, EDGE );
+	litLine( x0, y1 - t, arm, t, EDGE );
+	litLine( x0, y1 - arm, t, arm, EDGE );
+	litLine( x1 - arm, y1 - t, arm, t, EDGE );
+	litLine( x1 - t, y1 - arm, t, arm, EDGE );
+
+	// the one accent, under the top edge over the title
+	litLine( x0 + menuPx( 32.0f ), y0, min( menuPx( 200.0f ), max( 0, x1 - x0 - 2 * menuPx( 32.0f ) ) ), menuPx( 3.0f ), EDGE_LIT );
+}
+
 void menuHeader( DisplayString *title, DisplayString *subtitle )
 {
 	const IRegion2D row = boardRect( MENU_INSET, MENU_TITLE_TOP, MENU_PANEL_RIGHT - 32, MENU_TITLE_BOTTOM );
@@ -1786,7 +2002,33 @@ void menuTab( const IRegion2D &box, DisplayString *label, Bool open, Bool hovere
 	}
 	else
 		outline( box, hovered ? EDGE_LIT : withAlpha( TAB_EDGE, 150 ) );
-	drawCentred( label, menuFont( MENU_TEXT_LABEL + 2, TRUE ), box, words );
+	drawCentred( label, keyFont( MENU_TEXT_LABEL + 2 ), box, words );
+}
+
+static DisplayString *cachedText( GameFont *font, const UnicodeString &text );
+
+/// label itself when it fits widest in font, else a kept string of it shortened by fitText (the
+/// language's abbreviation, then the ellipsis); the window's own text is never changed
+static DisplayString *fittedLabel( DisplayString *label, GameFont *font, Int widest )
+{
+	if( label == NULL || label->getTextLength() == 0 )
+		return label;
+	if( label->getFont() != font )
+		label->setFont( font );
+	Int w, h;
+	label->getSize( &w, &h );
+	if( w <= widest )
+		return label;
+	// ponytail: kept for the run like cachedText, one entry per label, font and width in use
+	typedef std::pair< std::pair< GameFont *, Int >, std::basic_string< WideChar > > Key;
+	static std::map< Key, DisplayString * > s_fitted;
+	const Key key( std::make_pair( font, widest ), std::basic_string< WideChar >( label->getText().str() ) );
+	std::map< Key, DisplayString * >::iterator found = s_fitted.find( key );
+	if( found != s_fitted.end() )
+		return found->second;
+	DisplayString *fitted = cachedText( font, fitText( label->getText(), font, max( 1, widest ) ) );
+	s_fitted[ key ] = fitted;
+	return fitted;
 }
 
 void menuKey( const IRegion2D &box, DisplayString *label, KeyState state, Bool primary )
@@ -1830,7 +2072,9 @@ void menuKey( const IRegion2D &box, DisplayString *label, KeyState state, Bool p
 	}
 	else
 		outline( box, EDGE );
-	drawCentred( label, menuFont( MENU_TEXT_KEY, TRUE ), box, words );
+	// the words inside the key's sides, a side's padding clear of each edge
+	GameFont *font = keyFont( MENU_TEXT_KEY );
+	drawCentred( fittedLabel( label, font, box.hi.x - box.lo.x - 2 * menuPx( 12.0f ) ), font, box, words );
 }
 
 static KeyState keyStateOf( GameWindow *window, WinInstanceData *instData )
@@ -1839,7 +2083,9 @@ static KeyState keyStateOf( GameWindow *window, WinInstanceData *instData )
 		return KEY_DISABLED;
 	if( BitTest( instData->getState(), WIN_STATE_SELECTED ) )
 		return KEY_PRESSED;
-	if( BitTest( instData->getState(), WIN_STATE_HILITED ) )
+	// a finger leaves the pointer where it lifted, so on touch a key is pressed, never hovered: a room's BACK
+	// under the seat sheet's BACK stayed lit after the sheet closed
+	if( BitTest( instData->getState(), WIN_STATE_HILITED ) && !TouchUI_enabled() )
 		return KEY_HOVER;
 	return KEY_NORMAL;
 }
@@ -1874,26 +2120,40 @@ void setMenuKey( GameWindow *button, Bool primary )
 	if( button == NULL )
 		return;
 	button->winSetDrawFunc( primary ? menuPrimaryKeyDraw : menuKeyDraw );
-	button->winSetFont( menuFont( MENU_TEXT_KEY, TRUE ) );
+	button->winSetFont( keyFont( MENU_TEXT_KEY ) );
 }
 
 static void menuCheckBoxDraw( GameWindow *window, WinInstanceData *instData )
 {
 	const IRegion2D r = windowRegion( window );
 	const KeyState state = keyStateOf( window, instData );
-	const Int side = min( r.hi.y - r.lo.y, menuPx( 22.0f ) );
+	// on the phone a finger-readable box, still inside its row
+	const Bool touch = TouchUI_enabled();
+	const Int side = min( r.hi.y - r.lo.y, touch ? max( menuPx( 22.0f ), TouchUI_dp( TOUCH_CHECK_BOX_DP ) ) : menuPx( 22.0f ) );
 	IRegion2D box;
 	box.lo.x = r.lo.x;
 	box.lo.y = ( r.lo.y + r.hi.y - side ) / 2;
 	box.hi.x = box.lo.x + side;
 	box.hi.y = box.lo.y + side;
 	fill( box, black( 170 ) );
-	outline( box, state == KEY_DISABLED ? FRAME : state == KEY_HOVER ? EDGE_LIT : EDGE );
+	const Color edge = state == KEY_DISABLED ? FRAME : state == KEY_HOVER ? EDGE_LIT : EDGE;
+	outline( box, edge );
+	if( touch )
+	{
+		// a second pixel of edge so the bigger box reads at arm's length
+		IRegion2D inner = box;
+		inner.lo.x++;
+		inner.lo.y++;
+		inner.hi.x--;
+		inner.hi.y--;
+		outline( inner, edge );
+	}
 	if( BitTest( instData->getState(), WIN_STATE_SELECTED ) )
 	{
-		// the tick, two strokes, lit green (MUTED when the box cannot be changed)
+		// the tick, two strokes, lit green (MUTED when the box cannot be changed); on the phone as
+		// thick for its box as the desktop's 3 px for 22
 		const Color tick = state == KEY_DISABLED ? MUTED : ACTIVE;
-		const Real width = (Real)max( 2, menuPx( 3.0f ) );
+		const Real width = (Real)( touch ? max( 2, ( side * 3 + 11 ) / 22 ) : max( 2, menuPx( 3.0f ) ) );
 		const Int ax = box.lo.x + side / 5, ay = box.lo.y + side / 2;
 		const Int bx = box.lo.x + side * 2 / 5, by = box.hi.y - side / 4;
 		const Int cx = box.hi.x - side / 5, cy = box.lo.y + side / 4;
@@ -2072,6 +2332,22 @@ void wrapLines( const UnicodeString &text, Int widest, TextMeasure measure, void
 	}
 }
 
+void wrapFitted( const UnicodeString &text, Int widest, Int mostLines, Int language, TextMeasure measure,
+	void *context, std::vector< UnicodeString > &lines )
+{
+	lines.clear();
+	wrapLines( text, widest, measure, context, lines );
+	while( (Int)lines.size() > mostLines )
+	{
+		UnicodeString &last = lines[ lines.size() - 2 ];
+		last.concat( u' ' );
+		last.concat( lines.back() );
+		lines.pop_back();
+	}
+	for( size_t each = 0; each < lines.size(); ++each )
+		lines[ each ] = abbreviate( lines[ each ], UnicodeString::TheEmptyString, widest, language, measure, context );
+}
+
 void boxShell( const IRegion2D &box, DisplayString *title, Bool overMatch )
 {
 	// over a menu the screen steps right back; over a match only frame A's own dim, so the battle reads
@@ -2192,7 +2468,7 @@ void menuTab( const IRegion2D &box, DisplayString *label, Bool open, Bool hovere
 	}
 	// the tab without its words, then the words and the count as one line, centred as menuTab centres
 	menuTab( box, NULL, open, hovered );
-	GameFont *font = menuFont( MENU_TEXT_LABEL + 2, TRUE );
+	GameFont *font = keyFont( MENU_TEXT_LABEL + 2 );
 	if( label->getFont() != font )
 		label->setFont( font );
 	UnicodeString number;

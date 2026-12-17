@@ -433,9 +433,8 @@ Bool ProductionUpdate::queueCreateUnit( const ThingTemplate *unitType, Productio
 	// if we can't create the unit do nothing
 	if( TheBuildAssistant->canMakeUnit( getObject(), unitType ) != CANMAKE_OK )
 		return FALSE;
-	// the factory makes its own side's unit: asked by the AI for an AmericaVehicleChinook, a Turkiye
-	// Supply Center makes a TurkiyeVehicleChinook, and an American one never a Turkish reskin.  A
-	// special power's construction (canMakeUnit's first OK) has no build button to read.
+	// the factory makes its own side's unit, the one its own build button names, never another
+	// side's reskin of it.  A special power's construction (canMakeUnit's first OK) has no build button to read.
 	const ThingTemplate *buttonType = TheBuildAssistant->findBuildButtonTemplate( getObject(), unitType );
 	if( buttonType != NULL )
 		unitType = buttonType;
@@ -489,7 +488,7 @@ Bool ProductionUpdate::queueCreateUnit( const ThingTemplate *unitType, Productio
 	production->m_objectToProduce = unitType;
 	production->m_productionID = productionID;
 	production->m_exitDoor = exitDoor;
-	production->m_reinforcementSquad = isValidHotkeySquadIndex( reinforcementSquad ) ? reinforcementSquad : -1;
+	production->m_reinforcementSquad = isValidSquadTag( reinforcementSquad ) ? reinforcementSquad : -1;
 
 	// tie to the end of the production queue
 	addToProductionQueue( production );

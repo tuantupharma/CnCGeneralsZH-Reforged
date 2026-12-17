@@ -191,6 +191,55 @@ TEST(score_screen_with_no_winner_keeps_the_standing_over_the_fallen)
 	CHECK( !freeForAll );
 }
 
+TEST(score_screen_numbers_a_repeated_name_from_its_second)
+{
+	// six seats, three "Hard AI" among them: the first stays plain, the next read (2) and (3)
+	const char *const given[] = { "Hard AI", "Kaan", "Hard AI", "Easy AI", "Hard AI", "Easy AI" };
+	const std::vector< std::string > names( given, given + 6 );
+	const std::vector< Int > repeat = ScoreScreen_nameRepeats( names );
+	const Int expected[] = { 1, 1, 2, 1, 3, 2 };
+	CHECK_EQ( (Int)repeat.size(), 6 );
+	for( Int each = 0; each < 6; each++ )
+		CHECK_EQ( repeat[ each ], expected[ each ] );
+	CHECK( ScoreScreen_nameRepeats( std::vector< std::string >() ).empty() );
+}
+
+TEST(score_screen_a_general_has_a_short_army_name_and_a_plain_side_none)
+{
+	CHECK_STR( ScoreScreen_armyShortKey( "FactionGLAStealthGeneral" ), "GUI:OnlineCardArmyGlaStealth" );
+	CHECK_STR( ScoreScreen_armyShortKey( "FactionAmericaSuperWeaponGeneral" ), "GUI:OnlineCardArmyUsaSuper" );
+	CHECK_STR( ScoreScreen_armyShortKey( "FactionChinaNukeGeneral" ), "GUI:OnlineCardArmyChinaNuke" );
+	CHECK( ScoreScreen_armyShortKey( "FactionGLA" ) == NULL );
+	CHECK( ScoreScreen_armyShortKey( NULL ) == NULL );
+}
+
+TEST(score_screen_a_phone_figure_stands_centred_under_its_head)
+{
+	// BUILT 88 wide, its right at 1228: a "3" 20 wide stands with its middle under the head's, 1184
+	CHECK_EQ( ScoreScreen_centredRight( 1228, 88, 20 ), 1194 );
+	// a figure as wide as the head, or wider, keeps the head's right edge
+	CHECK_EQ( ScoreScreen_centredRight( 1228, 88, 88 ), 1228 );
+	CHECK_EQ( ScoreScreen_centredRight( 1228, 60, 120 ), 1228 );
+}
+
+TEST(score_screen_a_teamless_tab_sheet_takes_one_column_until_it_is_full)
+{
+	// four 72 dp rows a column on a 1080 phone: a 1v1 and a four-way free for all one column of wide rows,
+	// eight seats two columns of four
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 2, 4 ), 1 );
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 3, 4 ), 1 );
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 4, 4 ), 1 );
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 5, 4 ), 2 );
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 8, 4 ), 2 );
+	// past what two hold, a third column, never more columns than seats
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 9, 4 ), 3 );
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 12, 4 ), 3 );
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 1, 4 ), 1 );
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 0, 4 ), 0 );
+	// a body too short for one row still lays the seats out
+	CHECK_EQ( ScoreScreen_freeForAllColumns( 8, 0 ), 8 );
+}
+
 TEST(score_screen_a_team_still_standing_ranks_over_one_that_fell)
 {
 	// three-way free-for-all, seat 2 won; seat 0 fell last, seat 1 first

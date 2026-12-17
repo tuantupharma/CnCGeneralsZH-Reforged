@@ -31,6 +31,7 @@
 #include "Lib/Clock.h"
 
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/FlowFieldPathfinder.h"
 
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
@@ -42,6 +43,9 @@
 #include "Common/ThingFactory.h"							 
 
 #include "GameClient/Line2D.h"
+#include "GameClient/TerrainRoads.h"
+
+#include "Common/MapObject.h"
 
 #include "GameLogic/AI.h"
 #include "GameLogic/AodDirector.h"
@@ -382,8 +386,13 @@ m_isOptimized(FALSE),
 m_blockedByAlly(FALSE),
 m_cpopRecentStart(NULL),
 m_cpopCountdown(MAX_CPOP),
-m_cpopValid(FALSE)
+m_cpopValid(FALSE),
+m_isFlowFieldPath(FALSE),
+m_flowGoalLayer(LAYER_GROUND),
+m_flowLocoClass(0)
 {
+	m_flowAnchorGoal.x = 0;
+	m_flowAnchorGoal.y = 0;
 	m_cpopIn.zero();
 	m_cpopOut.distAlongPath=0;
 	m_cpopOut.layer = LAYER_GROUND;
@@ -420,7 +429,8 @@ void Path::xfer( Xfer *xfer )
 	// 2: the cached point on the path
 	// 3: each node's direction and distance to its next optimized node, as cached.  A node moved
 	//    after its link was set keeps the old values, and computePointOnPath reads them.
-  XferVersion currentVersion = 3;
+	// 4: flow field path metadata (anchor goal cell, goal layer, loco class)
+  XferVersion currentVersion = 4;
   XferVersion version = currentVersion;
   xfer->xferVersion( &version, currentVersion );
 
@@ -537,6 +547,22 @@ void Path::xfer( Xfer *xfer )
 				}
 			}
 		}
+	}
+	if (version >= 4)
+	{
+		xfer->xferBool(&m_isFlowFieldPath);
+		xfer->xferInt(&m_flowAnchorGoal.x);
+		xfer->xferInt(&m_flowAnchorGoal.y);
+		xfer->xferUser(&m_flowGoalLayer, sizeof(m_flowGoalLayer));
+		xfer->xferUnsignedByte(&m_flowLocoClass);
+	}
+	else if (xfer->getXferMode() == XFER_LOAD)
+	{
+		m_isFlowFieldPath = FALSE;
+		m_flowAnchorGoal.x = 0;
+		m_flowAnchorGoal.y = 0;
+		m_flowGoalLayer = LAYER_GROUND;
+		m_flowLocoClass = 0;
 	}
 
 
@@ -1077,6 +1103,50 @@ void Path::computePointOnPath(
 	{
 		m_cpopValid = false;
 		return;
+	}
+	if (m_isFlowFieldPath && m_pathTail != NULL && TheAI && TheAI->pathfinder())
+	{
+		if (m_cpopValid && m_cpopCountdown > 0 && m_cpopOut.distAlongPath > PATHFIND_CELL_SIZE_F * 3.0f)
+		{
+			const Real dx = pos.x - m_cpopIn.x;
+			const Real dy = pos.y - m_cpopIn.y;
+			const Real dSq = dx * dx + dy * dy;
+			const Real kFlowReuseDist = PATHFIND_CELL_SIZE_F * 0.6f;
+			if (dSq < kFlowReuseDist * kFlowReuseDist)
+			{
+				out = m_cpopOut;
+				out.distAlongPath -= sqrtf(dSq);
+				if (out.distAlongPath < 0.0f)
+					out.distAlongPath = 0.0f;
+				--m_cpopCountdown;
+				return;
+			}
+		}
+		const PathfindLayerEnum unitLayer = obj ? obj->getLayer() : m_path->getLayer();
+		Bool deferred = FALSE;
+		if (TheAI->pathfinder()->sampleFlowField(
+			obj,
+			pos,
+			unitLayer,
+			*m_pathTail->getPosition(),
+			m_flowAnchorGoal,
+			m_flowGoalLayer,
+			m_flowLocoClass,
+			out,
+			&deferred))
+		{
+			m_cpopIn = pos;
+			m_cpopOut = out;
+			m_cpopValid = TRUE;
+			m_cpopCountdown = 3;
+			return;
+		}
+		// its field is built on a later frame: keep driving at the last point the field gave
+		if (deferred && m_cpopValid)
+		{
+			out = m_cpopOut;
+			return;
+		}
 	}
 	out.layer = m_path->getLayer();
 
@@ -1653,6 +1723,20 @@ void PathfindCellInfo::releaseCellInfos(void)
 	s_firstFree = NULL;
 }
 
+/* A hint that a cache line is about to be read, as PM_PREFETCH in PartitionManager.cpp.  It decides
+	 nothing, so no claim and no search can depend on it. */
+#if defined(__GNUC__) || defined(__clang__)
+	#define PF_PREFETCH(addr) __builtin_prefetch(addr)
+#elif defined(_M_X64) || defined(_M_IX86)
+	#include <xmmintrin.h>
+	#define PF_PREFETCH(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
+#elif defined(_M_ARM64)
+	#include <intrin.h>
+	#define PF_PREFETCH(addr) __prefetch(addr)
+#else
+	#define PF_PREFETCH(addr) ((void)0)
+#endif
+
 /**
  * Gets a pathfindcellinfo.
  */
@@ -1662,6 +1746,12 @@ PathfindCellInfo *PathfindCellInfo::getACellInfo(PathfindCell *cell,const ICoord
 	if (s_firstFree) {
 		DEBUG_ASSERTCRASH(s_firstFree->m_isFree, ("Should be freed."));
 		s_firstFree = s_firstFree->m_pathParent;
+		/* The free list's next link lives in the info it names, scattered by the order searches
+			 released them, so every allocation waited on a miss to read it: 3.6% of a 32-player
+			 match's logic on this one line (GitHub #272). Asked for now, the next one is in by the
+			 next allocation. The list and its order are untouched. */
+		if (s_firstFree)
+			PF_PREFETCH(s_firstFree);
 		info->m_isFree = false;  // Just allocated it.
 		info->m_cell = cell;
 		info->m_pos = pos;
@@ -1751,6 +1841,7 @@ void PathfindCell::reset( )
 	clearZone();
 	m_aircraftGoal = false;
 	m_pinched = false;
+	m_road = false;
 	m_obstacleID = INVALID_ID;
 	m_blockedByAlly = false;
 	m_obstacleIsFence = false;
@@ -2332,22 +2423,18 @@ Int PathfindCell::releaseOpenList( PathfindCell *list )
 	openBucketReset();
 	theOpenListTail = NULL;
 	Int count = 0;
-	while (list) {
+	PathfindCellInfo *curInfo = list ? list->m_info : NULL;
+	while (curInfo) {
 		count++;
-		DEBUG_ASSERTCRASH(list->m_info, ("Has to have info."));
-		DEBUG_ASSERTCRASH(list->m_info->m_closed==FALSE && list->m_info->m_open==TRUE, ("Serious error - Invalid flags. jba"));
-		PathfindCell *cur = list;
-		PathfindCellInfo *curInfo = list->m_info;
-		if (curInfo->m_nextOpen) {
-			list = curInfo->m_nextOpen->m_cell;
-		}	else {
-			list = NULL;
-		}
-		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
+		DEBUG_ASSERTCRASH(curInfo->m_closed==FALSE && curInfo->m_open==TRUE, ("Serious error - Invalid flags. jba"));
+		PathfindCellInfo *nextInfo = curInfo->m_nextOpen;
+		PathfindCell *cur = curInfo->m_cell;
+		DEBUG_ASSERTCRASH(cur->m_info == curInfo, ("Bad backpointer in PathfindCellInfo"));
 		curInfo->m_nextOpen = NULL;
 		curInfo->m_prevOpen = NULL;
 		curInfo->m_open = FALSE;
 		cur->releaseInfo();
+		curInfo = nextInfo;
 	}
 	return count;
 }
@@ -2355,23 +2442,23 @@ Int PathfindCell::releaseOpenList( PathfindCell *list )
 /// remove all cells from "closed" list
 Int PathfindCell::releaseClosedList( PathfindCell *list )
 {
+	/* Both lists are walked info to info. Going through each info's cell to reach the next info put
+		 the cell, a miss of its own in a 16 MB map late in a large match, on the chain every step
+		 waited for; off the chain, the cell's read overlaps the next info's. Same cells, same order,
+		 same free list: GitHub #272 measured this walk at 4.5% of a 32-player match's logic. */
 	Int count = 0;
-	while (list) {
+	PathfindCellInfo *curInfo = list ? list->m_info : NULL;
+	while (curInfo) {
 		count++;
-		DEBUG_ASSERTCRASH(list->m_info, ("Has to have info."));
-		DEBUG_ASSERTCRASH(list->m_info->m_closed==TRUE && list->m_info->m_open==FALSE, ("Serious error - Invalid flags. jba"));
-		PathfindCell *cur = list;
-		PathfindCellInfo *curInfo = list->m_info;
-		if (curInfo->m_nextOpen) {
-			list = curInfo->m_nextOpen->m_cell;
-		}	else {
-			list = NULL;
-		}
-		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
+		DEBUG_ASSERTCRASH(curInfo->m_closed==TRUE && curInfo->m_open==FALSE, ("Serious error - Invalid flags. jba"));
+		PathfindCellInfo *nextInfo = curInfo->m_nextOpen;
+		PathfindCell *cur = curInfo->m_cell;
+		DEBUG_ASSERTCRASH(cur->m_info == curInfo, ("Bad backpointer in PathfindCellInfo"));
 		curInfo->m_nextOpen = NULL;
 		curInfo->m_prevOpen = NULL;
 		curInfo->m_closed = FALSE;
 		cur->releaseInfo();
+		curInfo = nextInfo;
 	}
 	return count;
 }
@@ -2482,6 +2569,30 @@ Int thePathTurnChassis = 0;						///< cost of one radian for the unit being path
 Real thePathStartDirX = 0.0f;					///< which way it is pointing right now, as a unit vector
 Real thePathStartDirY = 0.0f;
 Bool thePathStartDirValid = FALSE;
+
+/* Ground vehicles prefer a road. Set for a search that has a hull, and again by the hierarchical
+	 pre-search when that search asked for it. A search with no object leaves it clear, so a vehicle
+	 search cannot leak into the next one. Infantry and aircraft never set it. */
+Bool thePathPrefersRoads = FALSE;
+
+static Bool objectPrefersRoads(const Object *obj)
+{
+	if (obj == NULL || obj->isKindOf(KINDOF_AIRCRAFT))
+		return FALSE;
+	const AIUpdateInterface *ai = obj->getAIUpdateInterface();
+	const Locomotor *loco = ai ? ai->getCurLocomotor() : NULL;
+	return loco != NULL && loco->isGroundDrive();
+}
+
+/* A road cell costs two thirds of the open-ground step, the same 1.5 times the unit drives once
+	 it is on the road. Turns stay at full price. Never zero, so a road cell is still a step. */
+static Int roadAdjustedStep(Int step, const PathfindCell *dest)
+{
+	if (!thePathPrefersRoads || dest == NULL || !dest->isRoad() || step <= 0)
+		return step;
+	const Int scaled = (step * 2) / 3;
+	return scaled < 1 ? 1 : scaled;
+}
 const Real COST_TO_DISTANCE_FACTOR = 1.0f/10.0f;
 const Real COST_TO_DISTANCE_FACTOR_SQR = COST_TO_DISTANCE_FACTOR*COST_TO_DISTANCE_FACTOR;
 
@@ -2560,13 +2671,17 @@ UnsignedInt PathfindCell::costSoFar( PathfindCell *parent )
 	prevDir.y = parent->getYIndex() - m_info->m_pos.y;
 
 	// diagonal moves cost a bit more than orthogonal ones
+	Int step;
 	if (prevDir.x == 0 || prevDir.y == 0)
-		cost = parent->getCostSoFar() + COST_ORTHOGONAL;
+		step = COST_ORTHOGONAL;
 	else
-		cost = parent->getCostSoFar() + COST_DIAGONAL;
+		step = COST_DIAGONAL;
 	if (getPinched()) {
-		cost += 1*COST_DIAGONAL;
+		step += COST_DIAGONAL;
 	}
+	// a road is two thirds for a ground vehicle; the turn below stays at full price
+	step = roadAdjustedStep(step, this);
+	cost = parent->getCostSoFar() + step;
 
 #if 1
 	// Increase cost of turns.
@@ -4901,12 +5016,15 @@ void PathfindLayer::classifyWallMapCell( Int i, Int j , PathfindCell *cell, Obje
 //----------------------- Pathfinder ---------------------------------------
 
 Pathfinder::Pathfinder( void ) :m_map(NULL),
+	m_roadBlockCount(NULL), m_roadBlockCols(0), m_roadBlockRows(0),
 	m_clearance(NULL), m_clearanceDirty(true), m_clearanceFrame(0),
 	m_traffic(NULL), m_trafficCells(NULL), m_numTrafficCells(0), m_trafficDecayFrame(0),
 	m_claims(NULL), m_claimTouch(NULL),
 	m_flowCosts(false), m_flowSpeed(0), m_flowNow(0), m_flowNowBucket(0),
-	m_queueOwnerID(INVALID_ID), m_infoCellsFromSave(FALSE), m_cellGroundFromSave(FALSE), m_unitMapFromSave(FALSE)
+	m_queueOwnerID(INVALID_ID), m_infoCellsFromSave(FALSE), m_cellGroundFromSave(FALSE), m_unitMapFromSave(FALSE),
+	m_flowField(NULL)
 {
+	m_flowField = new FlowFieldEngine();
 	debugPath = NULL;
 	m_search.owner = INVALID_ID;
 	m_search.done = FALSE;
@@ -4920,8 +5038,11 @@ Pathfinder::Pathfinder( void ) :m_map(NULL),
 
 Pathfinder::~Pathfinder( void )
 {
+	delete m_flowField;
+	m_flowField = NULL;
 	PathfindCellInfo::releaseCellInfos();
 	freeFlowMaps();
+	freeRoadBlocks();
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -5095,6 +5216,185 @@ void Pathfinder::freeFlowMaps( void )
 	m_numTrafficCells = 0;
 }
 
+void Pathfinder::freeRoadBlocks( void )
+{
+	if (m_roadBlockCount) {
+		delete [] m_roadBlockCount;
+		m_roadBlockCount = NULL;
+	}
+	m_roadBlockCols = 0;
+	m_roadBlockRows = 0;
+}
+
+Int Pathfinder::roadCellsInBlock( Int cellX, Int cellY ) const
+{
+	if (m_roadBlockCount == NULL || cellX < 0 || cellY < 0)
+		return 0;
+	const Int bx = cellX / PathfindZoneManager::ZONE_BLOCK_SIZE;
+	const Int by = cellY / PathfindZoneManager::ZONE_BLOCK_SIZE;
+	if (bx >= m_roadBlockCols || by >= m_roadBlockRows)
+		return 0;
+	return m_roadBlockCount[bx * m_roadBlockRows + by];
+}
+
+Int Pathfinder::roadAdjustedBlockCost( Int cost, Int cellX, Int cellY ) const
+{
+	if (!thePathPrefersRoads || cost <= 0)
+		return cost;
+	Int cover = roadCellsInBlock(cellX, cellY);
+	if (cover <= 0)
+		return cost;
+	const Int span = PathfindZoneManager::ZONE_BLOCK_SIZE;
+	if (cover > span)
+		cover = span;
+	// One crossing of the block is two thirds. A corner clip stays near full price, and nothing is cheaper.
+	const Int denom = span * 3;
+	Int scaled = (cost * (denom - cover)) / denom;
+	return scaled < 1 ? 1 : scaled;
+}
+
+Bool Pathfinder::isOnRoad( const Coord3D *pos )
+{
+	if (pos == NULL || m_map == NULL)
+		return false;
+	PathfindCell *cell = getCell(LAYER_GROUND, pos);
+	return cell != NULL && cell->isRoad();
+}
+
+// Half of the renderer's default road scale, used when the type names no usable width.
+static const Real ROAD_STAMP_HALF_WIDTH = 4.0f;
+
+/**
+ * Mark the ground cells a vehicle is actually driving on.
+ *
+ * The picture bends, joins and runs a skirt off the map edge. None of that is in the map objects,
+ * so the driven strip is the straight segment between each pair of road points. A bridge deck is
+ * another layer and is left unmarked.
+ */
+void Pathfinder::stampRoads( void )
+{
+	if (m_map == NULL)
+		return;
+
+	const Int xLo = m_extent.lo.x > 0 ? m_extent.lo.x : 0;
+	const Int yLo = m_extent.lo.y > 0 ? m_extent.lo.y : 0;
+	const Int xHi = m_extent.hi.x;
+	const Int yHi = m_extent.hi.y;
+	Int x, y;
+
+	if (xHi >= xLo && yHi >= yLo) {
+		for (y = yLo; y <= yHi; ++y) {
+			for (x = xLo; x <= xHi; ++x)
+				m_map[x][y].setRoad(false);
+		}
+	}
+
+	Int cols = 0;
+	Int rows = 0;
+	if (xHi >= 0 && yHi >= 0) {
+		cols = xHi / PathfindZoneManager::ZONE_BLOCK_SIZE + 1;
+		rows = yHi / PathfindZoneManager::ZONE_BLOCK_SIZE + 1;
+	}
+	if (cols != m_roadBlockCols || rows != m_roadBlockRows) {
+		freeRoadBlocks();
+		if (cols > 0 && rows > 0) {
+			m_roadBlockCount = MSGNEW("PathfindRoadBlocks") UnsignedShort[cols * rows];
+			m_roadBlockCols = cols;
+			m_roadBlockRows = rows;
+		}
+	}
+	if (m_roadBlockCount)
+		memset(m_roadBlockCount, 0, (size_t)m_roadBlockCols * (size_t)m_roadBlockRows * sizeof(UnsignedShort));
+
+	for (MapObject *obj = MapObject::getFirstMapObject(); obj; obj = obj->getNext()) {
+		if (!obj->getFlag(FLAG_ROAD_POINT1))
+			continue;
+		MapObject *next = obj->getNext();
+		if (next == NULL || !next->getFlag(FLAG_ROAD_POINT2))
+			continue;
+
+		Real halfWidth = ROAD_STAMP_HALF_WIDTH;
+		if (TheTerrainRoads) {
+			TerrainRoadType *road = TheTerrainRoads->findRoad(obj->getName());
+			if (road && road->isBridge()) {
+				obj = next;
+				continue;
+			}
+			if (road) {
+				const Real width = road->getRoadWidth();
+				const Real inTex = road->getRoadWidthInTexture();
+				if (width > 0.0f && inTex > 0.0f)
+					halfWidth = 0.5f * width * inTex;
+			}
+		}
+
+		const Coord3D *a = obj->getLocation();
+		const Coord3D *b = next->getLocation();
+		Real ax = a->x;
+		Real ay = a->y;
+		Real bx = b->x;
+		Real by = b->y;
+		// The renderer nudges a zero-length segment the same way, or the normal is undefined.
+		if (ax == bx && ay == by)
+			bx += 0.25f;
+		const Real abx = bx - ax;
+		const Real aby = by - ay;
+		const Real len2 = abx * abx + aby * aby;
+		if (len2 <= 0.0f) {
+			obj = next;
+			continue;
+		}
+
+		const Real minX = (ax < bx ? ax : bx) - halfWidth;
+		const Real maxX = (ax > bx ? ax : bx) + halfWidth;
+		const Real minY = (ay < by ? ay : by) - halfWidth;
+		const Real maxY = (ay > by ? ay : by) + halfWidth;
+		Int x0 = REAL_TO_INT_FLOOR(minX / PATHFIND_CELL_SIZE_F);
+		Int y0 = REAL_TO_INT_FLOOR(minY / PATHFIND_CELL_SIZE_F);
+		Int x1 = REAL_TO_INT_FLOOR(maxX / PATHFIND_CELL_SIZE_F);
+		Int y1 = REAL_TO_INT_FLOOR(maxY / PATHFIND_CELL_SIZE_F);
+		if (x0 < xLo) x0 = xLo;
+		if (y0 < yLo) y0 = yLo;
+		if (x1 > xHi) x1 = xHi;
+		if (y1 > yHi) y1 = yHi;
+
+		const Real reach2 = halfWidth * halfWidth;
+		for (y = y0; y <= y1; ++y) {
+			for (x = x0; x <= x1; ++x) {
+				const Real px = (x + 0.5f) * PATHFIND_CELL_SIZE_F;
+				const Real py = (y + 0.5f) * PATHFIND_CELL_SIZE_F;
+				Real t = ((px - ax) * abx + (py - ay) * aby) / len2;
+				if (t < 0.0f)
+					t = 0.0f;
+				else if (t > 1.0f)
+					t = 1.0f;
+				const Real dx = px - (ax + t * abx);
+				const Real dy = py - (ay + t * aby);
+				if (dx * dx + dy * dy <= reach2)
+					m_map[x][y].setRoad(true);
+			}
+		}
+		obj = next;
+	}
+
+	if (m_roadBlockCount == NULL || xHi < xLo || yHi < yLo)
+		return;
+	const Int span = PathfindZoneManager::ZONE_BLOCK_SIZE;
+	for (y = yLo; y <= yHi; ++y) {
+		for (x = xLo; x <= xHi; ++x) {
+			if (!m_map[x][y].isRoad())
+				continue;
+			const Int bx = x / span;
+			const Int by = y / span;
+			if (bx >= m_roadBlockCols || by >= m_roadBlockRows)
+				continue;
+			UnsignedShort &count = m_roadBlockCount[bx * m_roadBlockRows + by];
+			if (count < 0xFFFF)
+				++count;
+		}
+	}
+}
+
 /**
  * Rebuild the clearance field.
  *
@@ -5227,20 +5527,6 @@ void Pathfinder::resetClaims( void )
 		memset(m_claimTouch, 0, (m_extent.hi.x+1)*(m_extent.hi.y+1)*sizeof(UnsignedShort));
 	}
 }
-
-/* A hint that a cache line is about to be read, as PM_PREFETCH in PartitionManager.cpp.  It decides
-	 nothing, so no claim can depend on it. */
-#if defined(__GNUC__) || defined(__clang__)
-	#define PF_PREFETCH(addr) __builtin_prefetch(addr)
-#elif defined(_M_X64) || defined(_M_IX86)
-	#include <xmmintrin.h>
-	#define PF_PREFETCH(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
-#elif defined(_M_ARM64)
-	#include <intrin.h>
-	#define PF_PREFETCH(addr) __prefetch(addr)
-#else
-	#define PF_PREFETCH(addr) ((void)0)
-#endif
 
 /* The dead slot is only remembered during the walk and written after it.  Reusing the first dead
 	 slot as soon as one turns up would let the same (cell, bucket) exist twice - the live copy further
@@ -5512,6 +5798,8 @@ void Pathfinder::beginFlowSearch( const Object *obj )
 		thePathStartDirY = (Real)Sin( facing );
 		thePathStartDirValid = (thePathTurnChassis > 0);
 	}
+	// NULL, infantry and aircraft clear it, so the previous search cannot leak
+	thePathPrefersRoads = objectPrefersRoads(obj);
 }
 
 /* How wide the ground is beside a point, on one side.  Half-cell steps, stopping at the first
@@ -5669,6 +5957,12 @@ const char *Pathfinder::getMatchProfileReport( void )
 	len = strlen( thePFMatchReport );
 	if( thePFQHumanServed > 0 && len < (Int)sizeof( thePFMatchReport ) - 48 )
 		sprintf( thePFMatchReport + len, " human %d humanlongest %d", thePFQHumanServed, thePFQHumanWaitMax );
+	len = strlen( thePFMatchReport );
+	const FlowFieldEngine *flow = ( TheAI && TheAI->pathfinder() ) ? TheAI->pathfinder()->m_flowField : NULL;
+	if( flow && flow->isReady() && len < (Int)sizeof( thePFMatchReport ) - 128 )
+		sprintf( thePFMatchReport + len, " | flow hits %u misses %u expansions %u refreshes %u fullmap %u clusters %u",
+						 flow->getCacheHits(), flow->getCacheMisses(), flow->getFieldExpansions(), flow->getFieldRefreshes(),
+						 flow->getFullMapBuilds(), flow->getTotalWork() );
 	return thePFMatchReport;
 }
 
@@ -5725,6 +6019,9 @@ void Pathfinder::reset( void )
 		m_map = NULL;
 	}
 	freeFlowMaps();
+	freeRoadBlocks();
+	if (m_flowField)
+		m_flowField->reset();
 	m_flowCosts = false;
 	m_flowSpeed = 0;
 
@@ -5975,6 +6272,12 @@ void Pathfinder::classifyFence( Object *obj, Bool insert )
 	tail.sub( &halfLength );
 
 	Real stepLength = 1.0f / ((halfLength.length()*2.0f) / PATHFIND_CELL_SIZE_F);
+	IRegion2D fenceBounds;
+	fenceBounds.lo.x = m_extent.hi.x;
+	fenceBounds.lo.y = m_extent.hi.y;
+	fenceBounds.hi.x = m_extent.lo.x;
+	fenceBounds.hi.y = m_extent.lo.y;
+	Bool touchedFence = FALSE;
 
 	for ( Real t = 0.0f; t <= 1.0f; t += stepLength )
 	{
@@ -5991,8 +6294,15 @@ void Pathfinder::classifyFence( Object *obj, Bool insert )
 			}
 			else
 				m_map[cx][cy].removeObstacle(obj);
+			if (cx < fenceBounds.lo.x) fenceBounds.lo.x = cx;
+			if (cy < fenceBounds.lo.y) fenceBounds.lo.y = cy;
+			if (cx > fenceBounds.hi.x) fenceBounds.hi.x = cx;
+			if (cy > fenceBounds.hi.y) fenceBounds.hi.y = cy;
+			touchedFence = TRUE;
 		}
 	}
+	if (touchedFence && m_flowField)
+		m_flowField->onDirtyRegion(m_map, m_layers, fenceBounds, m_clearance);
 #endif
 
 }
@@ -6214,6 +6524,8 @@ void Pathfinder::internal_classifyObjectFootprint( Object *obj, Bool insert )
 	} // switch
 	m_zoneManager.updateZonesForModify(m_map, m_layers, cellBounds, m_extent);
 	markClearanceDirty();
+	if (m_flowField)
+		m_flowField->onDirtyRegion(m_map, m_layers, cellBounds, m_clearance);
 	// the Apocalypse dead walk a field laid over this ground; the pinched marks below reach two cells out
 	if (TheApocalypseDirector->isActive()) {
 		IRegion2D changed = cellBounds;
@@ -6498,6 +6810,8 @@ void Pathfinder::newMap( void )
 
 	// only now does the map hold the buildings, and clearance is a measure of the buildings
 	buildClearance();
+	if (m_flowField)
+		m_flowField->initFromMap(m_map, m_layers, m_extent, m_clearance);
 
 	m_isMapReady = true;
 }
@@ -6581,6 +6895,7 @@ void Pathfinder::classifyMap(void)
 		m_layers[LAYER_WALL].classifyWallCells(m_wallPieces, m_numWallPieces);
 	}
 	m_zoneManager.calculateZones(m_map, m_layers, m_extent);
+	stampRoads();
 }
 
 
@@ -6991,6 +7306,17 @@ Bool Pathfinder::checkDestination(const Object *obj, Int cellX, Int cellY, Pathf
 				if (wave && heldOnlyByFellowWave(cell, obj)) {
 					continue;
 				}
+				// a unit a disable holds stays where it stands, whatever goal its cells still carry
+				const ObjectID posUnitID = cell->getPosUnit();
+				if (posUnitID != INVALID_ID && posUnitID != objID && posUnitID != ignoreId) {
+					Object *held = TheGameLogic->findObjectByID(posUnitID);
+					if (held && held->isAIHaltedByDisable()) {
+						if (obj == NULL || obj->getRelationship(held) == ALLIES ||
+								!obj->canCrushOrSquish(held, TEST_CRUSH_OR_SQUISH)) {
+							return false;
+						}
+					}
+				}
 				ObjectID goalUnitID = cell->getGoalUnit();
 				if (goalUnitID==objID) {
 					continue; // we got it.
@@ -7111,6 +7437,13 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 						check = true;
 						unit = TheGameLogic->findObjectByID(posUnit);
 					}
+					/* A unit a disable holds (EMP, sniped crew, no power, hacked, subdued) runs no AI, so it
+						 neither drives on nor makes way, though its cells still say it is passing through when the
+						 disable caught it mid-move.  It blocks like a parked enemy, ally or not. */
+					const Bool heldByDisable = unit && unit->isAIHaltedByDisable();
+					if (heldByDisable) {
+						check = true;
+					}
 					if (check && unit) {
 #ifdef INFANTRY_MOVES_THROUGH_INFANTRY
 						if (obj->isKindOf(KINDOF_INFANTRY) && unit->isKindOf(KINDOF_INFANTRY)) {
@@ -7124,6 +7457,10 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 						if (rel == ALLIES) {
 							if (!unit->getAIUpdateInterface()) {
 								return false; // can't path through not-idle units.
+							}
+							if (heldByDisable) {
+								info.enemyFixed = true;	// will not step aside
+								continue;
 							}
 #if 0
 							if (!unit->getAIUpdateInterface()->isIdle()) {
@@ -7281,7 +7618,31 @@ Bool Pathfinder::checkForAdjust(Object *obj, const LocomotorSet& locomotorSet, B
 				cellX > m_logicalExtent.hi.x || 
 				cellY > m_logicalExtent.hi.y) return false; 
 	}
-	if (checkDestination(obj, cellX, cellY, layer, iRadius, center)) {
+	Bool isFree = checkDestination(obj, cellX, cellY, layer, iRadius, center);
+	/* An ally parked with no goal of its own (spawned there, or stopped short of a goal it gave up)
+		 marks its cells as somebody passing through, and checkDestination hands those out: an order into
+		 a standing crowd got a cell under a parked tank and the arrival drove into it and kept pushing.
+		 Such a stander keeps its cells here, unless it is in this unit's own group and leaving with it. */
+	const Int numCellsAbove = center ? iRadius + 1 : iRadius;
+	const Bool wave = movesAsWave(obj);
+	for (Int i = cellX - iRadius; isFree && i < cellX + numCellsAbove; i++) {
+		for (Int j = cellY - iRadius; isFree && j < cellY + numCellsAbove; j++) {
+			const PathfindCell *cell = getCell(layer, i, j);
+			const ObjectID posID = cell ? cell->getPosUnit() : INVALID_ID;
+			if (posID == INVALID_ID || posID == obj->getID() || cell->getGoalUnit() != INVALID_ID)
+				continue;
+			Object *parked = TheGameLogic->findObjectByID(posID);
+			if (parked == NULL || parked->getAI() == NULL || parked->getAI()->isMoving())
+				continue;
+			if (parked->getGroup() != NULL && parked->getGroup() == obj->getGroup())
+				continue;
+			if (wave && TheAodDirector->passesThrough(obj, parked))
+				continue;
+			if (obj->getRelationship(parked) == ALLIES)
+				isFree = false;
+		}
+	}
+	if (isFree) {
 		adjustCoordToCell(cellX, cellY,  center, adjustDest, cellP->getLayer());
 		Bool adjustedPathExists;
 		if (obj->isKindOf(KINDOF_AIRCRAFT)) {
@@ -8428,7 +8789,16 @@ struct Pathfinder::QueueServer
 {
 	Pathfinder *pathfinder;
 	UnsignedInt now;
-	Bool hasBudget( void ) const { return pathfinder->m_cumulativeCellsAllocated < pathfinder->m_queueCellBudget; }
+	/* A flow field build is its own kind of work: a cross-map corridor is about a hundred and fifty
+		 clusters, and a 180-unit order lays out a field for every 8x8 block its formation's goals fall
+		 in, which all landed on the order's frame (90 ms). The frame stops starting requests once its
+		 clusters are spent, and the rest find their fields on the next one. */
+	Bool hasBudget( void ) const
+	{
+		if( pathfinder->m_flowField && pathfinder->m_flowField->getFrameWork() >= FlowFieldEngine::kQueueWorkPerFrame )
+			return FALSE;
+		return pathfinder->m_cumulativeCellsAllocated < pathfinder->m_queueCellBudget;
+	}
 	Bool serve( PathRequestRing &ring ) { return pathfinder->serveQueuedRequest( ring, now ); }
 };
 
@@ -8489,6 +8859,8 @@ void Pathfinder::processPathfindQueue(void)
 	if (!m_isMapReady) {
 		return;
 	}
+	if (m_flowField && TheGameLogic)
+		m_flowField->updateCongestion(TheGameLogic->getFrame());
 #ifdef DEBUG_QPF
 #if defined _DEBUG || defined _INTERNAL
 	Int startTimeMS = Clock_Milliseconds_Coarse();
@@ -8561,15 +8933,18 @@ void Pathfinder::processPathfindQueue(void)
 		 the box (a one-frame control moved it to 34.6). Medium likewise, Easy never gets that deep.
 		 Up to twelve a frame cut the wait further and drove worse (blocked 3,814 to 5,402). The
 		 841-unit order is held by the cell budget, not by this, and leaves as it did. */
-	enum { PATHFIND_REQUESTS_PER_FRAME = 3, PATHFIND_REQUESTS_PER_FRAME_DEEP = 6 };
-	Int requestCap = PATHFIND_REQUESTS_PER_FRAME;
+	enum { PATHFIND_REQUESTS_PER_FRAME = 3, PATHFIND_REQUESTS_PER_FRAME_DEEP = 6, FLOWFIELD_REQUESTS_PER_FRAME = 128 };
+	Int requestCap = (m_flowField && m_flowField->isReady()) ? FLOWFIELD_REQUESTS_PER_FRAME : PATHFIND_REQUESTS_PER_FRAME;
 	/* Both lines count towards the depth and share the cap.  With no human player's unit waiting it
 		 is the one queue it always was, in the same order. */
 	const Int depth = m_humanQueue.depth() + m_computerQueue.depth();
-	if (depth > PATHFIND_DEEP_QUEUE)
-		requestCap += (depth - PATHFIND_DEEP_QUEUE) / PATHFIND_DEEP_STEP;
-	if (requestCap > PATHFIND_REQUESTS_PER_FRAME_DEEP)
-		requestCap = PATHFIND_REQUESTS_PER_FRAME_DEEP;
+	if (!(m_flowField && m_flowField->isReady()))
+	{
+		if (depth > PATHFIND_DEEP_QUEUE)
+			requestCap += (depth - PATHFIND_DEEP_QUEUE) / PATHFIND_DEEP_STEP;
+		if (requestCap > PATHFIND_REQUESTS_PER_FRAME_DEEP)
+			requestCap = PATHFIND_REQUESTS_PER_FRAME_DEEP;
+	}
 
 	const ObjectID stoppedOwner = (m_search.owner != INVALID_ID && !m_search.done) ? m_search.owner : INVALID_ID;
 	/* Since searches stop on the frame's cells and carry on next frame, the cells are what drains a
@@ -8588,6 +8963,8 @@ void Pathfinder::processPathfindQueue(void)
 	server.pathfinder = this;
 	server.now = TheGameLogic->getFrame();
 	const Int pathsFound = Pathfinder_servePathQueues( m_humanQueue, m_computerQueue, stoppedOwner, requestCap, server );
+	if (m_flowField)
+		m_flowField->refreshStaleFields(server.now);
 	if (!m_humanQueue.isEmpty() || !m_computerQueue.isEmpty()) {
 		if (m_cumulativeCellsAllocated >= m_queueCellBudget)
 			thePFQCellFrames++;
@@ -8718,7 +9095,19 @@ struct ExamineCellsStruct
 			newCellCoord.x = to_x;
 			newCellCoord.y = to_y;
 
-			UnsignedInt newCostSoFar = from->getCostSoFar( ) + 0.5f*COST_ORTHOGONAL;
+			Int travelStep = COST_ORTHOGONAL;
+			UnsignedInt newCostSoFar;
+			if (thePathPrefersRoads) {
+				// a half-price straight line undercuts every road detour, so price it like a real step
+				const Int dx = to_x - from->getXIndex();
+				const Int dy = to_y - from->getYIndex();
+				Int step = (dx != 0 && dy != 0) ? COST_DIAGONAL : COST_ORTHOGONAL;
+				step = roadAdjustedStep(step, to);
+				newCostSoFar = from->getCostSoFar() + step;
+				travelStep = step;
+			} else {
+				newCostSoFar = from->getCostSoFar( ) + 0.5f*COST_ORTHOGONAL;
+			}
 			if (to->getType() == PathfindCell::CELL_CLIFF ) {
 				return 1;
 			}
@@ -8737,10 +9126,10 @@ struct ExamineCellsStruct
 				 undercuts it: a straight run at the goal that pays nothing for traffic would beat
 				 every route the flow model just spent its cost steering units onto. */
 			{
-				const UnsignedInt travel = from->getTravelSoFar() + COST_ORTHOGONAL;
+				const UnsignedInt travel = from->getTravelSoFar() + travelStep;
 				to->setTravelSoFar(travel);
 				if (d->thePathfinder->flowCostsOn() && to->getLayer()==LAYER_GROUND) {
-					newCostSoFar += d->thePathfinder->flowStepCost(COST_ORTHOGONAL, to_x, to_y, d->radius, travel);
+					newCostSoFar += d->thePathfinder->flowStepCost(travelStep, to_x, to_y, d->radius, travel);
 				}
 			}
 			Int costRemaining = 0;
@@ -8975,7 +9364,8 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 				 somebody does not slow the unit down - charging the penalties into the clock as well
 				 would have the search believe it arrives whole seconds later than it does. */
 			{
-				const Int stepBase = (i>=firstDiagonal) ? COST_DIAGONAL : COST_ORTHOGONAL;
+				Int stepBase = (i>=firstDiagonal) ? COST_DIAGONAL : COST_ORTHOGONAL;
+				stepBase = roadAdjustedStep(stepBase, newCell);
 				const UnsignedInt travel = parentCell->getTravelSoFar() + stepBase;
 				newCell->setTravelSoFar(travel);
 				if (m_flowCosts && newCell->getLayer()==LAYER_GROUND) {
@@ -9092,6 +9482,175 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
  * Find a short, valid path between given locations.
  * Uses A* algorithm.
  */
+void Pathfinder::noteFlowCongestion( const Coord3D &pos )
+{
+	if (m_flowField)
+		m_flowField->noteCongestion(pos);
+}
+
+Path *Pathfinder::createFlowFieldPath(
+	const Object *obj,
+	const LocomotorSet &locomotorSet,
+	const Coord3D *from,
+	const Coord3D *to,
+	Bool snapToClosest,
+	Coord3D *adjustedTo
+)
+{
+	if (!m_isMapReady || !m_flowField || !m_flowField->isReady() || !from || !to)
+		return NULL;
+	/* A mission's scripts were timed against EA's own paths.  In the second Zero Hour GLA mission the
+		 intro's Humvee patrol ran its corner wide on a flow route and crushed the three rocket soldiers the
+		 cutscene waits on, so it never ended.  A unit moving on a script's order in a mission takes
+		 classic A* as EA's game did; the player's own orders keep the flow field. */
+	if (obj && TheGameLogic && TheGameLogic->isMissionGame())
+	{
+		const AIUpdateInterface *ai = obj->getAIUpdateInterface();
+		if (ai && ai->getLastCommandSource() == CMD_FROM_SCRIPT)
+			return NULL;
+	}
+	/* A path into a building (enter, garrison, dock, a tunnel mouth, a dozer to its site) is classic
+		 A*'s, which walks into the ignored footprint.  The flow grid holds every footprint shut, so the
+		 goal was moved out of it, and the unit circled the building and barely got in. */
+	if (m_ignoreObstacleID != INVALID_ID)
+		return NULL;
+
+	const LocomotorSurfaceTypeMask surfaces = locomotorSet.getValidSurfaces();
+	if ((surfaces & (LOCOMOTORSURFACE_GROUND | LOCOMOTORSURFACE_WATER)) == 0)
+		return NULL;
+	if ((surfaces & LOCOMOTORSURFACE_AIR) && !(surfaces & LOCOMOTORSURFACE_GROUND))
+		return NULL;
+
+	Coord3D clippedFrom = *from;
+	Coord3D clippedTo = *to;
+	clip(&clippedFrom, &clippedTo);
+
+	PathfindLayerEnum startLayer = obj ? obj->getLayer() : LAYER_GROUND;
+	PathfindLayerEnum goalLayer = TheTerrainLogic ? TheTerrainLogic->getLayerForDestination(&clippedTo) : LAYER_GROUND;
+	if (startLayer == LAYER_WALL || goalLayer == LAYER_WALL)
+		return NULL;
+
+	ICoord2D startCell, goalCell;
+	worldToCell(&clippedFrom, &startCell);
+	worldToCell(&clippedTo, &goalCell);
+	// and so is a builder's way onto or off a site still going up (builderMayCross)
+	if (builderMayCross(getCell(startLayer, startCell.x, startCell.y)) || builderMayCross(getCell(goalLayer, goalCell.x, goalCell.y)))
+		return NULL;
+
+	const FlowLocoClass locoClass = FlowFieldEngine::classifyUnit(obj, locomotorSet);
+	const UnsignedInt currentFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+
+	ICoord2D nearStart;
+	if (m_flowField->findNearestPassableCell(startCell.x, startCell.y, startLayer, locoClass, 2, nearStart))
+	{
+		// a deck cell when the start is on a bridge: a unit at its rail was routed from the ground under it
+		startCell = nearStart;
+	}
+
+	const Bool allowSnap = snapToClosest || m_ignoreUnderConstruction;
+	ICoord2D nearGoal = goalCell;
+	if (allowSnap)
+	{
+		if (!m_flowField->findNearestPassableCell(goalCell.x, goalCell.y, goalLayer, locoClass, 8, nearGoal, &startCell))
+			return NULL;
+		// on the deck when the goal is: a point by a bridge's rail used to send the unit under the bridge
+		if (nearGoal.x != goalCell.x || nearGoal.y != goalCell.y)
+		{
+			goalCell = nearGoal;
+			clippedTo.x = (static_cast<Real>(goalCell.x) + 0.5f) * PATHFIND_CELL_SIZE_F;
+			clippedTo.y = (static_cast<Real>(goalCell.y) + 0.5f) * PATHFIND_CELL_SIZE_F;
+			if (TheTerrainLogic)
+				clippedTo.z = TheTerrainLogic->getLayerHeight(clippedTo.x, clippedTo.y, goalLayer);
+			if (adjustedTo)
+				*adjustedTo = clippedTo;
+		}
+	}
+
+	ICoord2D anchorGoal = goalCell;
+	if (!m_flowField->ensureReachable(
+		startCell.x,
+		startCell.y,
+		startLayer,
+		goalCell.x,
+		goalCell.y,
+		goalLayer,
+		locoClass,
+		currentFrame,
+		&anchorGoal))
+	{
+		return NULL;
+	}
+
+	Path *path = newInstance(Path);
+	path->prependNode(&clippedTo, goalLayer);
+	path->prependNode(&clippedFrom, startLayer);
+	if (path->getFirstNode() && path->getLastNode() && path->getFirstNode() != path->getLastNode())
+		path->getFirstNode()->setNextOptimized(path->getLastNode());
+	path->setFlowFieldInfo(anchorGoal, goalLayer, static_cast<UnsignedByte>(locoClass));
+	path->markOptimized();
+	return path;
+}
+
+Bool Pathfinder::sampleFlowField(
+	const Object *obj,
+	const Coord3D &unitPos,
+	PathfindLayerEnum unitLayer,
+	const Coord3D &exactGoalPos,
+	const ICoord2D &anchorGoal,
+	PathfindLayerEnum goalLayer,
+	UnsignedByte locoClass,
+	ClosestPointOnPathInfo &out,
+	Bool *deferred
+)
+{
+	(void)obj;
+	if (deferred)
+		*deferred = FALSE;
+	if (!m_flowField || !m_flowField->isReady())
+		return FALSE;
+
+	Real laneFrac = 0.5f;
+	if (obj && obj->getAI())
+	{
+		const AIUpdateInterface *ai = obj->getAI();
+		const Int crowdOf = ai->getCrowdLaneOf();
+		if (crowdOf > 1)
+		{
+			const Int crowdIdx = ai->getCrowdLaneIdx();
+			const Real t = static_cast<Real>(crowdIdx) / static_cast<Real>(crowdOf - 1);
+			laneFrac = 0.12f + 0.76f * t;
+		}
+		else if (ai->hasLaneFraction())
+		{
+			laneFrac = ai->getLaneFraction();
+		}
+	}
+
+	const UnsignedInt currentFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+	const FlowSampleResult sample = m_flowField->sampleDirection(
+		unitPos,
+		unitLayer,
+		exactGoalPos,
+		anchorGoal.x,
+		anchorGoal.y,
+		goalLayer,
+		static_cast<FlowLocoClass>(locoClass),
+		currentFrame,
+		laneFrac
+	);
+	if (deferred)
+		*deferred = sample.deferred;
+	if (!sample.valid)
+		return FALSE;
+
+	out.posOnPath = sample.steerPos;
+	out.distAlongPath = sample.distRemaining;
+	out.layer = sample.layer;
+	out.bendDist = sample.bendDist;
+	out.bendCos = sample.bendCos;
+	return TRUE;
+}
+
 Path *Pathfinder::findPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from, 
 													 const Coord3D *rawTo)
 {
@@ -9124,6 +9683,10 @@ Path *Pathfinder::findPath( Object *obj, const LocomotorSet& locomotorSet, const
 	// is held is the head unit's and it has just asked for something else (or an answer another
 	// search finished for a computer player's unit, which then asks again at its turn)
 	dropSuspendedSearch();
+	Path *flowPath = createFlowFieldPath(obj, locomotorSet, from, rawTo, FALSE, NULL);
+	if (flowPath != NULL) {
+		return flowPath;
+	}
 	if (!clientSafeQuickDoesPathExist(locomotorSet, from, rawTo)) {
 		return NULL;
 	}
@@ -9318,7 +9881,7 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	{
 		const Bool tunneling = m_isTunneling;
 		m_zoneManager.clearPassableFlags();
-		Path *hPat = findHierarchicalPath(isHuman, locomotorSet, from, rawTo, false);
+		Path *hPat = findHierarchicalPath(isHuman, locomotorSet, from, rawTo, false, objectPrefersRoads(obj));
 		if (hPat) {
 			hPat->deleteInstance();
 		}	else {
@@ -9868,7 +10431,8 @@ struct MADStruct
 		if (d->obj->getRelationship(otherObj)!=ALLIES) {
 			return 0;  // Only move allies.
 		}
-		if( otherObj && otherObj->getAI() && !otherObj->getAI()->isMoving() ) 
+		// a unit a disable holds cannot make way; the order would only wait for it to come back
+		if( otherObj && otherObj->getAI() && !otherObj->getAI()->isMoving() && !otherObj->isAIHaltedByDisable() )
 		{
 			//Kris: Patch 1.01 November 3, 2003
 			//Black Lotus exploit fix -- moving while hacking.
@@ -9932,7 +10496,16 @@ struct GroundCellsStruct
  				return 1;
 			}								
 
-			UnsignedInt newCostSoFar = from->getCostSoFar( ) + 0.5f*COST_ORTHOGONAL;
+			UnsignedInt newCostSoFar;
+			if (thePathPrefersRoads) {
+				const Int dx = to_x - from->getXIndex();
+				const Int dy = to_y - from->getYIndex();
+				Int step = (dx != 0 && dy != 0) ? COST_DIAGONAL : COST_ORTHOGONAL;
+				step = roadAdjustedStep(step, to);
+				newCostSoFar = from->getCostSoFar() + step;
+			} else {
+				newCostSoFar = from->getCostSoFar( ) + 0.5f*COST_ORTHOGONAL;
+			}
 			to->setBlockedByAlly(false);
 
 			Int costRemaining = 0;
@@ -9954,7 +10527,7 @@ struct GroundCellsStruct
  * Uses A* algorithm.
  */
 Path *Pathfinder::findGroundPath( const Coord3D *from, 
-													 const Coord3D *rawTo, Int pathDiameter, Bool crusher)
+													 const Coord3D *rawTo, Int pathDiameter, Bool crusher, Bool preferRoads)
 {
 	//CRCDEBUG_LOG(("Pathfinder::findGroundPath()\n"));
 #if defined _DEBUG || defined _INTERNAL
@@ -9970,7 +10543,7 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 	m_zoneManager.clearPassableFlags();
 	Bool isHuman = true;
 
-	Path *hPat = internal_findHierarchicalPath(isHuman, LOCOMOTORSURFACE_GROUND, from, rawTo, false, false);
+	Path *hPat = internal_findHierarchicalPath(isHuman, LOCOMOTORSURFACE_GROUND, from, rawTo, false, false, 0, preferRoads);
 	if (hPat) {
 		hPat->deleteInstance();
 	}	else {
@@ -10412,6 +10985,11 @@ void Pathfinder::processHierarchicalCell( const ICoord2D &scanCell, const ICoord
 				numExZones++;
 			}
 
+			/* The cell search can only cheapen roads inside this corridor. A road is about one cell
+				 wide, so cover is clamped to one crossing of the block and scaled to the same two
+				 thirds a road cell costs. Nothing is cheaper than that, and a block with no road is
+				 unchanged. Off the road the cell search still pays full price. */
+			curCost = roadAdjustedBlockCost(curCost, adjacentCell.x, adjacentCell.y);
 			adjNewCell->setCostSoFar(parentCell->getCostSoFar() + curCost);
 			adjNewCell->setTotalCost(adjNewCell->getCostSoFar()+remCost);
 			adjNewCell->setParentCellHierarchical(parentCell);
@@ -10428,7 +11006,7 @@ void Pathfinder::processHierarchicalCell( const ICoord2D &scanCell, const ICoord
  * Uses A* algorithm.
  */
 Path *Pathfinder::findHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, 
-													 const Coord3D *to, Bool crusher)
+													 const Coord3D *to, Bool crusher, Bool preferRoads)
 {
 	PathProfile pfProfile( PF_HIER );
 	/* findPath's pre-search runs ahead of the queue's cell budget and cannot stop for it, so it gets
@@ -10441,7 +11019,7 @@ Path *Pathfinder::findHierarchicalPath( Bool isHuman, const LocomotorSet& locomo
 		 cell search on the open map, so a capped one answers the same. */
 	enum { MAX_HIERARCHICAL_CELL_COUNT = 2500 };
 	return internal_findHierarchicalPath(isHuman, locomotorSet.getValidSurfaces(), from, to, crusher, FALSE,
-		MAX_HIERARCHICAL_CELL_COUNT);
+		MAX_HIERARCHICAL_CELL_COUNT, preferRoads);
 }
 
 
@@ -10450,10 +11028,10 @@ Path *Pathfinder::findHierarchicalPath( Bool isHuman, const LocomotorSet& locomo
  * Uses A* algorithm.
  */
 Path *Pathfinder::findClosestHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, 
-													 const Coord3D *to, Bool crusher)
+													 const Coord3D *to, Bool crusher, Bool preferRoads)
 {
 	PathProfile pfProfile( PF_HIER );
-	return internal_findHierarchicalPath(isHuman, locomotorSet.getValidSurfaces(), from, to, crusher, TRUE);
+	return internal_findHierarchicalPath(isHuman, locomotorSet.getValidSurfaces(), from, to, crusher, TRUE, 0, preferRoads);
 }
 
 
@@ -10463,7 +11041,7 @@ Path *Pathfinder::findClosestHierarchicalPath( Bool isHuman, const LocomotorSet&
  * Uses A* algorithm.
  */
 Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSurfaceTypeMask locomotorSurface, const Coord3D *from,
-													 const Coord3D *rawTo, Bool crusher, Bool closestOK, Int cellCap)
+													 const Coord3D *rawTo, Bool crusher, Bool closestOK, Int cellCap, Bool preferRoads)
 {
 	//CRCDEBUG_LOG(("Pathfinder::findGroundPath()\n"));
 #if defined _DEBUG || defined _INTERNAL
@@ -10471,6 +11049,8 @@ Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSu
 #endif
 	settleSuspendedSearch();
 	beginFlowSearch(NULL);		// "is there a way at all" must not be talked out of it by traffic
+	// beginFlowSearch(NULL) just cleared this; the caller asked, so put it back before any early return
+	thePathPrefersRoads = preferRoads;
 
 	if (rawTo->x == 0.0f && rawTo->y == 0.0f) {
 		DEBUG_LOG(("Attempting pathfind to 0,0, generally a bug.\n"));
@@ -11747,6 +12327,11 @@ Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet
 
 	if (!obj) return NULL;
 
+	Path *flowClosest = createFlowFieldPath(obj, locomotorSet, from, rawTo, TRUE, rawTo);
+	if (flowClosest != NULL) {
+		return flowClosest;
+	}
+
 	Bool canPathThroughUnits = false;
 	if (obj && obj->getAIUpdateInterface()) {
 		canPathThroughUnits = obj->getAIUpdateInterface()->canPathThroughUnits();
@@ -12562,6 +13147,12 @@ Bool Pathfinder::isAttackViewBlockedByObstacle(const Object* attacker, const Coo
 	if (victim && victim->isSignificantlyAboveTerrain())
 		return false;
 
+	// A howitzer lobs its shell over whatever stands between. A Fire Base with its own Patriot in front
+	// never took an enemy behind it, and turned to a further one off that line instead.
+	const Weapon* currentWeapon = attacker->getCurrentWeapon();
+	if (currentWeapon && currentWeapon->getTemplate()->firesOverObstacles())
+		return false;
+
 #ifdef LOS_TERRAIN
 	const Weapon* w = terrainSightWeapon(attacker);
 	if (w)
@@ -12879,6 +13470,8 @@ void Pathfinder::changeBridgeState( PathfindLayerEnum layer, Bool repaired)
 	dropSuspendedSearch();		// the bridge's cells are reset, infos and all
 	if (m_layers[layer].setDestroyed(!repaired)) {
 		m_zoneManager.markZonesDirty( repaired );
+		if (m_flowField)
+			m_flowField->onBridgeStateChanged(layer, repaired, m_layers);
 	}
 }
 
@@ -13391,7 +13984,7 @@ if (g_UT_startTiming) return false;
 	}
 	for (std::vector<ObjectID>::const_iterator it = alliesToMove.begin(); it != alliesToMove.end(); ++it) {
 		Object *otherObj = TheGameLogic->findObjectByID(*it);
-		if( otherObj && otherObj->getAI() && !otherObj->getAI()->isMoving() )
+		if( otherObj && otherObj->getAI() && !otherObj->getAI()->isMoving() && !otherObj->isAIHaltedByDisable() )
 		{
 			if( otherObj->getAI()->isAttacking() )
 			{
@@ -13627,6 +14220,19 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 	Int startTimeMS = Clock_Milliseconds_Coarse();
 #endif
 	if (originalPath==NULL) return NULL;
+	if (obj && originalPath->getLastNode()) {
+		Path *flowPatch = createFlowFieldPath(
+			obj,
+			locomotorSet,
+			obj->getPosition(),
+			originalPath->getLastNode()->getPosition(),
+			TRUE,
+			NULL
+		);
+		if (flowPatch != NULL) {
+			return flowPatch;
+		}
+	}
 	Bool centerInCell;
 	Int radius;
 	getRadiusAndCenter(obj, radius, centerInCell);
@@ -13863,6 +14469,8 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 			Coord3D testPos = curPos;
 			testPos.x += delta.x*i*0.5f;
 			testPos.y += delta.y*i*0.5f;
+			// the range from here depends on the height here (isGoalPosWithinAttackRange)
+			testPos.z = TheTerrainLogic->getLayerHeight( testPos.x, testPos.y, obj->getLayer() );
 
 			ICoord2D cellNdx;
 			worldToCell(&testPos, &cellNdx);
@@ -14718,6 +15326,8 @@ void Pathfinder::restoreCellGround( void )
 void Pathfinder::loadPostProcess( void )
 {
 	restoreCellGround();
+	if (m_flowField && m_map)
+		m_flowField->initFromMap(m_map, m_layers, m_extent, m_clearance);
 	m_zoneManager.loadPostProcess();
 	m_loadedQueueLine.clear();
 

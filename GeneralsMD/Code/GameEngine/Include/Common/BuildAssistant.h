@@ -45,7 +45,6 @@
 class ThingTemplate;
 class Player;
 class Object;
-class GhostObject;
 
 // ------------------------------------------------------------------------------------------------
 // this enum is used for the construction percent of objects
@@ -109,27 +108,11 @@ enum LegalBuildCode : Int
 extern Bool BuildAssistant_shroudBlocksBuilding( CellShroudStatus status );
 
 //-------------------------------------------------------------------------------------------------
-/** Is this object one the player at this machine has no picture of: shrouded, or a unit in the fog,
-	* or a building the fog closed over before he ever saw it?  Client feedback only - the shroud
+/** Is this object one the player at this machine does not see now: shrouded, stealthed, or an
+	* enemy in the fog, his remembered buildings included?  Client feedback only - the shroud
 	* status it reads is filled per machine and is not lockstep. */
 //-------------------------------------------------------------------------------------------------
 extern Bool BuildAssistant_isHiddenFromLocalPlayer( const Object *obj );
-
-//-------------------------------------------------------------------------------------------------
-/** The other half of that picture: a building that died where the local player could not see it
-	* is still drawn for him from its ghost, and its footprint stands until he looks there again.
-	* Fills ghosts with up to maxGhosts such ghosts touching the partition cells within radius of
-	* center and returns how many.  Client only, like the test above. */
-//-------------------------------------------------------------------------------------------------
-extern Int BuildAssistant_findDeadGhostsInFog( const Coord3D *center, Real radius,
-																							 const GhostObject **ghosts, Int maxGhosts );
-
-/// does the footprint a dead building's ghost remembers overlap this shape on the ground?
-extern Bool BuildAssistant_ghostOverlaps( const GhostObject *ghost, const Coord3D *pos,
-																					const GeometryInfo &geom, Real angle );
-
-/// does the placement grid wash this pathfinder cell red for that ghost?
-extern Bool BuildAssistant_ghostCoversCell( const GhostObject *ghost, Int cellX, Int cellY );
 
 //-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
@@ -226,8 +209,8 @@ public:
 	virtual Bool isPossibleToMakeUnit( Object *builder, const ThingTemplate *whatToBuild ) const;
 
 	/** The template the builder's own build button names for whatToBuild, which differs from it when
-		the two are reskins of each other: asked for an AmericaVehicleChinook, a Turkiye Supply Center
-		makes its TurkiyeVehicleChinook.  NULL when no button builds it. */
+		the two are reskins of each other: asked for one side's unit, a builder whose button names
+		that unit's reskin makes the reskin.  NULL when no button builds it. */
 	const ThingTemplate *findBuildButtonTemplate( Object *builder, const ThingTemplate *whatToBuild ) const;
 
 	/** Whether the builder's own command bar offers the player a button for whatToBuild: a build

@@ -33,6 +33,7 @@
 
 #include "Lib/BaseType.h"
 #include "Common/AsciiString.h"
+#include "Common/UnicodeString.h"
 
 #include <vector>
 
@@ -73,6 +74,10 @@ const Int MAP_PICKER_NAME_ROOM = 50;	///< two lines of name under the picture
 MapPickerShape MapPickerGridShape( Int left, Int right, Int top, Int bottom, Int startColumns );
 /// the first row on screen as a list opens: the picked row's row the last one shown, or the top
 Int MapPickerFirstRow( Int picked, Int columns, Int rows, Int total );
+/// keyboard navigation on the grid: next selected row index after moving by (deltaRow, deltaCol)
+Int MapPickerMoveSelection( Int picked, Int total, Int columns, Int deltaRow, Int deltaCol );
+/// handle arrow keys, Page Up/Down, Home/End and Enter for the active picker grid; TRUE if consumed
+Bool MapPickerHandleKey( UnsignedByte key, UnsignedByte state );
 /// a tile on the 1080 board and the list row it shows
 struct MapPickerTile
 {
@@ -88,6 +93,7 @@ Bool RandomMapTabIsOpen( void );
 /// the shipped map a type list row stands for, empty for Surprise me
 AsciiString RandomMapTabTemplateAt( Int row );
 AsciiString RandomMapTabTemplate( void );
+UnicodeString RandomMapTabChoiceName( void );	///< the picked type-list row's label: a theme, Symmetric or Surprise me
 Int RandomMapTabSize( void );
 /// the players a generated map is built for, the room's seated players, two to eight
 Int RandomMapTabPlayers( void );

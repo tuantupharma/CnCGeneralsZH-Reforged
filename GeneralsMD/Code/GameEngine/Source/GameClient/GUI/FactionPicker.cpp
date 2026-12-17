@@ -32,6 +32,10 @@
 // Custom Selection ticks the Random pool.  A ticked pool goes into the seat's faction number
 // (EncodeRandomPool, GameInfo.h), which every room already sends to the host and the host to every
 // player, so the draw at the start of the match sees the same pool on every machine.
+//
+// In touch mode the screen is a sheet over the whole safe area instead (TouchBox::Sheet, "the touch
+// sheet" below): BACK and the title in its bar, the armies as picture tiles filling its body, and one
+// tap picks.
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
@@ -59,8 +63,10 @@
 #include "GameClient/Image.h"
 #include "GameClient/KeyDefs.h"
 #include "GameClient/Mouse.h"
+#include "GameClient/TouchBox.h"
 #include "GameClient/UIStyle.h"
 #include "GameNetwork/GameInfo.h"
+#include "GameNetwork/GUIUtil.h"
 
 #include <vector>
 
@@ -194,8 +200,10 @@ static Int heightOf( GameFont *font )
 	return h;
 }
 
-static Int fpx( Int length ) { return UIStyle::pxOn( (Real)length, TheDisplay->getWidth(), TheDisplay->getHeight() ); }
-static IRegion2D board( Int l, Int t, Int r, Int b ) { return UIStyle::boardRect( l, t, r, b ); }
+// opened from a phone room the picker spreads over the touch board through the room's panel lens
+static Int fpx( Int length ) { return LobbyRoomPx( (Real)length ); }
+static const Int PICKER_TOUCH_TITLE_LEFT = 84;		///< the picker has no top-left BACK, its title starts at the inset
+static IRegion2D board( Int l, Int t, Int r, Int b ) { return LobbyLensRect( LOBBY_LENS_PANEL, l, t, r, b ); }
 static Int boxWidth( const IRegion2D &box ) { return box.hi.x - box.lo.x; }
 static Int boxHeight( const IRegion2D &box ) { return box.hi.y - box.lo.y; }
 static const Color SHADE = GameMakeColor( 0, 0, 0, 160 );
@@ -312,7 +320,7 @@ static Bool isDrawn( const PickerCell &cell )
 {
 	if( s_custom )
 		return isTicked( cell );
-	return cell.poolBit >= 0 && !ThePlayerTemplateStore->getNthPlayerTemplate( cell.pick )->isRandomExcluded();
+	return cell.poolBit >= 0;
 }
 
 /// the pool bits of the armies the box lists; a template it hides keeps a bit nobody can untick
@@ -368,8 +376,7 @@ static Bool canConfirm( void )
 	return s_focus >= 0 || !s_custom || tickedCount() > 0;
 }
 
-/// a side with a RANDOM key: two or more armies a Random can be; a lone army a plain Random never
-/// draws (Turkiye) says EXPERIMENTAL instead
+/// a side with a RANDOM key: two or more armies a Random can be
 static Bool hasSideKey( const PickerGroup &g )
 {
 	Int drawable = 0;
@@ -378,17 +385,9 @@ static Bool hasSideKey( const PickerGroup &g )
 	return drawable > 1;
 }
 
-static Bool isExperimental( const PickerGroup &g )
-{
-	if( g.cells.size() != 1 || s_cells[ g.cells[ 0 ] ].pick == PLAYERTEMPLATE_OBSERVER )
-		return FALSE;
-	return ThePlayerTemplateStore->getNthPlayerTemplate( s_cells[ g.cells[ 0 ] ].pick )->isRandomExcluded();
-}
-
 //-------------------------------------------------------------------------------------------------
 /** The armies in the box, each under the first army of its side: a general's Side begins with his
-	* side's ("AmericaLaserGeneral" under "America"), so Turkiye, on America's BaseSide but a side of its
-	* own, heads its own group. */
+	* side's ("AmericaLaserGeneral" under "America"). */
 static void buildCells( void )
 {
 	std::vector<Int> candidates;
@@ -567,7 +566,7 @@ static void drawTile( Int index, Bool hovered )
 	}
 
 	// the name, broken at a space onto two lines when one is too narrow, the last cut at its end
-	GameFont *font = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT + 1 );
+	GameFont *font = LobbyMenuFont( UIStyle::MENU_TEXT_HINT + 1 );
 	std::vector<UnicodeString> lines;
 	UIStyle::wrapLines( cell.name, boxWidth( r ) - fpx( 14 ), measureIn, font, lines );
 	if( lines.size() > 2 )
@@ -629,7 +628,7 @@ static void drawGroupHead( Int group, const ICoord2D &mouse )
 		drawTickBox( g.tickBox, FactionPickerSideTicked( s_mask, g.mask ), isInside( g.tickBox, mouse.x, mouse.y ) );
 		x = LEFT + 34;
 	}
-	GameFont *nameFont = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY, TRUE );
+	GameFont *nameFont = LobbyMenuFont( UIStyle::MENU_TEXT_BODY, TRUE );
 	const UnicodeString name = UIStyle::capitals( observer ? TheGameText->fetch( "GUI:Observer" ) : g.name );
 	drawIn( key, UIStyle::fitText( name, nameFont, fpx( LEFT + HEAD_WIDTH - 8 - x ) ), nameFont, board( x, g.top + 2, LEFT + HEAD_WIDTH - 8, g.top + 30 ),
 		UIStyle::ACTIVE );
@@ -646,17 +645,12 @@ static void drawGroupHead( Int group, const ICoord2D &mouse )
 		count = TheGameText->fetch( "GUI:FactionPickObserverHead" );
 	else
 		count.format( TheGameText->fetch( "GUI:FactionPickInDraw" ).str(), inDraw, drawable );
-	GameFont *line = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
+	GameFont *line = LobbyMenuFont( UIStyle::MENU_TEXT_HINT );
 	drawIn( key + 1, UIStyle::fitText( count, line, fpx( LEFT + HEAD_WIDTH - 8 - x ) ), line, board( x, g.top + 32, LEFT + HEAD_WIDTH - 8, g.top + 52 ),
 		inDraw > 0 || observer ? UIStyle::INK : UIStyle::MUTED );
 
-	GameFont *caps = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
-	if( isExperimental( g ) )
-	{
-		const IRegion2D at = board( LEFT, g.top + 60, LEFT + HEAD_WIDTH - 8, g.top + 80 );
-		tracked( TheGameText->fetch( "GUI:FactionPickExperimental" ), caps, at.lo.x, at.lo.y, UIStyle::MUTED, 1.0f );
-	}
-	else if( hasSideKey( g ) )
+	GameFont *caps = LobbyMenuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	if( hasSideKey( g ) )
 	{
 		// what a click on the side's name did before, said on a key: that side alone, at random
 		const Bool lit = s_custom && poolSide() == group;
@@ -682,44 +676,31 @@ static void drawGroupHead( Int group, const ICoord2D &mouse )
 		// the side's own line from the game in the head's free height
 		const PickerCell &lead = s_cells[ g.cells[ 0 ] ];
 		const Int top = g.top + 60 + KEY_HEIGHT + 10;
-		GameFont *note = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL );
+		GameFont *note = LobbyMenuFont( UIStyle::MENU_TEXT_LABEL );
 		const Int lines = max( 0, ( g.bottom - top ) / 19 );
 		if( lines > 0 && !lead.strategy.isEmpty() )
 			drawWrapped( key + 4, sentence( lead.strategy ), note, LEFT, top, LEFT + HEAD_WIDTH - 12, 19, min( 3, lines ), UIStyle::MUTED );
 	}
 
-	// a side of one army uses the row's free width: Turkiye's never drawn by a plain Random, the
-	// Observer what an observer gets
-	if( g.cells.size() == 1 )
+	// the Observer's row uses its free width for what an observer gets
+	if( g.cells.size() == 1 && observer )
 	{
 		const PickerCell &only = s_cells[ g.cells[ 0 ] ];
-		Int fx = 0, fy = 0;
-		{
-			const UIStyle::BoardFit fit = UIStyle::boardFit( TheDisplay->getWidth(), TheDisplay->getHeight() );
-			const Real scale = fit.scale > 0.0f ? fit.scale : 1.0f;
-			fx = REAL_TO_INT( ( only.box.hi.x - fit.x ) / scale + 0.5f ) + 24;
-			fy = g.top + 8;
-		}
-		GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
+		Int fx = 0, unusedY = 0;
+		LobbyLensUnmap( LOBBY_LENS_PANEL, only.box.hi.x, only.box.lo.y, &fx, &unusedY );
+		fx += 24;
+		const Int fy = g.top + 8;
+		GameFont *body = LobbyMenuFont( UIStyle::MENU_TEXT_HINT );
 		const Int lines = max( 1, ( g.bottom - fy ) / 22 );
-		if( observer )
-		{
-			const Int y = drawWrapped( key + 2, TheGameText->fetch( "GUI:FactionPickObserverLine" ), body, fx, fy, LIST_RIGHT, 22, 1, UIStyle::INK );
-			drawWrapped( key + 5, TheGameText->fetch( "GUI:FactionPickObserverMore" ), body, fx, y + 6, LIST_RIGHT, 22, max( 1, min( 3, lines - 2 ) ), UIStyle::MUTED );
-		}
-		else if( isExperimental( g ) )
-		{
-			const Int y = drawWrapped( key + 2, TheGameText->fetch( "GUI:FactionPickTurkiyeLeft" ), body, fx, fy, LIST_RIGHT, 22, 2, UIStyle::MUTED );
-			if( !only.strategy.isEmpty() )
-				drawWrapped( key + 5, sentence( only.strategy ), body, fx, y + 6, LIST_RIGHT, 22, max( 1, min( 3, ( g.bottom - y - 10 ) / 22 ) ), UIStyle::INK );
-		}
+		const Int y = drawWrapped( key + 2, TheGameText->fetch( "GUI:FactionPickObserverLine" ), body, fx, fy, LIST_RIGHT, 22, 1, UIStyle::INK );
+		drawWrapped( key + 5, TheGameText->fetch( "GUI:FactionPickObserverMore" ), body, fx, y + 6, LIST_RIGHT, 22, max( 1, min( 3, lines - 2 ) ), UIStyle::MUTED );
 	}
 }
 
 /// a section head: 14 px bold capitals in green, a lit rule under it when rule
 static Int drawSectionHead( const UnicodeString &words, Int left, Int top, Int right, Bool rule )
 {
-	GameFont *caps = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	GameFont *caps = LobbyMenuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
 	const IRegion2D at = board( left, top, right, top + 22 );
 	tracked( UIStyle::capitals( words ), caps, at.lo.x, at.lo.y + ( boxHeight( at ) - heightOf( caps ) ) / 2, UIStyle::ACTIVE,
 		UIStyle::MENU_LABEL_TRACKING );
@@ -749,7 +730,7 @@ static void drawTheDraw( void )
 	}
 	UnicodeString figure;
 	figure.format( u"%d", (Int)drawn.size() );
-	GameFont *figureFont = UIStyle::menuFont( UIStyle::MENU_TEXT_TEAM_FIGURE );
+	GameFont *figureFont = LobbyMenuFont( UIStyle::MENU_TEXT_TEAM_FIGURE );
 	DisplayString *s = text( key++, figure, figureFont );
 	const IRegion2D figureAt = board( DETAIL_LEFT, figureTop, DETAIL_LEFT + 120, figureTop + 48 );
 	Int figureW = 0, figureH = 0;
@@ -757,7 +738,7 @@ static void drawTheDraw( void )
 	s->draw( figureAt.lo.x, ( figureAt.lo.y + figureAt.hi.y - figureH ) / 2, UIStyle::INK, SHADE );
 	UnicodeString of;
 	of.format( TheGameText->fetch( "GUI:FactionPickOfArmies" ).str(), (Int)drawable.size() );
-	GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
+	GameFont *body = LobbyMenuFont( UIStyle::MENU_TEXT_BODY );
 	const IRegion2D ofAt = { { figureAt.lo.x + figureW + fpx( 12 ), board( 0, figureTop + 14, 0, 0 ).lo.y }, { board( DETAIL_LEFT + 300, 0, 0, 0 ).lo.x, board( 0, figureTop + 40, 0, 0 ).lo.y } };
 	drawIn( key++, of, body, ofAt, UIStyle::MUTED );
 
@@ -783,14 +764,16 @@ static void drawTheDraw( void )
 	const IRegion2D rule = board( DETAIL_LEFT, figureTop + 64, RIGHT, figureTop + 65 );
 	UIStyle::litLine( rule.lo.x, rule.lo.y, boxWidth( rule ), 1, UIStyle::FRAME );
 
-	// the pick's name in spaced capitals, and the line that says how the draw goes
+	// the pick's name in spaced capitals, and under Custom Selection the line that says how the draw goes
 	const Int nameTop = figureTop + 78;
-	GameFont *nameFont = UIStyle::menuFont( UIStyle::MENU_TEXT_ROW_FIGURE + 8, TRUE );
+	GameFont *nameFont = LobbyMenuFont( UIStyle::MENU_TEXT_ROW_FIGURE + 8, TRUE );
 	const IRegion2D nameAt = board( DETAIL_LEFT, nameTop, RIGHT, nameTop + 44 );
 	const UnicodeString name = UIStyle::fitText( UIStyle::capitals( pickName() ), nameFont, boxWidth( nameAt ) );
 	tracked( name, nameFont, nameAt.lo.x, nameAt.lo.y + ( boxHeight( nameAt ) - heightOf( nameFont ) ) / 2, UIStyle::INK, 2.0f );
-	drawIn( key++, UIStyle::fitText( TheGameText->fetch( s_custom ? "GUI:FactionPickCustomLine" : "GUI:FactionPickAllLine" ), body,
-		boxWidth( nameAt ) ), body, board( DETAIL_LEFT, nameTop + 48, RIGHT, nameTop + 74 ), UIStyle::INK );
+	if( s_custom )
+		drawIn( key, UIStyle::fitText( TheGameText->fetch( "GUI:FactionPickCustomLine" ), body,
+			boxWidth( nameAt ) ), body, board( DETAIL_LEFT, nameTop + 48, RIGHT, nameTop + 74 ), UIStyle::INK );
+	key++;
 
 	// the armies in the draw, one column of rows while five fit, else two
 	const Int listTop = drawSectionHead( TheGameText->fetch( "GUI:FactionPickInTheDraw" ), DETAIL_LEFT, nameTop + 90, RIGHT, TRUE );
@@ -800,8 +783,8 @@ static void drawTheDraw( void )
 	const Int perColumn = ( (Int)drawn.size() + columns - 1 ) / columns;
 	const Int rowHeight = min( 120, ( BODY_BOTTOM - listTop ) / perColumn );
 	const Int columnWidth = ( RIGHT - DETAIL_LEFT - ( columns - 1 ) * 20 ) / columns;
-	GameFont *rowName = UIStyle::menuFont( columns == 1 ? UIStyle::MENU_TEXT_ROW_FIGURE : UIStyle::MENU_TEXT_BODY );
-	GameFont *rowLine = UIStyle::menuFont( columns == 1 ? UIStyle::MENU_TEXT_HINT : UIStyle::MENU_TEXT_LABEL );
+	GameFont *rowName = LobbyMenuFont( columns == 1 ? UIStyle::MENU_TEXT_ROW_FIGURE : UIStyle::MENU_TEXT_BODY );
+	GameFont *rowLine = LobbyMenuFont( columns == 1 ? UIStyle::MENU_TEXT_HINT : UIStyle::MENU_TEXT_LABEL );
 	for( Int k = 0; k < (Int)drawn.size() && key < TEXT_DETAIL + DETAIL_TEXTS - 4; k++ )
 	{
 		const PickerCell &cell = s_cells[ drawn[ k ] ];
@@ -849,7 +832,7 @@ static void drawGeneral( void )
 	const PickerCell &cell = s_cells[ s_focus ];
 	drawPicture( cell.portrait ? cell.portrait : cell.icon, board( DETAIL_LEFT, TABS_TOP, DETAIL_LEFT + PORTRAIT, TABS_TOP + PORTRAIT ) );
 	const Int x = DETAIL_LEFT + PORTRAIT + 24;
-	GameFont *nameFont = UIStyle::menuFont( UIStyle::MENU_TEXT_ROW_FIGURE + 4, TRUE );
+	GameFont *nameFont = LobbyMenuFont( UIStyle::MENU_TEXT_ROW_FIGURE + 4, TRUE );
 	std::vector<UnicodeString> lines;
 	UIStyle::wrapLines( UIStyle::capitals( cell.name ), fpx( RIGHT - x ), measureIn, nameFont, lines );
 	Int y = TABS_TOP - 4;
@@ -859,7 +842,7 @@ static void drawGeneral( void )
 		tracked( lines[ k ], nameFont, at.lo.x, at.lo.y + ( boxHeight( at ) - heightOf( nameFont ) ) / 2, UIStyle::INK, 1.6f );
 		y += 36;
 	}
-	GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
+	GameFont *body = LobbyMenuFont( UIStyle::MENU_TEXT_BODY );
 	if( !cell.strategy.isEmpty() )
 	{
 		y = drawWrapped( key, sentence( cell.strategy ), body, x, y + 6, RIGHT, 25, 4, UIStyle::INK ) + 14;
@@ -871,7 +854,7 @@ static void drawGeneral( void )
 	{
 		y = drawSectionHead( TheGameText->fetch( "GUI:FactionPickFeatures" ), x, y, RIGHT, TRUE ) + 2;
 		const Int rowHeight = max( 20, min( 30, ( TABS_TOP + PORTRAIT - y ) / (Int)features.size() ) );
-		GameFont *featureFont = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT + 1 );
+		GameFont *featureFont = LobbyMenuFont( UIStyle::MENU_TEXT_HINT + 1 );
 		for( size_t f = 0; f < features.size() && key < TEXT_DETAIL + 40; f++ )
 		{
 			const IRegion2D dot = board( x + 2, y + rowHeight / 2 - 2, x + 8, y + rowHeight / 2 + 2 );
@@ -894,8 +877,8 @@ static void drawGeneral( void )
 	const Int listTop = drawSectionHead( head, DETAIL_LEFT, TABS_TOP + PORTRAIT + 22, RIGHT, TRUE );
 	const Int others = (Int)side->cells.size() - 1;
 	const Int rowHeight = min( 90, ( BODY_BOTTOM - listTop ) / others );
-	GameFont *rowName = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY + 2 );
-	GameFont *rowLine = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
+	GameFont *rowName = LobbyMenuFont( UIStyle::MENU_TEXT_BODY + 2 );
+	GameFont *rowLine = LobbyMenuFont( UIStyle::MENU_TEXT_HINT );
 	Int row = 0;
 	key = TEXT_DETAIL + 48;
 	for( size_t each = 0; each < side->cells.size(); each++ )
@@ -920,15 +903,13 @@ static void drawTooltip( Int index )
 {
 	const PickerCell &cell = s_cells[ index ];
 	const UnicodeString words = cell.strategy.isEmpty() ? TheGameText->fetch( "GUI:FactionPickObserverLine" ) : sentence( cell.strategy );
-	GameFont *font = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
+	GameFont *font = LobbyMenuFont( UIStyle::MENU_TEXT_HINT );
 	std::vector<UnicodeString> lines;
 	UIStyle::wrapLines( words, fpx( TIP_WIDTH - 28 ), measureIn, font, lines );
 	const Int count = min( 6, (Int)lines.size() );
-	const UIStyle::BoardFit fit = UIStyle::boardFit( TheDisplay->getWidth(), TheDisplay->getHeight() );
-	const Real scale = fit.scale > 0.0f ? fit.scale : 1.0f;
-	const Int tileLeft = REAL_TO_INT( ( cell.box.lo.x - fit.x ) / scale + 0.5f );
-	const Int tileTop = REAL_TO_INT( ( cell.box.lo.y - fit.y ) / scale + 0.5f );
-	const Int tileBottom = REAL_TO_INT( ( cell.box.hi.y - fit.y ) / scale + 0.5f );
+	Int tileLeft = 0, tileTop = 0, tileRight = 0, tileBottom = 0;
+	LobbyLensUnmap( LOBBY_LENS_PANEL, cell.box.lo.x, cell.box.lo.y, &tileLeft, &tileTop );
+	LobbyLensUnmap( LOBBY_LENS_PANEL, cell.box.hi.x, cell.box.hi.y, &tileRight, &tileBottom );
 	const Int height = 14 + 26 + 21 * count + 10;
 	const Int x = min( tileLeft, PANEL_RIGHT - 20 - TIP_WIDTH );
 	const Int y = tileTop - height - 8 > TABS_BOTTOM ? tileTop - height - 8 : tileBottom + 8;
@@ -936,16 +917,286 @@ static void drawTooltip( Int index )
 	const IRegion2D r = board( x, y, x + TIP_WIDTH, y + height );
 	fillBox( r, GameMakeColor( 4, 6, 12, 240 ) );
 	frameBox( r, UIStyle::EDGE );
-	drawIn( TEXT_TIP, cell.name, UIStyle::menuFont( UIStyle::MENU_TEXT_BODY ), board( x + 14, y + 10, x + TIP_WIDTH - 14, y + 36 ), UIStyle::INK );
+	drawIn( TEXT_TIP, cell.name, LobbyMenuFont( UIStyle::MENU_TEXT_BODY ), board( x + 14, y + 10, x + TIP_WIDTH - 14, y + 36 ), UIStyle::INK );
 	for( Int k = 0; k < count; k++ )
 		drawIn( TEXT_TIP + 1 + k, lines[ k ], font, board( x + 14, y + 40 + k * 21, x + TIP_WIDTH - 14, y + 40 + ( k + 1 ) * 21 ), UIStyle::MUTED );
 }
 
 static void drawKey( Int key, const IRegion2D &box, const UnicodeString &words, Bool enabled, Bool primary, const ICoord2D &mouse )
 {
-	DisplayString *label = text( key, words, UIStyle::menuFont( UIStyle::MENU_TEXT_KEY, TRUE ) );
+	DisplayString *label = text( key, words, LobbyMenuFont( UIStyle::MENU_TEXT_KEY, TRUE ) );
 	const UIStyle::KeyState state = !enabled ? UIStyle::KEY_DISABLED : ( isInside( box, mouse.x, mouse.y ) ? UIStyle::KEY_HOVER : UIStyle::KEY_NORMAL );
 	UIStyle::menuKey( box, label, state, primary );
+}
+
+//-------------------------------------------------------------------------------------------------
+// The touch sheet (docs/plans/ANDROID-TOUCH-MENUS.md, the owner's 2026-12-04 rule that an opened
+// panel fills the safe area): one row a side, its Random of that side first, then its armies; the
+// lone armies (the Observer) share a last row after Random.  Every tile is a picture with
+// its name on it, the tiles of a row share its width, the rows the body's height.  No tabs, no
+// tooltip, no key hints: a tap on a tile is the pick, and the Custom Selection pool stays the desktop's.
+//-------------------------------------------------------------------------------------------------
+static const Int TOUCH_NONE = -1, TOUCH_BACK = -2, TOUCH_RANDOM = -3, TOUCH_SIDE = -10;
+static IRegion2D s_randomBox;					///< the touch sheet's Random
+static Int s_touchPress = TOUCH_NONE;	///< the tile a finger went down on
+
+static Bool touchSheet( void ) { return TouchUI_enabled(); }
+
+static void layoutTouch( void )
+{
+	const TouchBox::Sheet s = TouchBox::sheet( FALSE );
+	std::vector< std::vector< Int > > rows;
+	std::vector< Int > lone;
+	lone.push_back( TOUCH_RANDOM );
+	for( size_t group = 0; group < s_groups.size(); group++ )
+	{
+		const PickerGroup &g = s_groups[ group ];
+		if( g.cells.size() < 2 )
+		{
+			lone.insert( lone.end(), g.cells.begin(), g.cells.end() );
+			continue;
+		}
+		std::vector< Int > row;
+		if( hasSideKey( g ) )
+			row.push_back( TOUCH_SIDE - (Int)group );
+		row.insert( row.end(), g.cells.begin(), g.cells.end() );
+		rows.push_back( row );
+	}
+	rows.push_back( lone );
+
+	const Int count = (Int)rows.size();
+	const Int rowHeight = ( boxHeight( s.body ) - ( count - 1 ) * s.gap ) / count;
+	for( Int r = 0; r < count; r++ )
+	{
+		const Int across = (Int)rows[ r ].size();
+		const Int width = ( boxWidth( s.body ) - ( across - 1 ) * s.gap ) / across;
+		const Int top = s.body.lo.y + r * ( rowHeight + s.gap );
+		for( Int k = 0; k < across; k++ )
+		{
+			const Int left = s.body.lo.x + k * ( width + s.gap );
+			const IRegion2D box = MenuBox::region( left, top, left + width, top + rowHeight );
+			const Int item = rows[ r ][ k ];
+			if( item == TOUCH_RANDOM )
+				s_randomBox = box;
+			else if( item >= 0 )
+				s_cells[ item ].box = box;
+			else
+				s_groups[ TOUCH_SIDE - item ].keyBox = box;
+		}
+	}
+}
+
+/// the tile under a screen point: BACK, Random, a side's Random (TOUCH_SIDE - its group), an army, or none
+static Int touchItemAt( Int x, Int y )
+{
+	if( TouchBox::holds( TouchBox::sheet( FALSE ).back, x, y ) )
+		return TOUCH_BACK;
+	if( isInside( s_randomBox, x, y ) )
+		return TOUCH_RANDOM;
+	for( size_t group = 0; group < s_groups.size(); group++ )
+	{
+		if( s_groups[ group ].cells.size() > 1 && hasSideKey( s_groups[ group ] ) && isInside( s_groups[ group ].keyBox, x, y ) )
+			return TOUCH_SIDE - (Int)group;
+	}
+	return cellAt( x, y );
+}
+
+/// pictures side by side across a box, each covering its share: one for an army, a Random's mosaic
+static void drawMosaic( const std::vector< const Image * > &images, const IRegion2D &r )
+{
+	const Int n = (Int)images.size();
+	for( Int k = 0; k < n; k++ )
+	{
+		const Int x0 = r.lo.x + boxWidth( r ) * k / n;
+		const Int x1 = r.lo.x + boxWidth( r ) * ( k + 1 ) / n;
+		UIStyle::coverImage( images[ k ], x0, r.lo.y, x1 - x0, boxHeight( r ) );
+	}
+}
+
+/// a touch tile's picture width, and whether the name sits beside it rather than on a band at its foot
+static Int touchPictureWidth( const IRegion2D &r ) { return min( boxWidth( r ), boxHeight( r ) * 3 / 2 ); }
+static Bool touchNameBeside( const IRegion2D &r ) { return boxWidth( r ) - touchPictureWidth( r ) >= TouchBox::dp( 140.0f ); }
+static Int touchNameLeft( const IRegion2D &r )
+{
+	return ( touchNameBeside( r ) ? r.lo.x + touchPictureWidth( r ) : r.lo.x ) + TouchBox::dp( 12.0f );
+}
+static Int touchNameWidest( const IRegion2D &r ) { return r.hi.x - TouchBox::dp( 12.0f ) - touchNameLeft( r ); }
+
+/// width as drawn (the text's extents), the measure fitText abbreviates by, so a line the wrap kept whole
+/// is never abbreviated after it
+static Int measureDrawn( const UnicodeString &words, void *font )
+{
+	if( s_measure == NULL )
+		s_measure = TheDisplayStringManager->newDisplayString();
+	if( s_measure->getFont() != (GameFont *)font )
+		s_measure->setFont( (GameFont *)font );
+	s_measure->setText( words );
+	Int w = 0, h = 0;
+	s_measure->getSize( &w, &h );
+	return w;
+}
+
+/** a tile's name broken at spaces to its width in font (wrapLines appends, so lines starts empty).
+	* split: a name that would sit on one line breaks before its last word all the same ("China Tank /
+	* General"), so a sheet where one name needs two lines sets every name on two */
+static void touchNameLines( const UnicodeString &name, const IRegion2D &r, GameFont *font, std::vector< UnicodeString > &lines,
+	Bool split = FALSE )
+{
+	lines.clear();
+	Int widest = touchNameWidest( r );
+	if( split )
+		widest = min( widest, measureDrawn( name, font ) - 1 );
+	UIStyle::wrapLines( name, widest, measureDrawn, font, lines );
+}
+
+/// whether a name sits whole on at most two lines of a tile in font
+static Bool touchNameFits( const UnicodeString &name, const IRegion2D &r, GameFont *font )
+{
+	std::vector< UnicodeString > lines;
+	touchNameLines( name, r, font, lines );
+	if( lines.size() > 2 )
+		return FALSE;
+	for( size_t k = 0; k < lines.size(); k++ )
+	{
+		if( measureDrawn( lines[ k ], font ) > touchNameWidest( r ) )
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/** A touch tile: its picture covering it, the name on a dark band at its foot; a tile much wider than
+	* its picture wants keeps the picture at its left and the name beside it.  The name takes two lines
+	* in font, the sheet's one size for every tile, and only past two the language's abbreviation; split
+	* as touchNameLines. */
+static void drawTouchTile( const IRegion2D &r, const std::vector< const Image * > &images, const UnicodeString &name, Int key,
+	Bool current, Bool pressed, GameFont *font, Bool split )
+{
+	fillBox( r, GameMakeColor( 6, 8, 12, 255 ) );
+	const Bool beside = touchNameBeside( r );
+	IRegion2D picture = r;
+	if( beside )
+		picture.hi.x = r.lo.x + touchPictureWidth( r );
+	drawMosaic( images, picture );
+
+	const Int pad = TouchBox::dp( 12.0f );
+	const Int textLeft = touchNameLeft( r );
+	const Int widest = touchNameWidest( r );
+	std::vector< UnicodeString > lines;
+	touchNameLines( name, r, font, lines, split );
+	if( lines.size() > 2 )
+	{
+		for( size_t k = 2; k < lines.size(); k++ )
+		{
+			lines[ 1 ].concat( u" " );
+			lines[ 1 ].concat( lines[ k ] );
+		}
+		lines.resize( 2 );
+	}
+	const Int pitch = heightOf( font ) + TouchBox::dp( 2.0f );
+	const Int textHeight = pitch * (Int)lines.size();
+	Int y = ( r.lo.y + r.hi.y - textHeight ) / 2;
+	if( !beside && !lines.empty() )
+	{
+		const Int bandTop = r.hi.y - textHeight - 2 * TouchBox::dp( 6.0f );
+		fillBox( MenuBox::region( r.lo.x, bandTop, r.hi.x, r.hi.y ), GameMakeColor( 0, 0, 0, 190 ) );
+		y = bandTop + TouchBox::dp( 6.0f );
+	}
+	for( size_t k = 0; k < lines.size(); k++ )
+	{
+		drawIn( key + (Int)k, UIStyle::fitText( lines[ k ], font, widest ), font, MenuBox::region( textLeft, y, r.hi.x - pad, y + pitch ),
+			UIStyle::INK, !beside );
+		y += pitch;
+	}
+
+	if( pressed )
+		fillBox( r, GameMakeColor( 255, 255, 255, 40 ) );
+	if( current )
+	{
+		const Int line = max( 2, TouchBox::dp( 2.0f ) );
+		UIStyle::litLine( r.lo.x, r.lo.y, boxWidth( r ), line, UIStyle::EDGE_LIT );
+		UIStyle::litLine( r.lo.x, r.hi.y - line, boxWidth( r ), line, UIStyle::EDGE_LIT );
+		UIStyle::litLine( r.lo.x, r.lo.y, line, boxHeight( r ), UIStyle::EDGE_LIT );
+		UIStyle::litLine( r.hi.x - line, r.lo.y, line, boxHeight( r ), UIStyle::EDGE_LIT );
+		const Int tick = TouchBox::dp( 24.0f );
+		drawTickBox( MenuBox::region( r.hi.x - line - tick, r.lo.y + line, r.hi.x - line, r.lo.y + line + tick ), TRUE, FALSE );
+	}
+	else
+		frameBox( r, UIStyle::withAlpha( UIStyle::FRAME, 150 ) );
+}
+
+static const Image *tilePicture( const PickerCell &cell )
+{
+	return cell.portrait ? cell.portrait : cell.icon;
+}
+
+static void drawTouch( void )
+{
+	const TouchBox::Sheet s = TouchBox::sheet( FALSE );
+	const ICoord2D mouse = TheMouse->getMouseStatus()->pos;
+	const Int held = s_pressedHere && touchItemAt( mouse.x, mouse.y ) == s_touchPress ? s_touchPress : TOUCH_NONE;
+	GameFont *titleFont = TouchUI_font( TOUCH_TEXT_TITLE_DP, TRUE );
+	const UnicodeString title = UIStyle::fitText( UIStyle::capitals( TheGameText->fetch( "GUI:FactionPickTitle" ) ), titleFont, boxWidth( s.title ) );
+	TouchBox::drawSheet( s, text( TEXT_TITLE, title, titleFont ), held == TOUCH_BACK ? UIStyle::KEY_PRESSED : UIStyle::KEY_NORMAL, FALSE );
+
+	// one size for every tile's name: body when every name sits whole on two lines, else the small size
+	const UnicodeString randomName = TheGameText->fetch( "GUI:Random" );
+	std::vector< UnicodeString > sideNames( s_groups.size() );
+	GameFont *font = TouchBox::body();
+	Bool fits = touchNameFits( randomName, s_randomBox, font );
+	for( size_t group = 0; group < s_groups.size(); group++ )
+	{
+		const PickerGroup &g = s_groups[ group ];
+		if( g.cells.size() < 2 || !hasSideKey( g ) )
+			continue;
+		sideNames[ group ].format( TheGameText->fetch( "GUI:FactionPickRandomSide" ).str(), g.name.str() );
+		fits = fits && touchNameFits( sideNames[ group ], g.keyBox, font );
+	}
+	for( size_t each = 0; each < s_cells.size() && fits; each++ )
+		fits = touchNameFits( s_cells[ each ].name, s_cells[ each ].box, font );
+	if( !fits )
+		font = TouchBox::label( FALSE );
+
+	// one line count for every army's name: when any of them takes two, all of them do
+	Bool split = FALSE;
+	std::vector< UnicodeString > lines;
+	for( size_t each = 0; each < s_cells.size() && !split; each++ )
+	{
+		touchNameLines( s_cells[ each ].name, s_cells[ each ].box, font, lines );
+		split = lines.size() > 1;
+	}
+
+	// Random: a strip of every side a plain Random draws from
+	std::vector< const Image * > images;
+	for( size_t group = 0; group < s_groups.size(); group++ )
+	{
+		if( hasSideKey( s_groups[ group ] ) )
+			images.push_back( tilePicture( s_cells[ s_groups[ group ].cells[ 0 ] ] ) );
+	}
+	drawTouchTile( s_randomBox, images, randomName, TEXT_DETAIL, s_focus < 0 && !s_custom, held == TOUCH_RANDOM, font, split );
+
+	// a side's Random: a strip of its armies
+	const Int pool = poolSide();
+	for( size_t group = 0; group < s_groups.size(); group++ )
+	{
+		const PickerGroup &g = s_groups[ group ];
+		if( g.cells.size() < 2 || !hasSideKey( g ) )
+			continue;
+		images.clear();
+		for( size_t each = 0; each < g.cells.size(); each++ )
+		{
+			if( s_cells[ g.cells[ each ] ].poolBit >= 0 )
+				images.push_back( tilePicture( s_cells[ g.cells[ each ] ] ) );
+		}
+		drawTouchTile( g.keyBox, images, sideNames[ group ], TEXT_GROUPS + GROUP_TEXTS * min( (Int)group, 7 ), s_focus < 0 && pool == (Int)group,
+			held == TOUCH_SIDE - (Int)group, font, split );
+	}
+
+	for( size_t each = 0; each < s_cells.size(); each++ )
+	{
+		images.assign( 1, tilePicture( s_cells[ each ] ) );
+		drawTouchTile( s_cells[ each ].box, images, s_cells[ each ].name, TEXT_CELLS + 2 * min( (Int)each, 47 ), s_focus == (Int)each,
+			held == (Int)each, font, split );
+	}
 }
 
 static void removeWindow( void );
@@ -959,12 +1210,17 @@ static void drawPicker( GameWindow *window, WinInstanceData *instData )
 			removeWindow();
 		return;
 	}
+	if( touchSheet() )
+	{
+		drawTouch();
+		return;
+	}
 	// the room stays up underneath for its updates, so the screen frosts all of its panel over it
 	const IRegion2D panel = board( PANEL_LEFT, PANEL_TOP, PANEL_RIGHT, PANEL_BOTTOM );
 	UIStyle::glass( panel, 230 );
 	UIStyle::frameA( panel );
-	UIStyle::menuHeader( text( TEXT_TITLE, UIStyle::capitals( TheGameText->fetch( "GUI:FactionPickTitle" ) ),
-		UIStyle::menuFont( UIStyle::MENU_TEXT_TITLE, TRUE ) ), NULL );
+	LobbyMenuHeader( text( TEXT_TITLE, UIStyle::capitals( TheGameText->fetch( "GUI:FactionPickTitle" ) ),
+		LobbyMenuFont( UIStyle::MENU_TEXT_TITLE, TRUE ) ), NULL, PICKER_TOUCH_TITLE_LEFT );
 
 	const ICoord2D mouse = TheMouse->getMouseStatus()->pos;
 	static const char *const tabs[] = { "GUI:FactionPickRandomAll", "GUI:FactionPickCustom" };
@@ -972,7 +1228,7 @@ static void drawPicker( GameWindow *window, WinInstanceData *instData )
 	for( Int tab = 0; tab < 2; tab++ )
 	{
 		DisplayString *label = text( TEXT_TABS + tab, UIStyle::capitals( TheGameText->fetch( tabs[ tab ] ) ),
-			UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL + 2, TRUE ) );
+			LobbyMenuFont( UIStyle::MENU_TEXT_LABEL + 2, TRUE ) );
 		UIStyle::menuTab( s_tabBox[ tab ], label, tabOn[ tab ], !tabOn[ tab ] && isInside( s_tabBox[ tab ], mouse.x, mouse.y ) );
 	}
 
@@ -998,7 +1254,7 @@ static void drawPicker( GameWindow *window, WinInstanceData *instData )
 	const IRegion2D rule = board( LEFT, FOOT_RULE, RIGHT, FOOT_RULE + 1 );
 	fillBox( rule, UIStyle::withAlpha( UIStyle::FRAME, 110 ) );
 	drawKey( TEXT_BACK, s_backBox, UIStyle::capitals( TheGameText->fetch( "GUI:Back" ) ), TRUE, FALSE, mouse );
-	GameFont *keyFont = UIStyle::menuFont( UIStyle::MENU_TEXT_KEY, TRUE );
+	GameFont *keyFont = LobbyMenuFont( UIStyle::MENU_TEXT_KEY, TRUE );
 	UnicodeString confirm;
 	confirm.format( TheGameText->fetch( "GUI:FactionPickConfirm" ).str(), pickName().str() );
 	confirm = UIStyle::capitals( confirm );
@@ -1010,7 +1266,7 @@ static void drawPicker( GameWindow *window, WinInstanceData *instData )
 		confirm = UIStyle::capitals( confirm );
 	}
 	drawKey( TEXT_CONFIRM, s_confirmBox, confirm, canConfirm(), TRUE, mouse );
-	GameFont *hintFont = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
+	GameFont *hintFont = LobbyMenuFont( UIStyle::MENU_TEXT_HINT );
 	const Int hintLeft = BACK_RIGHT + 16;
 	drawIn( TEXT_HINT, UIStyle::fitKey( s_custom ? "GUI:FactionPickHintTick" : "GUI:FactionPickHintPlay", hintFont, fpx( CONFIRM_LEFT - 12 - hintLeft ) ),
 		hintFont, board( hintLeft, FOOT_MIDDLE - 12, CONFIRM_LEFT - 12, FOOT_MIDDLE + 12 ), UIStyle::MUTED );
@@ -1122,6 +1378,22 @@ static void narrowToSide( Int side )
 	s_mask = s_groups[ side ].mask;
 }
 
+/// a tap on a touch tile: BACK closes, any other is the pick and closes the sheet with it
+static void touchPick( Int item )
+{
+	click();
+	if( item == TOUCH_BACK )
+	{
+		closePicker( TRUE );
+		return;
+	}
+	s_custom = FALSE;
+	s_focus = item >= 0 ? item : -1;
+	if( item <= TOUCH_SIDE )
+		narrowToSide( TOUCH_SIDE - item );
+	confirm();
+}
+
 static void pressAt( Int x, Int y )
 {
 	if( isInside( s_backBox, x, y ) )
@@ -1217,9 +1489,22 @@ static WindowMsgHandledType pickerInput( GameWindow *window, UnsignedInt msg, Wi
 			break;
 		case GWM_LEFT_DOWN:
 			s_pressedHere = TRUE;
+			if( touchSheet() )
+				s_touchPress = touchItemAt( x, y );
 			break;
 		case GWM_LEFT_UP:
 			DEBUG_LOG(( "FACTIONPICKER release at %d,%d, its press %s\n", x, y, s_pressedHere ? "here" : "elsewhere" ));
+			if( touchSheet() )
+			{
+				// a tap: the finger came up on the tile it went down on
+				const Int item = touchItemAt( x, y );
+				const Bool tap = s_pressedHere && item != TOUCH_NONE && item == s_touchPress;
+				s_pressedHere = FALSE;
+				s_touchPress = TOUCH_NONE;
+				if( tap )
+					touchPick( item );
+				break;
+			}
 			// only the release of a press the screen took acts: the click that opened it ended on the box
 			if( s_pressedHere )
 				releaseAt( x, y );
@@ -1285,12 +1570,16 @@ static void openPicker( GameWindow *combo )
 	s_focus = -1;
 	s_lastPressCell = -1;
 	s_pressedHere = FALSE;
+	s_touchPress = TOUCH_NONE;
 	for( size_t each = 0; each < s_cells.size(); each++ )
 	{
 		if( s_cells[ each ].pick == current )
 			s_focus = (Int)each;
 	}
-	layout();
+	if( touchSheet() )
+		layoutTouch();
+	else
+		layout();
 
 	s_window = TheWindowManager->winCreate( NULL, WIN_STATUS_ENABLED | WIN_STATUS_ABOVE, 0, 0,
 		TheDisplay->getWidth(), TheDisplay->getHeight(), pickerSystem );

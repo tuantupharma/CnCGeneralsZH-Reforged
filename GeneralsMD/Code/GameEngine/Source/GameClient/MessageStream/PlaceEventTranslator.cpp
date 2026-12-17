@@ -39,11 +39,11 @@
 
 #include "GameClient/CommandXlat.h"
 #include "GameClient/ControlBar.h"
-#include "GameClient/ControlBarSidebar.h"
 #include "GameClient/Drawable.h"
 #include "GameClient/Eva.h"
 #include "GameClient/Mouse.h"
 #include "GameClient/PlaceEventTranslator.h"
+#include "GameClient/TouchControls.h"
 
 #include "GameClient/DirectStrikeHud.h"
 #include "GameClient/DirectStrikeEndScreen.h"
@@ -77,6 +77,18 @@ static Bool getPlacementDrag( ICoord2D *start, ICoord2D *end )
 	ICoord2D mouse = TheMouse->getMouseStatus()->pos;
 
 	TheInGameUI->getPlacementPoints( start, NULL );
+
+	//
+	// Under the touch controls the press is the crosshair's own (TouchControls placeAtCrosshair) and the
+	// mouse is the finger on YERLEŞTİR, far off in the corner: read as a drag, it turned every structure
+	// to face that corner and threw away the heading the player had turned the ghost to.  The touch
+	// controls turn the ghost themselves (setPlacementAngle), so there is never a drag here.
+	//
+	if( TouchControls_enabled() )
+	{
+		*end = *start;
+		return FALSE;
+	}
 
 	Int x = mouse.x - start->x;
 	Int y = mouse.y - start->y;
@@ -186,12 +198,12 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 		//
 		case GameMessage::MSG_RAW_MOUSE_WHEEL:
 		{
-			// over the airlift panel it picks a unit's count and never zooms; a window under the pointer,
+			// over the observer board it steps the picked stat and never zooms; a window under the pointer,
 			// the menus and the chat among them, took the wheel before it got here
-			if( TheInGameUI->handleAirliftWheel( &msg->getArgument( 0 )->pixel, msg->getArgument( 1 )->real ) )
-				return DESTROY_MESSAGE;
-			// over the observer board it steps the picked stat and never zooms
 			if( TheInGameUI->handleConsoleWheel( &msg->getArgument( 0 )->pixel, msg->getArgument( 1 )->real ) )
+				return DESTROY_MESSAGE;
+			// over a superweapon tray that holds more than it shows it scrolls the tray
+			if( TheInGameUI->handleSuperweaponWheel( &msg->getArgument( 0 )->pixel, msg->getArgument( 1 )->real ) )
 				return DESTROY_MESSAGE;
 			if( TheInGameUI->getPendingPlaceType() && TheInGameUI->isPlacementAnchored() &&
 					TheInGameUI->placesRow() )
@@ -223,7 +235,8 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 			// the production and superweapon cells lie over the world, not in a window: take a press on
 			// one before placement, and long before selection makes a move order of it.  Ctrl cancels
 			m_cellClickTaken = FALSE;
-			if( DirectStrikeEndScreen_press( &msg->getArgument(0)->pixel, FALSE )
+			if( TheInGameUI->handleOverlayClick( &msg->getArgument(0)->pixel )
+					|| DirectStrikeEndScreen_press( &msg->getArgument(0)->pixel, FALSE )
 					|| DirectStrikeHud_press( &msg->getArgument(0)->pixel, FALSE )
 					|| MatchClock_press( &msg->getArgument(0)->pixel )
 					|| TheInGameUI->handleHudCellClick( &msg->getArgument(0)->pixel, TheKeyboard->isCtrl() ) )
@@ -537,12 +550,6 @@ GameMessageDisposition PlaceEventTranslator::translateGameMessage(const GameMess
 							placeMsg->appendLocationArgument( worldEnd );
 
 						}  // end if
-
-						// a structure put on the cursor from the sidebar with a builder chip picked goes to
-						// that builder, selected or not (the logic checks it is the player's and can)
-						const ObjectID namedBuilder = Sidebar_placementBuilder();
-						if( namedBuilder != INVALID_ID )
-							placeMsg->appendObjectIDArgument( namedBuilder );
 
 						//
 						// The order is on its way; the structure will not be on the ground for another

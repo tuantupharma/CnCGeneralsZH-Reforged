@@ -35,6 +35,7 @@
 #include "gamespy/ghttp/ghttp.h"
 
 #include "Common/AudioAffect.h"
+#include "Common/AudioEventRTS.h"
 #include "Common/AudioSettings.h"
 #include "Common/GameAudio.h"
 #include "Common/GameEngine.h"
@@ -76,6 +77,7 @@
 #include "GameClient/ShellHooks.h"
 #include "GameClient/GUICallbacks.h"
 #include "GameClient/GadgetListBox.h"
+#include "GameClient/TouchUI.h"
 #include "GameClient/UIStyle.h"
 #include "GameNetwork/FirewallHelper.h"
 #include "GameNetwork/IPEnumeration.h"
@@ -270,14 +272,12 @@ WindowLayout *OptionsLayout = NULL;
 // file, OptionsMenuClassic.wnd.  Network is System's last group and the Linux water rows are
 // in World's water group, so there is no page a machine cannot use.
 //-------------------------------------------------------------------------------------------------
-enum { OPTIONS_PAGE_COUNT = 8 };
+enum { OPTIONS_PAGE_COUNT = 6 };
 
 static const char *TheOptionsPageNames[ OPTIONS_PAGE_COUNT ] =
 {
 	"OptionsMenu.wnd:PageSystem",
 	"OptionsMenu.wnd:PageGraphics",
-	"OptionsMenu.wnd:PageWorld",
-	"OptionsMenu.wnd:PageEffects",
 	"OptionsMenu.wnd:PageAudio",
 	"OptionsMenu.wnd:PageControls",
 	"OptionsMenu.wnd:PageInterface",
@@ -288,8 +288,6 @@ static const char *TheOptionsTabNames[ OPTIONS_PAGE_COUNT ] =
 {
 	"OptionsMenu.wnd:TabSystem",
 	"OptionsMenu.wnd:TabGraphics",
-	"OptionsMenu.wnd:TabWorld",
-	"OptionsMenu.wnd:TabEffects",
 	"OptionsMenu.wnd:TabAudio",
 	"OptionsMenu.wnd:TabControls",
 	"OptionsMenu.wnd:TabInterface",
@@ -300,16 +298,19 @@ static GameWindow *		optionsPage[ OPTIONS_PAGE_COUNT ]	= { NULL };
 static GameWindow *		optionsTab[ OPTIONS_PAGE_COUNT ]	= { NULL };
 static NameKeyType		optionsTabID[ OPTIONS_PAGE_COUNT ] =
 {
-	NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID,
-	NAMEKEY_INVALID, NAMEKEY_INVALID
+	NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID, NAMEKEY_INVALID
 };
 
 // the screen's look, further down (menu package 8)
 static Bool lookLocked( GameWindow *control );
+static Bool lookMergedModel( GameWindow *control );
 static void lookShowViews( void );
 static void lookRefreshRows( void );
 static void lookShowPage( Int page );
 static void lookForget( void );
+static void lookSyncSearch( void );
+static Bool lookHandleEscape( void );
+static void lookClearSearch( void );
 
 // The Hotkeys page, OptionsMenuHotkeys.cpp.  Its keys are written on Accept like the rest.
 void OptionsHotkeysInit( void );
@@ -360,7 +361,9 @@ static void showOptionsPage( Int which )
 // shows its column again when it ends.  The main menu's logo and frame stay; they are the screen's
 // mark and its edge.
 //-------------------------------------------------------------------------------------------------
-enum { MAIN_MENU_COLUMN_COUNT = 7 };
+// The last three are the phone's: its leaving keys stand on the menu's parent at the top left, out of
+// the columns (MainMenu.cpp, dressMenu), and showed beside the options panel on a wide phone.
+enum { MAIN_MENU_COLUMN_COUNT = 10, MAIN_MENU_DESKTOP_COLUMNS = 7 };
 
 static const char *TheMainMenuColumnNames[ MAIN_MENU_COLUMN_COUNT ] =
 {
@@ -371,9 +374,13 @@ static const char *TheMainMenuColumnNames[ MAIN_MENU_COLUMN_COUNT ] =
 	"MainMenu.wnd:MapBorder4",
 	"MainMenu.wnd:MapBorder5",
 	"MainMenu.wnd:MapBorder6",
+	"MainMenu.wnd:ButtonExit",
+	"MainMenu.wnd:ButtonSingleBack",
+	"MainMenu.wnd:ButtonLoadReplayBack",
 };
 
 static Bool mainMenuColumnHidden[ MAIN_MENU_COLUMN_COUNT ] = { FALSE };
+static GameWindow *mainMenuHidden = NULL;		///< the phone's main menu, hidden whole under options
 static GameWinDrawFunc optionsPanelDraw = NULL;
 
 /** The main menu's parent window when the main menu is what options opened over, else NULL. */
@@ -390,7 +397,8 @@ static void hideMainMenuColumns( void )
 	GameWindow *mainMenu = mainMenuOnScreen();
 	if( mainMenu == NULL )
 		return;
-	for( Int i = 0; i < MAIN_MENU_COLUMN_COUNT; ++i )
+	const Int count = TouchUI_enabled() ? (Int)MAIN_MENU_COLUMN_COUNT : (Int)MAIN_MENU_DESKTOP_COLUMNS;
+	for( Int i = 0; i < count; ++i )
 	{
 		GameWindow *column = TheWindowManager->winGetWindowFromId( mainMenu, TheNameKeyGenerator->nameToKey( TheMainMenuColumnNames[ i ] ) );
 		// a mod's MainMenu.wnd is retail's: no MapBorder5 or MapBorder6
@@ -399,10 +407,24 @@ static void hideMainMenuColumns( void )
 		column->winHide( TRUE );
 		mainMenuColumnHidden[ i ] = TRUE;
 	}
+	// the phone's options are a full sheet: the rail and its wordmark go too, since without the desktop's
+	// blur they read through the glass (the parent draws them, no column does)
+	if( TouchUI_enabled() )
+	{
+		mainMenu->winHide( TRUE );
+		mainMenuHidden = mainMenu;
+	}
 }
 
 static void showMainMenuColumns( void )
 {
+	if( mainMenuHidden != NULL )
+	{
+		// still the main menu's parent only if the window manager still knows it by that name
+		if( TheWindowManager->winGetWindowFromId( NULL, TheNameKeyGenerator->nameToKey( "MainMenu.wnd:MainMenuParent" ) ) == mainMenuHidden )
+			mainMenuHidden->winHide( FALSE );
+		mainMenuHidden = NULL;
+	}
 	GameWindow *mainMenu = mainMenuOnScreen();
 	for( Int i = 0; i < MAIN_MENU_COLUMN_COUNT; ++i )
 	{
@@ -1192,7 +1214,8 @@ static void fillCatalogWidgets( void )
 		if (isModernWaterOption(def))
 		{
 			// Hidden as well as unfilled, so the quality slider leaves them with their page.
-			widget->winHide(!waterSettingsSupported);
+			if (!lookMergedModel(widget))
+				widget->winHide(!waterSettingsSupported);
 			if (!waterSettingsSupported) continue;
 		}
 
@@ -1208,13 +1231,9 @@ static void fillCatalogWidgets( void )
 		}
 		if (strcmp(def.iniKey, "CloudStyle") == 0)
 		{
-			// The display is initialized before the shell. Query when the menu
-			// opens so a reused layout also reflects the current device.
+			// CloudStyle is a hidden preset-driven model; keep it hidden, disable when unsupported.
 			const Bool supported = HazardCloud::Supported();
-			widget->winHide(!supported);
-			GameWindow *label = TheWindowManager->winGetWindowFromId(
-				NULL, NAMEKEY("OptionsMenu.wnd:LabelCloudStyle"));
-			if (label) label->winHide(!supported);
+			widget->winEnable(supported);
 			if (!supported) continue;
 		}
 
@@ -1229,8 +1248,21 @@ static void fillCatalogWidgets( void )
 			case OPTION_ENUM:
 			{
 				GadgetComboBoxReset( widget );
-				const Int shownHi = rayTracedShadowsHidden( def ) ? (Int)SHADOW_QUALITY_HIGH : def.hi;
-				for( Int entry = 0; entry <= shownHi - def.lo; ++entry )
+				// the entries the box offers: a shadow level no device here draws, the phone's Medium
+				// ceiling, the desktop's seven frame rates or the phone's 60 and 30
+				Int shownHi = rayTracedShadowsHidden( def ) ? (Int)SHADOW_QUALITY_HIGH : def.hi;
+				Int entries = shownHi - def.lo + 1;
+				if( strcmp( def.iniKey, "ShadowQuality" ) == 0 && TouchUI_enabled() )
+				{
+					shownHi = min( shownHi, phoneMaxShadowQuality() );
+					entries = shownHi - def.lo + 1;
+				}
+				if( strcmp( def.iniKey, "FrameRateLimit" ) == 0 )
+					entries = TouchUI_enabled() ? 2 : (Int)FRAME_RATE_LIMIT_30;
+				// 1, the removed sidebar, is no entry
+				if( strcmp( def.iniKey, "HudLayout" ) == 0 )
+					entries = HUD_LAYOUT_COUNT - 1;
+				for( Int entry = 0; entry < entries; ++entry )
 				{
 					AsciiString key;
 					key.format( "%s%d", def.labelKey, optionValueForEntry( def, entry ) );
@@ -1259,6 +1291,42 @@ static void fillCatalogWidgets( void )
 		GadgetComboBoxSetSelectedPos( findOptionWidget( *findOptionDef( "LightingStyle" ) ),
 			getEarlyOptionInt( "LightingStyle", LIGHTING_STYLE_CLASSIC, LIGHTING_STYLE_CLASSIC, LIGHTING_STYLE_REFORGED ) );
 		GadgetCheckBoxSetChecked( findOptionWidget( *findOptionDef( "VolumetricSmokeShadows" ) ), getEarlyOptionBool( "VolumetricSmokeShadows", false ) );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The phone's page (docs/plans/ANDROID-TOUCH-MENUS.md, "Phone options"): every row a phone never draws
+	* and the desktop's screen, mouse, HUD and Hotkeys go, the particle cap stops at the phone's ceiling.
+	* Run before the look builds its pages, so the rail counts what is left and the slider and Defaults
+	* take the hidden controls as locked.  Nothing with the flag off. */
+//-------------------------------------------------------------------------------------------------
+static void hidePhoneRows( void )
+{
+	// and the other way: the touch rows do nothing with a mouse
+	if( !TouchUI_enabled() )
+	{
+		static const char *const touchOnly[] = { "TouchDragSpeed", "TouchLayout" };
+		for( Int i = 0; i < ARRAY_SIZE( touchOnly ); ++i )
+			if( const OptionDef *def = findOptionDef( touchOnly[ i ] ) )
+				if( GameWindow *widget = findOptionWidget( *def ) )
+					widget->winHide( TRUE );
+		return;
+	}
+	for( Int i = 0; i < TheOptionCatalogCount; ++i )
+		if( optionHiddenOnPhone( TheOptionCatalog[ i ] ) )
+			if( GameWindow *widget = findOptionWidget( TheOptionCatalog[ i ] ) )
+				widget->winHide( TRUE );
+	GameWindow *desktopOnly[] = { comboBoxResolution, comboBoxMonitor, checkAlternateMouse, checkDoubleClickAttackMove,
+		optionsTab[ OPTIONS_PAGE_COUNT - 1 ] };
+	for( Int i = 0; i < ARRAY_SIZE( desktopOnly ); ++i )
+		if( desktopOnly[ i ] )
+			desktopOnly[ i ]->winHide( TRUE );
+	if( sliderParticleCap )
+	{
+		Int lo = 0, hi = 0;
+		GadgetSliderGetMinMax( sliderParticleCap, &lo, &hi );
+		TheWindowManager->winSendSystemMsg( sliderParticleCap, GSM_SET_MIN_MAX, lo, min( hi, phoneMaxParticleCount() ) );
+		GadgetSliderSetPosition( sliderParticleCap, TheGlobalData->m_maxParticleCount );
 	}
 }
 
@@ -1293,6 +1361,9 @@ static void readCatalogWidgets( OptionPreferences &out )
 		if (strcmp(def.iniKey, "WaterStyle") == 0 && !ModernWater::Supported())
 			continue;
 		if (isModernWaterOption(def) && !modernWaterSettingsSupported())
+			continue;
+		// a row the phone hides keeps its line: memory holds it off (forcePhoneOptions), the file stays the player's
+		if( TouchUI_enabled() && optionHiddenOnPhone( def ) )
 			continue;
 
 		Int value;
@@ -1629,7 +1700,8 @@ static void saveOptions( void )
 	// The catalog's controls, read back into GlobalData and onto Options.ini where the player changed
 	// them.  The monitor goes in with them, because a borderless window takes its size from it.
 	readCatalogWidgets( *pref );
-	const MonitorEntry monitor = selectedMonitor();
+	// the phone hides the monitor and the resolution: the platform layer owns its one screen
+	const MonitorEntry monitor = TouchUI_enabled() ? oldMonitor : selectedMonitor();
 	TheWritableGlobalData->m_monitor = monitor.device;
 
 	//
@@ -1799,7 +1871,7 @@ static void saveOptions( void )
 	xres = TheGlobalData->m_xResolution;
 	yres = TheGlobalData->m_yResolution;
 	bitDepth = TheDisplay->getBitDepth();
-	if( TheGlobalData->m_windowMode != WINDOW_MODE_BORDERLESS && index >= 0 && index < menuModeCount )
+	if( TheGlobalData->m_windowMode != WINDOW_MODE_BORDERLESS && index >= 0 && index < menuModeCount && !TouchUI_enabled() )
 	{
 		xres = menuModes[ index ].width;
 		yres = menuModes[ index ].height;
@@ -1928,7 +2000,8 @@ static void saveOptions( void )
 
 	//-------------------------------------------------------------------------------------------------
 	// mouse mode
-	// the box is the running mouse's, and only that mouse's line is written
+	// the box is the running mouse's, and only that mouse's line is written; the phone hides both boxes
+	if( !TouchUI_enabled() )
 	{
 		const Bool reforged = !TheGlobalData->isClassicMouse();
 		const Bool alternate = GadgetCheckBoxIsChecked(checkAlternateMouse);
@@ -1942,8 +2015,11 @@ static void saveOptions( void )
 	TheWritableGlobalData->m_clientRetaliationModeEnabled = GadgetCheckBoxIsChecked(checkRetaliation);
 	(*pref)["Retaliation"] = TheWritableGlobalData->m_clientRetaliationModeEnabled? AsciiString("yes") : AsciiString("no");
 
-	TheWritableGlobalData->m_doubleClickAttackMove = GadgetCheckBoxIsChecked( checkDoubleClickAttackMove );
-	(*pref)["UseDoubleClickAttackMove"] = TheWritableGlobalData->m_doubleClickAttackMove ? AsciiString("yes") : AsciiString("no");
+	if( !TouchUI_enabled() )
+	{
+		TheWritableGlobalData->m_doubleClickAttackMove = GadgetCheckBoxIsChecked( checkDoubleClickAttackMove );
+		(*pref)["UseDoubleClickAttackMove"] = TheWritableGlobalData->m_doubleClickAttackMove ? AsciiString("yes") : AsciiString("no");
+	}
 
 	//-------------------------------------------------------------------------------------------------
 	// scroll speed val
@@ -1987,6 +2063,8 @@ static void saveOptions( void )
 		}
  	}
 
+	// whatever the page wrote, a phone keeps its ceilings (the merged models the slider set included)
+	forcePhoneOptions();
 }
 
 static void DestroyOptionsLayout() {
@@ -2403,13 +2481,20 @@ static Int graphicsQualityShownValue( GameWindow *control )
 	return GadgetSliderGetPosition( control );
 }
 
+/** A row's value at a step, held to the phone's ceilings on a phone: there a preset is its column capped. */
+static Int graphicsQualityStepValue( Int row, Int step )
+{
+	const Int value = TheGraphicsQualityTable[ row ].values[ step ];
+	return TouchUI_enabled() ? phoneGraphicsQualityValue( TheGraphicsQualityTable[ row ], value ) : value;
+}
+
 /** Whether every control the slider sets shows this step's value. */
 static Bool graphicsQualityStepShown( Int step )
 {
 	for( Int row = 0; row < TheGraphicsQualityTableCount; ++row )
 	{
 		GameWindow *control = graphicsQualityDrivenWidget( TheGraphicsQualityTable[ row ] );
-		if( control && graphicsQualityShownValue( control ) != TheGraphicsQualityTable[ row ].values[ step ] )
+		if( control && graphicsQualityShownValue( control ) != graphicsQualityStepValue( row, step ) )
 			return FALSE;
 	}
 
@@ -2447,9 +2532,11 @@ static const SliderReadout TheSliderReadouts[] =
 	{ "OptionsMenu.wnd:SliderSFXVolume",		"OptionsMenu.wnd:ValueSFXVolume",					READOUT_PERCENT },
 	{ "OptionsMenu.wnd:SliderVoiceVolume",	"OptionsMenu.wnd:ValueVoiceVolume",				READOUT_PERCENT },
 	{ "OptionsMenu.wnd:SliderAmbientVolume",	"OptionsMenu.wnd:ValueAmbientVolume",		READOUT_PERCENT },
+	{ "OptionsMenu.wnd:SliderAnnouncerVolume",	"OptionsMenu.wnd:ValueAnnouncerVolume",	READOUT_PERCENT },
 	{ "OptionsMenu.wnd:SliderMasterVolume",	"OptionsMenu.wnd:ValueMasterVolume",			READOUT_PERCENT },
 	{ "OptionsMenu.wnd:SliderScrollSpeed",	"OptionsMenu.wnd:ValueScrollSpeed",				READOUT_NUMBER },
 	{ "OptionsMenu.wnd:SliderZoomSpeed",		"OptionsMenu.wnd:ValueZoomSpeed",					READOUT_PERCENT },
+	{ "OptionsMenu.wnd:SliderTouchDragSpeed",	"OptionsMenu.wnd:ValueTouchDragSpeed",		READOUT_PERCENT },
 	{ "OptionsMenu.wnd:SliderDragTolerance",	"OptionsMenu.wnd:ValueDragTolerance",			READOUT_NUMBER },
 	{ "OptionsMenu.wnd:SliderMenuTransitionSpeed",	"OptionsMenu.wnd:ValueMenuTransitionSpeed",	READOUT_PERCENT },
 	{ "OptionsMenu.wnd:SliderMinimapSize",	"OptionsMenu.wnd:ValueMinimapSize",				READOUT_PERCENT },
@@ -2531,7 +2618,7 @@ static void showGraphicsQualityStep( Int step )
 	{
 		GameWindow *control = graphicsQualityDrivenWidget( TheGraphicsQualityTable[ row ] );
 		if( control != NULL )
-			setGraphicsQualityControl( control, TheGraphicsQualityTable[ row ].values[ step ] );
+			setGraphicsQualityControl( control, graphicsQualityStepValue( row, step ) );
 	}
 	// trees are no step's: a preset gives them whenever the memory test passed, as applyStaticLODLevel does
 	if( detailIndexAtStep( step ) != CUSTOMDETAIL && checkProps->winGetEnabled() )
@@ -2579,7 +2666,7 @@ static void showClassicGraphicsChoice( void )
 	{
 		GameWindow *control = graphicsQualityWidget( TheGraphicsQualityTable[ row ] );
 		if( graphicsQualityRowIsReforged( TheGraphicsQualityTable[ row ] ) && !lookLocked( control ) )
-			setGraphicsQualityControl( control, TheGraphicsQualityTable[ row ].values[ 0 ] );
+			setGraphicsQualityControl( control, graphicsQualityStepValue( row, 0 ) );
 	}
 	ignoreSelected = FALSE;
 	showSunShaftsAvailable();
@@ -2677,21 +2764,48 @@ static void markDetailCustom( void )
 //-------------------------------------------------------------------------------------------------
 namespace
 {
-	// the design's rects at 1080
-	const Int LOOK_BODY_TOP = 132;
-	const Int LOOK_BODY_BOTTOM = 954;
+	// the design's rects at 1080.  The phone's layout (OptionsMenuClassicTouch.wnd, TOUCH in
+	// Tools/optionsmenu_layout.py) moves the ones lookUseTouchGeometry sets, so those are not const.
+	Int LOOK_BODY_TOP = 132;
+	Int LOOK_BODY_BOTTOM = 954;
+	Int LOOK_ROWS_TOP = 186;
+	Int LOOK_GROUP_GAP = 16;
 	const Int LOOK_RAIL_LEFT = 60;
 	const Int LOOK_RAIL_RIGHT = 340;
-	const Int LOOK_ROWS_LEFT = 372;
-	const Int LOOK_ROWS_RIGHT = 1124;
+	const Int LOOK_ROWS_LEFT = 388;
+	Int LOOK_ROWS_RIGHT = 1340;
+	// a long page's scroll bar: the desktop's 4 px line at the column's edge, the phone's a thumb's width
+	// (24 dp) between the rows and the pane, inside the page window (Tools/optionsmenu_layout.py, TOUCH)
+	Int LOOK_TRACK_LEFT = 1336;
+	Int LOOK_TRACK_RIGHT = 1340;
 	const Int LOOK_LABEL_INSET = 16;			///< the label's left inside a row
-	const Int LOOK_CONTROL_INSET = 452;		///< the control column's left inside a row (824)
-	const Int LOOK_PANE_LEFT = 1156;
-	const Int LOOK_PANE_RIGHT = 1860;
-	const Int LOOK_PANE_INNER_LEFT = 1178;
-	const Int LOOK_PANE_INNER_RIGHT = 1838;
-	const Int LOOK_FOOT_RULE = 966;
-	const Int LOOK_KEYS_MIDDLE = 1006;
+	Int LOOK_CONTROL_INSET = 552;					///< the control column's left inside a row (940; the phone's 768)
+	Int LOOK_PANE_LEFT = 1364;
+	Int LOOK_PANE_RIGHT = 1860;
+	Int LOOK_PANE_INNER_LEFT = 1380;
+	Int LOOK_PANE_INNER_RIGHT = 1844;
+	Int LOOK_FOOT_RULE = 966;
+	Int LOOK_KEYS_MIDDLE = 1006;
+	Int LOOK_WHEEL_STEP = 3 * 40;					///< a wheel notch's scroll, three rows; the phone's drag sends one a list row
+
+	// The phone's screen (docs/plans/ANDROID-TOUCH-MENUS.md): the BACK key at the top left beside the
+	// title and Defaults at the top right, the rail of tabs 48 dp tall down to the foot, rows 56 dp, Look
+	// and Quality in the foot between the rail and Accept, every window inside a 1920 wide screen's 36 dp
+	// side insets.  Its own rects at 1080, the script's TOUCH; the panel itself is the whole safe area
+	// (lookFrameDraw).  A wider screen stretches the board's x between the rail and the pane's right
+	// (optionsTouchX, lookX), and Accept and Defaults keep their widths at the right with Quality's track
+	// running up to Accept.
+	const Int TOUCH_TITLE_LEFT = 400, TOUCH_TITLE_MIDDLE = 72, TOUCH_HEADER_RULE = 140;
+	const Int TOUCH_DEFAULTS_LEFT = 1520;
+	const Int TOUCH_LOOK_LEFT = 424, TOUCH_LOOK_RIGHT = 840;
+	const Int TOUCH_QUALITY_LEFT = 872, TOUCH_QUALITY_RIGHT = 1307;
+	const Int TOUCH_ACCEPT_LEFT = 1339, TOUCH_RIGHT = 1808;
+	/// Look's and Quality's captions over their controls: halfway from the foot's rule (886) to Look's
+	/// boxes (940), so the RESTART badge's box touches neither
+	const Int TOUCH_FOOT_CAPTION = 913;
+	const Int TOUCH_KEYS_TOP = 906, TOUCH_KEYS_BOTTOM = 1056;
+	const Int TOUCH_CUE = 44;							///< the band under a long page's rows: how many more, and which way
+	const Int TOUCH_FADER_MIN = 400;			///< the phone's faders: the script's TOUCH FADER_MIN, room for a 48 dp cap to travel
 
 	enum LookItemKind { LOOK_HEAD, LOOK_ROW, LOOK_FADER };
 
@@ -2702,6 +2816,26 @@ namespace
 		ROW_NEXT_MAP = 1 << 1,	///< from the next map: the NEXT MAP badge
 		ROW_REFORGED = 1 << 2,	///< greyed while Look is Classic
 		ROW_D3D11 = 1 << 3,			///< drawn by Direct3D 11 only: a need the pane names
+		ROW_ADVANCED = 1 << 4,	///< hidden until the Advanced toggle is on (always searchable)
+	};
+
+	const char *const TheAdvancedStems[] =
+	{
+		"DisableAIContent", "SaveCamera", "UseCamera",
+		"FullscreenScaling", "SmoothMotion",
+		"LANIP", "FirewallPortOverride", "OnlineIP", "SendDelay", "HTTPProxy", "ConnectionTest",
+		"TextureFiltering", "CloudShadows",
+		"SunShafts", "AmbientOcclusion", "MapLight", "Atmosphere", "ShowProps",
+		"GroundFoliage", "TerrainRelief", "SmoothWater", "Firelight", "HeatHaze",
+		"GroundMarks", "StructureCollapse",
+		"WaterFftResolution", "WaterRefractionQuality", "MapAwareWaveHeading",
+		"UnderwaterClarity", "Reflections", "WaterReflectionDetail",
+		"SpeakerType", "IncomeSound", "LegacySound", "DynamicMusic",
+		"StartAtMaxZoom", "IdleWorkerCamera", "EdgeScrollWindowed", "IsometricCamera",
+		"DrawAnchor", "MoveAnchor", "DoubleClickAttackMove", "DragTolerance",
+		"GridBuild", "SnapBuildNeighbour", "NudgeBuild", "ChromaLighting",
+		"IncomeReadout", "HudWidth", "MenuTransitionSpeed", "TargetMarkers", "HitFlash",
+		"BehindBuilding", "HealthBarColors", "AircraftAltitudeLine", "EmptyBuildingPips",
 	};
 
 	struct LookRowFlags
@@ -2723,6 +2857,7 @@ namespace
 		{ "DetailedModels", ROW_RESTART | ROW_REFORGED },
 		{ "TextureFiltering", ROW_RESTART },
 		{ "FullDetailAtDistance", ROW_REFORGED },
+		{ "TargetMarkers", ROW_REFORGED },
 		{ "LightingStyle", ROW_NEXT_MAP | ROW_REFORGED },
 		{ "MapLight", ROW_NEXT_MAP | ROW_D3D11 },
 		{ "SunShafts", ROW_REFORGED | ROW_D3D11 },
@@ -2774,9 +2909,20 @@ namespace
 	const char *const TheDirect3D11OnlyRows[] = { "MapLight", "TeamGlow", "WaterFoam", "GroundMarks", "Firelight", "HemiAmbient",
 		"AmbientOcclusion", "InternalHdr", "Weather", "WaterSplashes", "Atmosphere", "StructureCollapse", "GroundFoliage", "SunShafts", "TerrainRelief" };
 
-	// the merged lists' views and the models behind them, and the models the slider still drives
-	const char *const TheMergedModels[] = { "ComboBoxTextureFilter", "SliderAnisotropy", "CheckHeatEffects",
-		"CheckWaterReflectionEnabled", "ComboBoxWaterReflection" };
+	// the merged lists' views and the models behind them, and the preset-driven models the slider still drives
+	const char *const TheMergedModels[] =
+	{
+		"ComboBoxTextureFilter", "SliderAnisotropy", "CheckHeatEffects",
+		"CheckWaterReflectionEnabled", "ComboBoxWaterReflection",
+		"ParticleCapSlider",
+		"Check2DShadows", "CheckInfantryShadows", "CheckProjectileShadows",
+		"CheckPropShadows", "CheckParticleShadows", "CheckVolumetricSmoke",
+		"CheckHemiAmbient", "CheckInternalHdr", "CheckTeamGlow",
+		"CheckGroundLighting", "CheckTreeSway", "CheckNoDynamicLOD",
+		"CheckFullDetailAtDistance", "CheckDebrisTrails", "CheckParticleBounce",
+		"CheckSmokeFireLighting", "ComboBoxCloudStyle", "CheckExtraAnimations",
+		"CheckWaterFoam", "CheckWaterSplashes",
+	};
 
 	struct LookItem
 	{
@@ -2788,6 +2934,8 @@ namespace
 		GameWindow *readout;	///< a slider's value
 		Int flags;						///< ROW_*
 		Int group;						///< its head's index in the page
+		Int initialValue;			///< value when OptionsMenu opened (for dirty indicator)
+		UnicodeString initialText;	///< text entry value when OptionsMenu opened
 	};
 
 	struct LookPage
@@ -2798,13 +2946,26 @@ namespace
 		Int settings;						///< the rail's count
 	};
 
+	struct SearchMatch
+	{
+		Int page;
+		Int index;
+	};
+
 	LookPage s_lookPage[ OPTIONS_PAGE_COUNT ];
 	Int s_lookShown = 0;					///< the page on screen
-	Int s_lookHover = -1;					///< the item the pane explains, on the shown page
+	Int s_lookHoverPage = -1;			///< which page s_lookHover belongs to (differs from s_lookShown in search)
+	Int s_lookHover = -1;					///< the item the pane explains
 	Int s_lookRail = 0;						///< or 1 Look, 2 Quality, which then win
 	Bool s_lookBuilt = FALSE;
 	Bool s_lookLockedBuilt = FALSE;
 	Bool s_lookTested = FALSE;		///< the connection test was asked for since the game started
+	Bool s_lookAdvanced = FALSE;	///< Advanced settings toggle (off by default)
+	Bool s_lookSearching = FALSE;	///< non-empty live search query active
+	UnicodeString s_lookSearchText;
+	Int s_lookSearchScroll = 0;
+	OptionsFlowResult s_lookSearchFlow;
+	std::vector< SearchMatch > s_lookSearchMatches;
 	std::set< GameWindow * > s_lookLocked;
 	std::map< GameWindow *, GameWinDrawFunc > s_lookControlDraws;
 	std::map< GameWindow *, Int > s_lookItemOf;	///< a row's or fader's window -> its item on its page
@@ -2818,17 +2979,86 @@ namespace
 	GameWindow *s_lookReforged = NULL;
 	GameWindow *s_lookFiltering = NULL;
 	GameWindow *s_lookReflections = NULL;
+	GameWindow *s_lookParticleCap = NULL;
+	GameWindow *s_lookSearchBox = NULL;
+	GameWindow *s_lookAdvancedBtn = NULL;
+	GameWinInputFunc s_lookSearchOrigInput = NULL;
 	Bool s_lookInMatch = FALSE;
+	Bool s_lookInitialReady = FALSE;
+	Bool s_lookInitialClassic = FALSE;
+	Int s_lookInitialAudio[ 6 ] = { 100, 100, 100, 100, 80, 100 };	///< Master, Music, SFX, Voice, Ambient, Announcer
+	Bool s_lookAudioPreviewed = FALSE;
 }
 
 static Bool lookLocked( GameWindow *control );
 static void lookShowViews( void );
 static void lookRefreshRows( void );
+static void lookLayoutSearch( void );
+static void lookRefreshCounts( void );
+static void lookSnapshotInitial( void );
+static Bool lookItemDirty( const LookItem &item );
+static Bool lookAnyDirty( void );
+static Bool lookAnyRestartDirty( void );
+static void lookRestoreAudioPreview( void );
 
-static IRegion2D lookRect( Int l, Int t, Int r, Int b ) { return UIStyle::boardRect( l, t, r, b ); }
-static Int lookX( Int x ) { return UIStyle::boardRect( x, 0, x, 0 ).lo.x; }
+/// the rects the phone's layout moves: its own while the flag is on, the desktop's otherwise
+static void lookUseTouchGeometry( void )
+{
+	const Bool touch = TouchUI_enabled();
+	LOOK_BODY_TOP = touch ? 152 : 132;
+	LOOK_BODY_BOTTOM = touch ? 882 : 954;
+	LOOK_ROWS_TOP = touch ? 280 : 186;
+	LOOK_GROUP_GAP = touch ? 19 : 16;
+	LOOK_ROWS_RIGHT = touch ? 1096 : 1340;
+	LOOK_TRACK_LEFT = touch ? 1112 : 1336;
+	LOOK_TRACK_RIGHT = touch ? 1168 : 1340;
+	LOOK_PANE_LEFT = touch ? 1184 : 1364;
+	LOOK_PANE_RIGHT = touch ? 1808 : 1860;
+	LOOK_CONTROL_INSET = touch ? 768 - 424 : 552;
+	LOOK_PANE_INNER_LEFT = LOOK_PANE_LEFT + 16;
+	LOOK_PANE_INNER_RIGHT = LOOK_PANE_RIGHT - 16;
+	LOOK_FOOT_RULE = touch ? 886 : 966;
+	LOOK_KEYS_MIDDLE = touch ? ( TOUCH_KEYS_TOP + TOUCH_KEYS_BOTTOM ) / 2 : 1006;
+	LOOK_WHEEL_STEP = touch ? 131 : 3 * 40;
+}
+
+/// a board x on the screen: the board's own on the desktop, the phone's stretched across a wide screen
+static Int lookX( Int x )
+{
+	if( TouchUI_enabled() )
+	{
+		const Int w = TheDisplay->getWidth();
+		return optionsTouchX( x, UIStyle::boardFit( w, TheDisplay->getHeight() ).scale, w, TouchUI_insetLeft(), TouchUI_insetRight() );
+	}
+	return UIStyle::boardRect( x, 0, x, 0 ).lo.x;
+}
+static IRegion2D lookRect( Int l, Int t, Int r, Int b )
+{
+	IRegion2D box = UIStyle::boardRect( l, t, r, b );
+	if( TouchUI_enabled() )
+	{
+		box.lo.x = lookX( l );
+		box.hi.x = lookX( r );
+	}
+	return box;
+}
 static Int lookY( Int y ) { return UIStyle::boardRect( 0, y, 0, y ).lo.y; }
 static Int lookPx( Real length ) { return UIStyle::pxOn( length, TheDisplay->getWidth(), TheDisplay->getHeight() ); }
+/// the screen width between two board x: the desktop's a length at its scale, as it always was
+static Int lookSpan( Int l, Int r ) { return TouchUI_enabled() ? lookX( r ) - lookX( l ) : lookPx( (Real)( r - l ) ); }
+/// a screen length back on the board, the scale undone
+static Int lookBoardLength( Int screen )
+{
+	const Real scale = UIStyle::boardFit( TheDisplay->getWidth(), TheDisplay->getHeight() ).scale;
+	return REAL_TO_INT_FLOOR( (Real)screen / ( scale > 0.0f ? scale : 1.0f ) + 0.5f );
+}
+/// the phone's Accept, 200 dp at the right whatever the stretch, and the quality track's right 32 short of it
+static Int lookTouchAcceptLeft( void ) { return lookX( TOUCH_RIGHT ) - lookPx( (Real)( TOUCH_RIGHT - TOUCH_ACCEPT_LEFT ) ); }
+static Int lookTouchQualityRight( void ) { return lookTouchAcceptLeft() - lookPx( (Real)( TOUCH_ACCEPT_LEFT - TOUCH_QUALITY_RIGHT ) ); }
+/// the phone's Defaults at the top right, its width kept whatever the stretch
+static Int lookTouchDefaultsLeft( void ) { return lookX( TOUCH_RIGHT ) - lookPx( (Real)( TOUCH_RIGHT - TOUCH_DEFAULTS_LEFT ) ); }
+/// a check box, a thumb or a mark grows this much on a phone, where a finger has to see it
+static Real lookMarkScale( void ) { return TouchUI_enabled() ? 2.2f : 1.0f; }
 
 static IRegion2D lookWindowRect( GameWindow *window )
 {
@@ -2886,6 +3116,22 @@ static Int lookWidth( const UnicodeString &text, GameFont *font )
 	return lookText( text, font )->getWidth( -1 );
 }
 
+/// a row's name: on the phone a label cut to the desktop's 15 letters ("Sel. Outlines") is spelt out
+/// (OPTIONNAME:<stem>) where `room` holds it in `font`
+static UnicodeString lookRowName( const LookItem &item, GameFont *font, Int room )
+{
+	if( TouchUI_enabled() )
+	{
+		AsciiString key;
+		key.format( "OPTIONNAME:%s", item.stem.str() );
+		Bool exists = FALSE;
+		const UnicodeString full = TheGameText->fetch( key, &exists );
+		if( exists && lookWidth( full, font ) <= room )
+			return full;
+	}
+	return item.window->winGetText();
+}
+
 /// words at screen x (left, centre or right by align 0, 1, 2), centred on screen y; their width
 static Int lookDraw( const UnicodeString &text, GameFont *font, Int x, Int middle, Color color, Int align = 0 )
 {
@@ -2928,7 +3174,9 @@ static Int lookBadge( const char *key, Int x, Int middle )
 	const UnicodeString word = TheGameText->fetch( key );
 	const Int pad = lookPx( 6.0f );
 	const Int w = lookCapsWidth( word ) + 2 * pad;
-	const Int h = lookPx( 20.0f );
+	// the phone's capitals are taller than the desktop's 20 px box: the box takes them with air
+	GameFont *caps = TouchUI_enabled() ? UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE ) : NULL;
+	const Int h = caps ? max( lookPx( 20.0f ), caps->height + pad ) : lookPx( 20.0f );
 	IRegion2D box;
 	box.lo.x = x;
 	box.lo.y = middle - h / 2;
@@ -2936,6 +3184,17 @@ static Int lookBadge( const char *key, Int x, Int middle )
 	box.hi.y = box.lo.y + h;
 	lookOutline( box, UIStyle::FRAME );
 	lookCaps( word, x + pad, middle, UIStyle::MUTED );
+	return w;
+}
+
+/// what a row's badges take, the air after each included, without drawing them
+static Int lookBadgesWidth( Int flags )
+{
+	Int w = 0;
+	if( flags & ROW_RESTART )
+		w += lookCapsWidth( TheGameText->fetch( "GUI:OptionsBadgeRestart" ) ) + 2 * lookPx( 6.0f ) + lookPx( 6.0f );
+	if( flags & ROW_NEXT_MAP )
+		w += lookCapsWidth( TheGameText->fetch( "GUI:OptionsBadgeNextMap" ) ) + 2 * lookPx( 6.0f ) + lookPx( 6.0f );
 	return w;
 }
 
@@ -2959,10 +3218,20 @@ static AsciiString lookShortName( GameWindow *window )
 
 static Int lookFlagsOf( const AsciiString &stem )
 {
+	Int flags = 0;
 	for( Int i = 0; i < ARRAY_SIZE( TheLookRowFlags ); ++i )
 		if( stem == TheLookRowFlags[ i ].stem )
-			return TheLookRowFlags[ i ].flags;
-	return 0;
+		{
+			flags = TheLookRowFlags[ i ].flags;
+			break;
+		}
+	for( Int i = 0; i < ARRAY_SIZE( TheAdvancedStems ); ++i )
+		if( stem == TheAdvancedStems[ i ] )
+		{
+			flags |= ROW_ADVANCED;
+			break;
+		}
+	return flags;
 }
 
 static Bool lookDirect3D11Only( const AsciiString &stem )
@@ -2973,13 +3242,15 @@ static Bool lookDirect3D11Only( const AsciiString &stem )
 	return FALSE;
 }
 
-/// a merged list's hidden model the slider and Defaults still set
+/// a merged or preset-driven hidden model the slider and Defaults still set
 static Bool lookMergedModel( GameWindow *control )
 {
 	const AsciiString name = lookShortName( control );
+	if( name == "CheckWaterReflectionEnabled" || name == "ComboBoxWaterReflection" )
+		return modernWaterSettingsSupported();
 	for( Int i = 0; i < ARRAY_SIZE( TheMergedModels ); ++i )
 		if( name == TheMergedModels[ i ] )
-			return i < 3 || modernWaterSettingsSupported();
+			return TRUE;
 	return FALSE;
 }
 
@@ -3031,8 +3302,13 @@ static UnicodeString lookValueText( const LookItem &item )
 		return lookEntryText( control, lookValueOf( control ) );
 	if( item.readout )
 		return GadgetStaticTextGetText( item.readout );
+	// an empty entry (no port override, no proxy) is the row switched off, said so rather than left blank
 	if( BitTest( control->winGetStyle(), GWS_ENTRY_FIELD ) )
-		return GadgetTextEntryGetText( control );
+	{
+		UnicodeString text = GadgetTextEntryGetText( control );
+		text.trim();
+		return text.isEmpty() ? TheGameText->fetch( "GUI:OptionsValueOff" ) : text;
+	}
 	return UnicodeString::TheEmptyString;
 }
 
@@ -3069,6 +3345,79 @@ static Bool lookRowHere( const LookItem &item )
 	return item.control != NULL && !item.control->winIsHidden();
 }
 
+static Bool lookClassicPicked( void );
+
+static Bool lookClassicHidesRow( Int page, const LookItem &item )
+{
+	if( !lookClassicPicked() || page != 1 || item.kind != LOOK_ROW )
+		return FALSE;
+	static const char *const classicGraphicsStems[] =
+	{
+		"TextureResolution", "CastShadows", "ParticleCap",
+		"CloudShadows", "ShowProps", "SmoothWater",
+	};
+	for( Int i = 0; i < ARRAY_SIZE( classicGraphicsStems ); ++i )
+		if( item.stem == classicGraphicsStems[ i ] )
+			return FALSE;
+	return TRUE;
+}
+
+static Bool lookRowVisible( Int page, const LookItem &item )
+{
+	return lookRowHere( item ) && !lookClassicHidesRow( page, item ) && ( s_lookAdvanced || !( item.flags & ROW_ADVANCED ) );
+}
+
+static void lookRefreshCounts( void )
+{
+	for( Int page = 0; page < OPTIONS_PAGE_COUNT; ++page )
+	{
+		Int count = 0;
+		for( Int i = 0; i < (Int)s_lookPage[ page ].items.size(); ++i )
+		{
+			const LookItem &item = s_lookPage[ page ].items[ i ];
+			if( ( item.kind == LOOK_ROW || item.kind == LOOK_FADER ) && lookRowVisible( page, item ) )
+				++count;
+		}
+		s_lookPage[ page ].settings = count;
+	}
+}
+
+static WideChar lookFoldChar( WideChar c )
+{
+	if( c >= u'A' && c <= u'Z' )
+		return (WideChar)( c + ( u'a' - u'A' ) );
+	switch( c )
+	{
+		case 0x0130: case 0x0131: return u'i';
+		case 0x011E: case 0x011F: return u'g';
+		case 0x00DC: case 0x00FC: return u'u';
+		case 0x015E: case 0x015F: return u's';
+		case 0x00D6: case 0x00F6: return u'o';
+		case 0x00C7: case 0x00E7: return u'c';
+		default: return c;
+	}
+}
+
+static Bool lookContainsFolded( const UnicodeString &haystack, const std::basic_string< WideChar > &needle )
+{
+	if( needle.empty() )
+		return TRUE;
+	const Int hLen = haystack.getLength();
+	const Int nLen = (Int)needle.size();
+	if( hLen < nLen )
+		return FALSE;
+	const WideChar *h = haystack.str();
+	for( Int i = 0; i <= hLen - nLen; ++i )
+	{
+		Int j = 0;
+		while( j < nLen && lookFoldChar( h[ i + j ] ) == needle[ j ] )
+			++j;
+		if( j == nLen )
+			return TRUE;
+	}
+	return FALSE;
+}
+
 static Bool lookLess( const LookItem &a, const LookItem &b )
 {
 	if( a.top != b.top )
@@ -3100,6 +3449,16 @@ static void lookBuildPages( void )
 			{
 				item.kind = LOOK_ROW;
 				item.stem = name.str() + 3;
+				// EA's network labels end in a colon ("LAN IP:", "HTTP Proxy:"), which no other row has; the
+				// row, the pane's title and its list all read the row's own text
+				UnicodeString words = child->winGetText();
+				words.trim();
+				if( words.getLength() > 1 && words.getCharAt( words.getLength() - 1 ) == u':' )
+				{
+					words.removeLastChar();
+					words.trim();
+					child->winSetText( words );
+				}
 			}
 			else if( name.startsWith( "Fader" ) )
 			{
@@ -3145,7 +3504,7 @@ static void lookBuildPages( void )
 			if( item.kind == LOOK_HEAD )
 				++group;
 			item.group = group;
-			if( ( item.kind == LOOK_ROW || item.kind == LOOK_FADER ) && lookRowHere( item ) )
+			if( ( item.kind == LOOK_ROW || item.kind == LOOK_FADER ) && lookRowVisible( page, item ) )
 				++p.settings;
 			s_lookItemOf[ item.window ] = ( page << 16 ) | i;
 		}
@@ -3153,10 +3512,9 @@ static void lookBuildPages( void )
 	s_lookBuilt = TRUE;
 }
 
-/// a window to a board rectangle, its parent's offset taken off
-static void lookPlace( GameWindow *window, Int l, Int t, Int r, Int b )
+/// a window to a screen rectangle, its parent's offset taken off
+static void lookPlaceOnScreen( GameWindow *window, const IRegion2D &box )
 {
-	const IRegion2D box = lookRect( l, t, r, b );
 	Int parentX = 0, parentY = 0;
 	if( GameWindow *parent = window->winGetParent() )
 		parent->winGetScreenPosition( &parentX, &parentY );
@@ -3165,6 +3523,84 @@ static void lookPlace( GameWindow *window, Int l, Int t, Int r, Int b )
 	window->winGetSize( &w, &h );
 	if( w != box.hi.x - box.lo.x || h != box.hi.y - box.lo.y )
 		window->winSetSize( box.hi.x - box.lo.x, box.hi.y - box.lo.y );
+}
+
+/// a window to a board rectangle
+static void lookPlace( GameWindow *window, Int l, Int t, Int r, Int b )
+{
+	lookPlaceOnScreen( window, lookRect( l, t, r, b ) );
+}
+
+/// a window and every window under it but a gadget's own parts, each with its rect on the board as the
+/// loader put it, parents first
+struct LookAuthored
+{
+	GameWindow *window;
+	Int left, top, right, bottom;
+};
+
+static void lookCollectAuthored( GameWindow *parent, std::vector< LookAuthored > &out )
+{
+	for( GameWindow *child = parent->winGetChild(); child; child = child->winGetNext() )
+	{
+		const IRegion2D r = lookWindowRect( child );
+		LookAuthored a;
+		a.window = child;
+		a.left = lookBoardOf( r.lo.x, FALSE );
+		a.top = lookBoardOf( r.lo.y, TRUE );
+		a.right = lookBoardOf( r.hi.x, FALSE );
+		a.bottom = lookBoardOf( r.hi.y, TRUE );
+		out.push_back( a );
+		// a combo's field, arrow and list and a slider's thumb follow their gadget's resize (GGM_RESIZED)
+		if( !BitTest( child->winGetStyle(), GWS_GADGET_WINDOW ) )
+			lookCollectAuthored( child, out );
+	}
+}
+
+/** The phone's screen across a screen wider than its board: every window under the layout's root again
+	* at its authored rect through lookX, so the rows and the pane take the width and nothing leaves an
+	* empty strip inside the panel.  The loader put them on the plain board, which lookBuildPages has read;
+	* the rows' later moves (lookLayoutPage) go through lookX as well.  Accept keeps its 200 dp at the right
+	* and the quality track runs up to 32 short of it.  At 1920 with 36 dp insets nothing moves. */
+static void lookStretchForTouch( void )
+{
+	if( !TouchUI_enabled() )
+		return;
+	GameWindow *root = lookFind( "OptionsMenuParent" );
+	while( root && root->winGetParent() )
+		root = root->winGetParent();
+	if( root == NULL )
+		return;
+	std::vector< LookAuthored > all;
+	lookCollectAuthored( root, all );
+	// the root takes the whole screen, so a finger on BACK or Defaults left of the plain board still lands in it
+	IRegion2D screen;
+	screen.lo.x = screen.lo.y = 0;
+	screen.hi.x = TheDisplay->getWidth();
+	screen.hi.y = TheDisplay->getHeight();
+	lookPlaceOnScreen( root, screen );
+	for( Int i = 0; i < (Int)all.size(); ++i )
+		lookPlace( all[ i ].window, all[ i ].left, all[ i ].top, all[ i ].right, all[ i ].bottom );
+	if( GameWindow *accept = lookFind( "ButtonAccept" ) )
+	{
+		IRegion2D box = lookWindowRect( accept );
+		box.lo.x = lookTouchAcceptLeft();
+		box.hi.x = lookX( TOUCH_RIGHT );
+		lookPlaceOnScreen( accept, box );
+	}
+	if( GameWindow *defaults = lookFind( "ButtonDefaults" ) )
+	{
+		IRegion2D box = lookWindowRect( defaults );
+		box.lo.x = lookTouchDefaultsLeft();
+		box.hi.x = lookX( TOUCH_RIGHT );
+		lookPlaceOnScreen( defaults, box );
+	}
+	if( s_lookQuality )
+	{
+		IRegion2D box = lookWindowRect( s_lookQuality );
+		box.hi.x = lookTouchQualityRight();
+		lookPlaceOnScreen( s_lookQuality, box );
+	}
 }
 
 static void lookLayoutPage( Int page )
@@ -3180,18 +3616,28 @@ static void lookLayoutPage( Int page )
 		OptionsFlowItem f;
 		f.kind = item.kind == LOOK_HEAD ? OPTIONS_FLOW_HEAD : item.kind == LOOK_FADER ? OPTIONS_FLOW_FADER : OPTIONS_FLOW_ROW;
 		f.height = item.bottom - item.top;
-		f.shown = item.kind != LOOK_HEAD && lookRowHere( item );
+		f.shown = item.kind != LOOK_HEAD && lookRowVisible( page, item );
 		f.top = -1;
 		f.drawnHeight = f.height;
 		flow.push_back( f );
 		of.push_back( i );
 	}
 	OptionsFlowMetrics m;
-	m.top = LOOK_BODY_TOP;
+	m.top = LOOK_ROWS_TOP;
 	m.bottom = LOOK_BODY_BOTTOM;
-	m.groupGap = 4;
-	m.faderMin = 330;
+	m.groupGap = LOOK_GROUP_GAP;
+	m.faderMin = TouchUI_enabled() ? TOUCH_FADER_MIN : 300;
+	// the phone's NETWORK never stands on the foot with LAN IP under the cue, and what a long page draws
+	// spreads down to the cue instead of leaving a void above it
+	m.headWithRow = TouchUI_enabled();
+	m.spreadDrawn = TouchUI_enabled();
 	p.flow = optionsFlow( flow.empty() ? NULL : &flow[ 0 ], (Int)flow.size(), m, p.scroll );
+	// a phone's long page keeps a band at the body's foot for its cue (lookPageDraw), clear of every row
+	if( TouchUI_enabled() && p.flow.maxScroll > 0 )
+	{
+		m.bottom = LOOK_BODY_BOTTOM - TOUCH_CUE;
+		p.flow = optionsFlow( flow.empty() ? NULL : &flow[ 0 ], (Int)flow.size(), m, p.scroll );
+	}
 	p.scroll = max( 0, min( p.scroll, p.flow.maxScroll ) );
 	for( Int f = 0; f < (Int)flow.size(); ++f )
 	{
@@ -3204,12 +3650,174 @@ static void lookLayoutPage( Int page )
 		lookPlace( item.window, item.left, flow[ f ].top, item.right, flow[ f ].top + flow[ f ].drawnHeight );
 		item.window->winHide( FALSE );
 	}
-	if( s_lookHover >= 0 && page == s_lookShown )
+	if( s_lookHover >= 0 && !s_lookSearching && page == s_lookShown )
 	{
 		LookItem *hover = lookItem( page, s_lookHover );
 		if( hover == NULL || hover->window->winIsHidden() )
 			s_lookHover = -1;
 	}
+}
+
+static void lookLayoutSearch( void )
+{
+	if( !s_lookBuilt )
+		return;
+	UnicodeString raw = s_lookSearchBox ? GadgetTextEntryGetText( s_lookSearchBox ) : UnicodeString::TheEmptyString;
+	raw.trim();
+	std::basic_string< WideChar > needle;
+	for( Int i = 0; i < raw.getLength(); ++i )
+		needle.push_back( lookFoldChar( raw.getCharAt( i ) ) );
+
+	s_lookSearchMatches.clear();
+	Int faderCount = 0;
+	for( Int page = 0; page < OPTIONS_PAGE_COUNT - 1; ++page )
+	{
+		if( optionsPage[ page ] )
+			optionsPage[ page ]->winHide( FALSE );
+		LookPage &p = s_lookPage[ page ];
+		const UnicodeString tabName = optionsTab[ page ] ? optionsTab[ page ]->winGetText() : UnicodeString::TheEmptyString;
+		const Bool tabMatched = lookContainsFolded( tabName, needle );
+		for( Int i = 0; i < (Int)p.items.size(); ++i )
+		{
+			LookItem &item = p.items[ i ];
+			item.window->winHide( TRUE );
+			if( item.kind == LOOK_HEAD || !lookRowHere( item ) || lookClassicHidesRow( page, item ) )
+				continue;
+			Bool matched = tabMatched || lookContainsFolded( item.window->winGetText(), needle );
+			if( !matched )
+			{
+				AsciiString tipKey;
+				tipKey.format( "OPTIONTIP:%s", item.stem.str() );
+				if( UIStyle::hasText( tipKey.str() ) && lookContainsFolded( TheGameText->fetch( tipKey ), needle ) )
+					matched = TRUE;
+			}
+			if( !matched )
+			{
+				AsciiString nameKey;
+				nameKey.format( "OPTIONNAME:%s", item.stem.str() );
+				if( UIStyle::hasText( nameKey.str() ) && lookContainsFolded( TheGameText->fetch( nameKey ), needle ) )
+					matched = TRUE;
+			}
+			if( matched )
+			{
+				SearchMatch sm;
+				sm.page = page;
+				sm.index = i;
+				s_lookSearchMatches.push_back( sm );
+				if( item.kind == LOOK_FADER )
+					++faderCount;
+			}
+		}
+	}
+	if( optionsPage[ OPTIONS_PAGE_COUNT - 1 ] )
+		optionsPage[ OPTIONS_PAGE_COUNT - 1 ]->winHide( TRUE );
+	if( s_lookPane )
+		s_lookPane->winHide( FALSE );
+
+	std::vector< OptionsFlowItem > flow;
+	for( Int i = 0; i < (Int)s_lookSearchMatches.size(); ++i )
+	{
+		const LookItem &item = s_lookPage[ s_lookSearchMatches[ i ].page ].items[ s_lookSearchMatches[ i ].index ];
+		OptionsFlowItem f;
+		f.kind = item.kind == LOOK_FADER ? OPTIONS_FLOW_FADER : OPTIONS_FLOW_ROW;
+		f.height = item.bottom - item.top;
+		f.shown = TRUE;
+		f.top = -1;
+		f.drawnHeight = f.height;
+		flow.push_back( f );
+	}
+	OptionsFlowMetrics m;
+	m.top = LOOK_ROWS_TOP;
+	m.bottom = LOOK_BODY_BOTTOM;
+	m.groupGap = 0;
+	m.faderMin = TouchUI_enabled() ? TOUCH_FADER_MIN : 300;
+	m.headWithRow = FALSE;
+	m.spreadDrawn = FALSE;
+	s_lookSearchFlow = optionsFlow( flow.empty() ? NULL : &flow[ 0 ], (Int)flow.size(), m, s_lookSearchScroll );
+	s_lookSearchScroll = max( 0, min( s_lookSearchScroll, s_lookSearchFlow.maxScroll ) );
+
+	const Int rowsLeft = TouchUI_enabled() ? 424 : LOOK_ROWS_LEFT;
+	const Int faderSpan = LOOK_ROWS_RIGHT - rowsLeft;
+	Int faderSlot = 0;
+	for( Int i = 0; i < (Int)flow.size(); ++i )
+	{
+		LookItem &item = s_lookPage[ s_lookSearchMatches[ i ].page ].items[ s_lookSearchMatches[ i ].index ];
+		if( flow[ i ].top < 0 )
+		{
+			item.window->winHide( TRUE );
+			continue;
+		}
+		Int l = item.left, r = item.right;
+		if( item.kind == LOOK_FADER && faderCount > 0 )
+		{
+			const Int w = faderSpan / max( 1, faderCount );
+			l = rowsLeft + faderSlot * w + 2;
+			r = rowsLeft + ( faderSlot + 1 ) * w - 2;
+			++faderSlot;
+		}
+		lookPlace( item.window, l, flow[ i ].top, r, flow[ i ].top + flow[ i ].drawnHeight );
+		item.window->winHide( FALSE );
+	}
+	if( s_lookHover >= 0 )
+	{
+		LookItem *hover = lookItem( s_lookHoverPage, s_lookHover );
+		if( hover == NULL || hover->window->winIsHidden() )
+		{
+			s_lookHoverPage = -1;
+			s_lookHover = -1;
+		}
+	}
+}
+
+static void lookClearSearch( void )
+{
+	if( s_lookSearchBox )
+		GadgetTextEntrySetText( s_lookSearchBox, UnicodeString::TheEmptyString );
+	s_lookSearchText.clear();
+	s_lookSearchScroll = 0;
+	s_lookSearchMatches.clear();
+	s_lookSearching = FALSE;
+}
+
+static void lookSyncSearch( void )
+{
+	if( !s_lookBuilt || s_lookSearchBox == NULL || s_lookShown == OPTIONS_PAGE_COUNT - 1 )
+		return;
+	const UnicodeString now = GadgetTextEntryGetText( s_lookSearchBox );
+	if( now.compare( s_lookSearchText ) == 0 )
+		return;
+	s_lookSearchText = now;
+	UnicodeString trimmed = now;
+	trimmed.trim();
+	const Bool wantSearch = !trimmed.isEmpty();
+	if( wantSearch )
+	{
+		s_lookSearching = TRUE;
+		s_lookSearchScroll = 0;
+		lookLayoutSearch();
+	}
+	else if( s_lookSearching )
+	{
+		s_lookSearching = FALSE;
+		s_lookSearchMatches.clear();
+		showOptionsPage( s_lookShown );
+	}
+}
+
+static Bool lookHandleEscape( void )
+{
+	if( s_lookSearching )
+	{
+		lookClearSearch();
+		showOptionsPage( s_lookShown );
+		return TRUE;
+	}
+	if( s_lookSearchBox && TheWindowManager->winGetFocus() == s_lookSearchBox )
+	{
+		TheWindowManager->winSetFocus( NULL );
+		return TRUE;
+	}
+	return FALSE;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -3285,7 +3893,11 @@ static void lookRefreshRows( void )
 			if( greyable && !lookLocked( item.control ) )
 				item.control->winEnable( lookReasonOf( item ) == NULL );
 		}
-	lookLayoutPage( s_lookShown );
+	lookRefreshCounts();
+	if( s_lookSearching )
+		lookLayoutSearch();
+	else
+		lookLayoutPage( s_lookShown );
 }
 
 /// a control the player cannot change this time: hidden where the device lacks it, greyed by -d3d9
@@ -3339,6 +3951,28 @@ static void lookFillView( GameWindow *view, const char *keyFormat, Int count )
 	}
 }
 
+static const Int TheParticleCapValues[ 4 ] = { 5000, 100000, 500000, 1000000 };
+
+static Int particleCapEntryForCount( Int count )
+{
+	if( count <= 50000 )
+		return 0;
+	if( count <= 250000 )
+		return 1;
+	if( count <= 750000 )
+		return 2;
+	return 3;
+}
+
+static Int particleCapCountForEntry( Int entry )
+{
+	if( entry < 0 )
+		entry = 0;
+	if( entry >= ARRAY_SIZE( TheParticleCapValues ) )
+		entry = ARRAY_SIZE( TheParticleCapValues ) - 1;
+	return TheParticleCapValues[ entry ];
+}
+
 /// the views read off their models
 static void lookShowViews( void )
 {
@@ -3352,6 +3986,13 @@ static void lookShowViews( void )
 	GameWindow *mode = lookFind( "ComboBoxWaterReflection" );
 	if( s_lookReflections && enabled && mode )
 		GadgetComboBoxSetSelectedPos( s_lookReflections, waterReflectionsEntry( lookValueOf( enabled ), lookValueOf( mode ) ) );
+	if( s_lookParticleCap && sliderParticleCap )
+	{
+		Int entry = particleCapEntryForCount( GadgetSliderGetPosition( sliderParticleCap ) );
+		if( TouchUI_enabled() && entry > 1 )
+			entry = 1;
+		GadgetComboBoxSetSelectedPos( s_lookParticleCap, entry );
+	}
 	ignoreSelected = was;
 }
 
@@ -3361,6 +4002,18 @@ static Bool lookViewPicked( GameWindow *control )
 	if( control == NULL )
 		return FALSE;
 	const Bool was = ignoreSelected;
+	if( control == s_lookParticleCap )
+	{
+		if( sliderParticleCap )
+		{
+			ignoreSelected = TRUE;
+			GadgetSliderSetPosition( sliderParticleCap, particleCapCountForEntry( lookValueOf( control ) ) );
+			ignoreSelected = was;
+			updateSliderReadouts();
+		}
+		markDetailCustom();
+		return TRUE;
+	}
 	if( control == s_lookFiltering )
 	{
 		GameWindow *filter = lookFind( "ComboBoxTextureFilter" );
@@ -3434,6 +4087,18 @@ static void lookControlDraw( GameWindow *window, WinInstanceData *instData )
 	std::map< GameWindow *, GameWinDrawFunc >::iterator it = s_lookControlDraws.find( window );
 	if( it != s_lookControlDraws.end() && it->second )
 		it->second( window, instData );
+	// an empty entry (no port override, no proxy) is the row off: the field says Off, greyed, as the
+	// pane's AS SET does, until the player types in it
+	if( item && item->control == window && BitTest( window->winGetStyle(), GWS_ENTRY_FIELD ) && window != TheWindowManager->winGetFocus() )
+	{
+		UnicodeString text = GadgetTextEntryGetText( window );
+		text.trim();
+		if( text.isEmpty() )
+		{
+			const IRegion2D r = lookWindowRect( window );
+			lookDraw( TheGameText->fetch( "GUI:OptionsValueOff" ), window->winGetFont(), r.lo.x + 5, ( r.lo.y + r.hi.y ) / 2, UIStyle::MUTED );
+		}
+	}
 }
 
 static void lookWrapDraw( GameWindow *window )
@@ -3451,7 +4116,9 @@ static void lookCheckDraw( GameWindow *window, WinInstanceData *instData )
 	if( item && lookReasonOf( *item ) != NULL )
 		return;
 	const IRegion2D r = lookWindowRect( window );
-	const Int side = lookPx( 18.0f );
+	// the phone's is UIStyle's touch check box with a second pixel of edge
+	const Bool touch = TouchUI_enabled();
+	const Int side = touch ? min( r.hi.y - r.lo.y, TouchUI_dp( UIStyle::TOUCH_CHECK_BOX_DP ) ) : lookPx( 18.0f * lookMarkScale() );
 	IRegion2D box;
 	box.lo.x = item ? lookX( item->left + LOOK_CONTROL_INSET ) : r.lo.x;
 	box.lo.y = ( r.lo.y + r.hi.y - side ) / 2;
@@ -3459,12 +4126,22 @@ static void lookCheckDraw( GameWindow *window, WinInstanceData *instData )
 	box.hi.y = box.lo.y + side;
 	const Bool enabled = window->winGetEnabled();
 	lookFill( box, GameMakeColor( 0, 0, 0, 170 ) );
-	lookOutline( box, !enabled ? UIStyle::FRAME : lookHovered( window, instData ) ? UIStyle::EDGE_LIT : UIStyle::EDGE );
+	const Color edge = !enabled ? UIStyle::FRAME : lookHovered( window, instData ) ? UIStyle::EDGE_LIT : UIStyle::EDGE;
+	lookOutline( box, edge );
+	if( touch )
+	{
+		IRegion2D second = box;
+		second.lo.x++;
+		second.lo.y++;
+		second.hi.x--;
+		second.hi.y--;
+		lookOutline( second, edge );
+	}
 	if( BitTest( instData->getState(), WIN_STATE_SELECTED ) )
 	{
 		// lit inside when on
 		IRegion2D inner = box;
-		const Int inset = max( 3, lookPx( 4.0f ) );
+		const Int inset = touch ? max( 5, side / 6 ) : max( 3, lookPx( 4.0f ) );
 		inner.lo.x += inset;
 		inner.lo.y += inset;
 		inner.hi.x -= inset;
@@ -3476,7 +4153,62 @@ static void lookCheckDraw( GameWindow *window, WinInstanceData *instData )
 	}
 }
 
-/// a slider: a FRAME track, the filled part a lit EDGE line, a 10 by 22 thumb with a cyan edge
+/// the phone's thumb on a slider: 48 dp square, as tall as its 48 dp slider, which a finger takes whole
+static const Real LOOK_TOUCH_THUMB_W_DP = 48.0f, LOOK_TOUCH_THUMB_H_DP = 48.0f;
+/// the phone's cap on a fader: 48 dp square; the whole fader takes the finger as well (lookFaderInput)
+static const Real LOOK_TOUCH_CAP_W_DP = 48.0f, LOOK_TOUCH_CAP_H_DP = 48.0f;
+
+/** A slider's thumb on cx: 10 by 22 with a cyan edge; on the phone finger-sized, 48 dp square (never
+	* taller than its slider), edged twice, its grip
+	* the middle third.  The slider window under it is 48 dp tall and takes the finger anywhere along it. */
+static void lookThumb( Int cx, Int middle, Int height, Bool enabled )
+{
+	IRegion2D mark;
+	const Color edge = enabled ? UIStyle::EDGE_LIT : UIStyle::FRAME;
+	if( TouchUI_enabled() )
+	{
+		const Int w = TouchUI_dp( LOOK_TOUCH_THUMB_W_DP ), h = min( height, TouchUI_dp( LOOK_TOUCH_THUMB_H_DP ) );
+		mark.lo.x = cx - w / 2;
+		mark.hi.x = mark.lo.x + w;
+		mark.lo.y = middle - h / 2;
+		mark.hi.y = mark.lo.y + h;
+		lookFill( mark, GameMakeColor( 0, 0, 0, 220 ) );
+		lookOutline( mark, edge );
+		IRegion2D second = mark;
+		second.lo.x++;
+		second.lo.y++;
+		second.hi.x--;
+		second.hi.y--;
+		lookOutline( second, edge );
+		// a grip down its middle, so it reads as a thing to hold
+		TheDisplay->drawFillRect( cx - 1, mark.lo.y + h / 3, 2, h / 3, edge );
+		return;
+	}
+	const Real scale = lookMarkScale();
+	mark.lo.x = cx - lookPx( 5.0f * scale );
+	mark.hi.x = mark.lo.x + max( 4, lookPx( 10.0f * scale ) );
+	mark.lo.y = middle - lookPx( 11.0f * scale );
+	mark.hi.y = mark.lo.y + max( 8, lookPx( 22.0f * scale ) );
+	lookFill( mark, GameMakeColor( 0, 0, 0, 220 ) );
+	lookOutline( mark, edge );
+}
+
+/// on the phone a track runs half the wide thumb in from either end of its slider and the thumb stands
+/// by the value, so it never hangs over the readout beside it; the desktop's follows its thumb window
+static void lookTouchTrack( GameWindow *slider, const IRegion2D &r, Int *x0, Int *x1, Int *cx )
+{
+	if( !TouchUI_enabled() )
+		return;
+	const Int half = TouchUI_dp( LOOK_TOUCH_THUMB_W_DP ) / 2;
+	*x0 = r.lo.x + half;
+	*x1 = max( *x0 + 1, r.hi.x - half );
+	Int lo = 0, hi = 100;
+	GadgetSliderGetMinMax( slider, &lo, &hi );
+	const Real frac = hi > lo ? (Real)( GadgetSliderGetPosition( slider ) - lo ) / (Real)( hi - lo ) : 0.0f;
+	*cx = *x0 + REAL_TO_INT_FLOOR( max( 0.0f, min( 1.0f, frac ) ) * (Real)( *x1 - *x0 ) + 0.5f );
+}
+
+/// a slider: a FRAME track, the filled part a lit EDGE line, the thumb (lookThumb)
 static void lookSliderDraw( GameWindow *window, WinInstanceData *instData )
 {
 	const LookItem *item = lookItemOfWindow( window );
@@ -3493,21 +4225,16 @@ static void lookSliderDraw( GameWindow *window, WinInstanceData *instData )
 	}
 	const Bool enabled = window->winGetEnabled();
 	const Int middle = ( r.lo.y + r.hi.y ) / 2;
-	const Int x0 = r.lo.x + tw / 2, x1 = r.hi.x - tw / 2;
-	const Int cx = ( t.lo.x + t.hi.x ) / 2;
+	Int x0 = r.lo.x + tw / 2, x1 = r.hi.x - tw / 2;
+	Int cx = ( t.lo.x + t.hi.x ) / 2;
+	lookTouchTrack( window, r, &x0, &x1, &cx );
 	const Int line = max( 1, lookPx( 2.0f ) );
 	TheDisplay->drawFillRect( x0, middle - line / 2, max( 1, x1 - x0 ), line, UIStyle::FRAME );
 	if( enabled )
 		UIStyle::litLine( x0, middle - line / 2, max( 1, cx - x0 ), line, UIStyle::EDGE );
 	else
 		TheDisplay->drawFillRect( x0, middle - line / 2, max( 1, cx - x0 ), line, UIStyle::MUTED );
-	IRegion2D mark;
-	mark.lo.x = cx - lookPx( 5.0f );
-	mark.hi.x = mark.lo.x + max( 4, lookPx( 10.0f ) );
-	mark.lo.y = middle - lookPx( 11.0f );
-	mark.hi.y = mark.lo.y + max( 8, lookPx( 22.0f ) );
-	lookFill( mark, GameMakeColor( 0, 0, 0, 220 ) );
-	lookOutline( mark, enabled ? UIStyle::EDGE_LIT : UIStyle::FRAME );
+	lookThumb( cx, middle, r.hi.y - r.lo.y, enabled );
 }
 
 static void lookNothingDraw( GameWindow *, WinInstanceData * )
@@ -3519,13 +4246,15 @@ static void lookHeadDraw( GameWindow *window, WinInstanceData *instData )
 {
 	const IRegion2D r = lookWindowRect( window );
 	// a head is a static text, whose words live in the gadget and not in the window's own text
-	lookCaps( GadgetStaticTextGetText( window ), r.lo.x + lookPx( 16.0f ), r.lo.y + lookPx( 17.0f ), UIStyle::ACTIVE );
-	UIStyle::litLine( r.lo.x, r.lo.y + lookPx( 31.0f ), r.hi.x - r.lo.x, 1, UIStyle::FRAME );
+	const Bool touch = TouchUI_enabled();
+	lookCaps( GadgetStaticTextGetText( window ), r.lo.x + lookPx( 16.0f ), r.lo.y + lookPx( touch ? 28.0f : 17.0f ), UIStyle::ACTIVE );
+	UIStyle::litLine( r.lo.x, r.lo.y + lookPx( touch ? 56.0f : 31.0f ), r.hi.x - r.lo.x, 1, UIStyle::FRAME );
 }
 
 static Bool lookIsHover( const LookItem *item )
 {
-	return s_lookRail == 0 && item != NULL && lookItem( s_lookShown, s_lookHover ) == item;
+	const Int page = s_lookSearching ? s_lookHoverPage : s_lookShown;
+	return s_lookRail == 0 && item != NULL && lookItem( page, s_lookHover ) == item;
 }
 
 /// a row: the lift when hovered or focused, the label and its badges, or the reason
@@ -3539,6 +4268,8 @@ static void lookRowDraw( GameWindow *window, WinInstanceData *instData )
 	const Int middle = ( r.lo.y + r.hi.y ) / 2;
 	if( lookIsHover( item ) )
 		UIStyle::menuRow( r, UIStyle::ROW_HOVER );
+	if( lookItemDirty( *item ) )
+		UIStyle::litLine( r.lo.x, r.lo.y + lookPx( 4.0f ), max( 2, lookPx( 3.0f ) ), max( 4, r.hi.y - r.lo.y - lookPx( 8.0f ) ), UIStyle::EDGE_LIT );
 
 	const char *reason = lookReasonOf( *item );
 	const Bool enabled = reason == NULL && ( item->control == NULL || item->control->winGetEnabled() );
@@ -3552,12 +4283,69 @@ static void lookRowDraw( GameWindow *window, WinInstanceData *instData )
 		lookDraw( UIStyle::fitText( result, body, r.hi.x - key.hi.x - lookPx( 32.0f ) ), body, key.hi.x + lookPx( 16.0f ), middle, UIStyle::MUTED );
 		return;
 	}
-	const Int controlX = r.lo.x + lookPx( (Real)LOOK_CONTROL_INSET );
-	const Int labelRoom = controlX - labelX - lookPx( 12.0f );
-	const UnicodeString label = UIStyle::fitText( window->winGetText(), body, labelRoom );
-	const Int w = lookDraw( label, body, labelX, middle, enabled ? UIStyle::INK : UIStyle::MUTED );
-	if( w + lookPx( 12.0f ) < labelRoom )
-		lookBadges( item->flags, labelX + w + lookPx( 12.0f ), middle );
+	// the phone's control column stretches with the row across a wide screen, where its controls stand
+	const Bool touch = TouchUI_enabled();
+	const Int controlX = touch ? lookX( item->left + LOOK_CONTROL_INSET ) : r.lo.x + lookPx( (Real)LOOK_CONTROL_INSET );
+	// the phone keeps 16 dp between a badge and the control, so a badge never reads into a greyed value;
+	// the name alone needs 12 dp, so a name that fits is never shortened ("Cmra Scroll Speed")
+	const Int labelRoom = controlX - labelX - ( touch ? TouchUI_dp( 16.0f ) : lookPx( 12.0f ) );
+	const Int nameRoom = touch ? controlX - labelX - TouchUI_dp( 12.0f ) : labelRoom;
+	const UnicodeString label = UIStyle::fitText( lookRowName( *item, body, nameRoom ), body, nameRoom );
+	const Color ink = enabled ? UIStyle::INK : UIStyle::MUTED;
+	if( !touch )
+	{
+		const Int w = lookDraw( label, body, labelX, middle, ink );
+		Int bx = labelX + w + lookPx( 12.0f );
+		if( s_lookSearching && page >= 0 && page < OPTIONS_PAGE_COUNT && optionsTab[ page ] )
+		{
+			const UnicodeString tabWord = optionsTab[ page ]->winGetText();
+			const Int pad = lookPx( 6.0f );
+			const Int tw = lookCapsWidth( tabWord ) + 2 * pad;
+			if( bx + tw < controlX - lookPx( 12.0f ) )
+			{
+				const Int h = lookPx( 20.0f );
+				IRegion2D box;
+				box.lo.x = bx;
+				box.lo.y = middle - h / 2;
+				box.hi.x = bx + tw;
+				box.hi.y = box.lo.y + h;
+				lookOutline( box, UIStyle::withAlpha( UIStyle::EDGE, 160 ) );
+				lookCaps( tabWord, bx + pad, middle, UIStyle::EDGE_LIT );
+				bx += tw + lookPx( 6.0f );
+			}
+		}
+		if( bx - labelX < labelRoom )
+			lookBadges( item->flags, bx, middle );
+	}
+	else
+	{
+		// the phone's slider shows its value under its name (the readout window draws nothing), so the
+		// track has the control column whole; badges stand beside the name where they fit, else on that
+		// second line, never dropped
+		const UnicodeString value = item->readout && reason == NULL ? GadgetStaticTextGetText( item->readout ) : UnicodeString::TheEmptyString;
+		const Int labelW = lookWidth( label, body );
+		const Int badgesW = lookBadgesWidth( item->flags );
+		const Bool badgesBeside = badgesW == 0 || labelW + lookPx( 12.0f ) + badgesW <= labelRoom;
+		Int labelMiddle = middle, secondMiddle = middle;
+		if( !value.isEmpty() || !badgesBeside )
+		{
+			GameFont *caps = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+			const Int bodyH = body ? body->height : 0;
+			const Int badgeH = badgesBeside ? 0 : max( lookPx( 20.0f ), ( caps ? caps->height : 0 ) + lookPx( 6.0f ) );
+			const Int secondH = max( value.isEmpty() ? 0 : bodyH, badgeH );
+			const Int block = bodyH + lookPx( 6.0f ) + secondH;
+			labelMiddle = middle - block / 2 + bodyH / 2;
+			secondMiddle = middle + block / 2 - secondH / 2;
+		}
+		lookDraw( label, body, labelX, labelMiddle, ink );
+		Int x = labelX;
+		if( !value.isEmpty() )
+			x += lookDraw( value, body, labelX, secondMiddle, ink ) + lookPx( 12.0f );
+		if( badgesBeside )
+			lookBadges( item->flags, labelX + labelW + lookPx( 12.0f ), labelMiddle );
+		else
+			lookBadges( item->flags, x, secondMiddle );
+	}
 	if( reason )
 	{
 		GameFont *hint = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
@@ -3585,11 +4373,73 @@ static UnicodeString lookFaderShort( const LookItem &item )
 	return UIStyle::hasText( key.str() ) ? TheGameText->fetch( key ) : UnicodeString::TheEmptyString;
 }
 
-/** A fader's name under it.  The five stand side by side, so when one name does not fit its fader
+/** Whether every fader's name on the page (the full ones, or the short forms where a fader has one)
+	* stands whole: each line's names start centred on their faders and are pushed aside only as far as
+	* 12 px between them needs (optionsSpreadSpans), the first 12 px inside its fader, clear of the lit
+	* bar at that edge, the last clear of the column's right, where a long page's track runs, and every
+	* name's middle still over its own fader.  want's name's left goes in wantLeft. */
+static Bool lookFaderNamesPlace( Int page, Bool shortForms, const LookItem *want, Int *wantLeft )
+{
+	const LookPage &p = s_lookPage[ page ];
+	const Int air = lookPx( 12.0f );
+	const Int edge = lookX( LOOK_ROWS_RIGHT ) - lookPx( 16.0f );
+	std::vector< const LookItem * > line;
+	std::vector< Int > lefts, rights;
+	for( Int i = 0; i <= (Int)p.items.size(); ++i )
+	{
+		const LookItem *each = i < (Int)p.items.size() ? &p.items[ i ] : NULL;
+		if( each != NULL && each->kind != LOOK_FADER )
+			continue;
+		if( !line.empty() && ( each == NULL || each->top != line.back()->top ) )
+		{
+			const Int count = (Int)line.size();
+			if( !optionsSpreadSpans( &lefts[ 0 ], &rights[ 0 ], count, lookWindowRect( line.front()->window ).lo.x + air, edge, air ) )
+				return FALSE;
+			for( Int j = 0; j < count; ++j )
+			{
+				const IRegion2D r = lookWindowRect( line[ j ]->window );
+				const Int middle = ( lefts[ j ] + rights[ j ] ) / 2;
+				if( middle < r.lo.x || middle >= r.hi.x )
+					return FALSE;
+				if( line[ j ] == want && wantLeft )
+					*wantLeft = lefts[ j ];
+			}
+			line.clear();
+			lefts.clear();
+			rights.clear();
+		}
+		if( each == NULL )
+			break;
+		const UnicodeString shortForm = shortForms ? lookFaderShort( *each ) : UnicodeString::TheEmptyString;
+		const Int w = lookCapsWidth( shortForm.isEmpty() ? each->window->winGetText() : shortForm );
+		const IRegion2D r = lookWindowRect( each->window );
+		line.push_back( each );
+		lefts.push_back( ( r.lo.x + r.hi.x ) / 2 - w / 2 );
+		rights.push_back( lefts.back() + w );
+	}
+	return TRUE;
+}
+
+/** A fader's name under it.  The six stand side by side, so when one name does not fit its fader
 	* every one takes its short form, the row reading alike; a short form still too wide, or a name
 	* with none, is shortened by the language's own rule (UIStyle::abbreviate), never run into the next. */
-static UnicodeString lookFaderLabel( Int page, const LookItem &item )
+static UnicodeString lookFaderLabel( Int page, const LookItem &item, Int *touchLeft )
 {
+	// the phone's faders stand closer than their names' own widths need: a set of names (the full ones,
+	// else the short forms) stands whole when each keeps 12 px from its neighbours' and the outer two stay
+	// in the column, so MASTER and AMBIENT are never cut to two styles of abbreviation; touchLeft takes
+	// where that set put the name, -1 when it stands centred on its fader
+	if( TouchUI_enabled() && page >= 0 )
+		for( Int form = 0; form < 2; ++form )
+		{
+			*touchLeft = -1;
+			if( lookFaderNamesPlace( page, form == 1, &item, touchLeft ) )
+			{
+				const UnicodeString shortForm = lookFaderShort( item );
+				return form == 1 && !shortForm.isEmpty() ? shortForm : item.window->winGetText();
+			}
+		}
+	*touchLeft = -1;
 	Bool shortAll = FALSE;
 	if( page >= 0 )
 		for( Int i = 0; i < (Int)s_lookPage[ page ].items.size(); ++i )
@@ -3603,6 +4453,52 @@ static UnicodeString lookFaderLabel( Int page, const LookItem &item )
 	return UIStyle::abbreviate( words, shortForm, lookFaderRoom( item ), TheGlobalData->m_textLanguage, lookCapsMeasure, NULL );
 }
 
+/** A fader's parts down its window: the value's middle, the track's top and foot, the name's middle.
+	* The phone's cap is finger-sized (lookFaderCap), so the track stops half a cap short of the words
+	* either end, and the name stands higher, clear of the next group's head. */
+static void lookFaderSpan( const IRegion2D &r, Int *valueMiddle, Int *top, Int *bottom, Int *labelMiddle )
+{
+	*valueMiddle = r.lo.y + lookPx( 22.0f );
+	*top = r.lo.y + lookPx( 48.0f );
+	*bottom = r.hi.y - lookPx( 40.0f );
+	*labelMiddle = r.hi.y - lookPx( 16.0f );
+	if( !TouchUI_enabled() )
+		return;
+	GameFont *figure = UIStyle::menuFont( UIStyle::MENU_TEXT_ROW_FIGURE, TRUE );
+	GameFont *caps = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	const Int figureH = figure ? figure->height : 0, capsH = caps ? caps->height : 0;
+	const Int capH = TouchUI_dp( LOOK_TOUCH_CAP_H_DP ), air = lookPx( 8.0f );
+	*valueMiddle = r.lo.y + air + figureH / 2;
+	*top = r.lo.y + 2 * air + figureH + capH / 2;
+	*labelMiddle = r.hi.y - lookPx( 34.0f );
+	*bottom = max( *top + 1, *labelMiddle - capsH / 2 - air - capH / 2 );
+}
+
+/// a fader's cap on x, y: 22 by 10; on the phone 48 dp by 24 (never wider than its fader), edged twice
+static void lookFaderCap( Int x, Int y, Int faderWidth )
+{
+	IRegion2D mark;
+	const Bool touch = TouchUI_enabled();
+	const Int w = touch ? min( faderWidth - lookPx( 24.0f ), TouchUI_dp( LOOK_TOUCH_CAP_W_DP ) ) : 2 * lookPx( 11.0f );
+	const Int h = touch ? TouchUI_dp( LOOK_TOUCH_CAP_H_DP ) : 2 * lookPx( 5.0f );
+	mark.lo.x = x - w / 2;
+	mark.hi.x = mark.lo.x + w;
+	mark.lo.y = y - h / 2;
+	mark.hi.y = mark.lo.y + h;
+	lookFill( mark, GameMakeColor( 0, 0, 0, 220 ) );
+	lookOutline( mark, UIStyle::EDGE_LIT );
+	if( touch )
+	{
+		IRegion2D second = mark;
+		second.lo.x++;
+		second.lo.y++;
+		second.hi.x--;
+		second.hi.y--;
+		lookOutline( second, UIStyle::EDGE_LIT );
+		TheDisplay->drawFillRect( mark.lo.x + w / 4, y - 1, w / 2, 2, UIStyle::EDGE_LIT );
+	}
+}
+
 /// a fader: its value over it at 24 px, the track standing upright, its name under it
 static void lookFaderDraw( GameWindow *window, WinInstanceData *instData )
 {
@@ -3611,15 +4507,31 @@ static void lookFaderDraw( GameWindow *window, WinInstanceData *instData )
 	if( item == NULL )
 		return;
 	const IRegion2D r = lookWindowRect( window );
+	Int nameLeft = -1;
+	const UnicodeString name = lookFaderLabel( page, *item, &nameLeft );
 	if( lookIsHover( item ) )
-		UIStyle::menuRow( r, UIStyle::ROW_HOVER );
+	{
+		// a name the phone spread off its fader (MASTER past its right edge) stays inside the lit band
+		IRegion2D band = r;
+		if( nameLeft >= 0 )
+		{
+			const Int pad = lookPx( 6.0f );
+			band.lo.x = min( band.lo.x, nameLeft - pad );
+			band.hi.x = max( band.hi.x, nameLeft + lookCapsWidth( name ) + pad );
+		}
+		UIStyle::menuRow( band, UIStyle::ROW_HOVER );
+	}
 	const Int cx = ( r.lo.x + r.hi.x ) / 2;
+	Int valueMiddle, top, bottom, labelMiddle;
+	lookFaderSpan( r, &valueMiddle, &top, &bottom, &labelMiddle );
 	GameFont *figure = UIStyle::menuFont( UIStyle::MENU_TEXT_ROW_FIGURE, TRUE );
 	if( item->readout )
-		lookDraw( GadgetStaticTextGetText( item->readout ), figure, cx, r.lo.y + lookPx( 22.0f ), UIStyle::INK, 1 );
-	lookCaps( lookFaderLabel( page, *item ), cx, r.hi.y - lookPx( 16.0f ), UIStyle::MUTED, 1 );
+		lookDraw( GadgetStaticTextGetText( item->readout ), figure, cx, valueMiddle, UIStyle::INK, 1 );
+	if( nameLeft >= 0 )
+		lookCaps( name, nameLeft, labelMiddle, UIStyle::MUTED );
+	else
+		lookCaps( name, cx, labelMiddle, UIStyle::MUTED, 1 );
 
-	const Int top = r.lo.y + lookPx( 48.0f ), bottom = r.hi.y - lookPx( 40.0f );
 	Int lo = 0, hi = 100;
 	if( item->control )
 		GadgetSliderGetMinMax( item->control, &lo, &hi );
@@ -3629,16 +4541,135 @@ static void lookFaderDraw( GameWindow *window, WinInstanceData *instData )
 	TheDisplay->drawFillRect( cx - line / 2, top, line, max( 1, bottom - top ), UIStyle::FRAME );
 	const Int at = bottom - REAL_TO_INT_FLOOR( frac * (Real)( bottom - top ) );
 	UIStyle::litLine( cx - line / 2, at, line, max( 1, bottom - at ), UIStyle::EDGE );
-	IRegion2D mark;
-	mark.lo.x = cx - lookPx( 11.0f );
-	mark.hi.x = cx + lookPx( 11.0f );
-	mark.lo.y = at - lookPx( 5.0f );
-	mark.hi.y = at + lookPx( 5.0f );
-	lookFill( mark, GameMakeColor( 0, 0, 0, 220 ) );
-	lookOutline( mark, UIStyle::EDGE_LIT );
+	lookFaderCap( cx, at, r.hi.x - r.lo.x );
 }
 
-/// a fader moved by the pointer: the hidden slider it stands for takes the value
+static void lookApplyLiveAudio( const AsciiString &stem, Int val )
+{
+	if( TheAudio == NULL )
+		return;
+	s_lookAudioPreviewed = TRUE;
+	const Real vol = max( 0.0f, min( 1.0f, (Real)val / 100.0f ) );
+	if( stem == "MasterVolume" )
+		TheAudio->setVolume( vol, (AudioAffect)( AudioAffect_Master | AudioAffect_SystemSetting ) );
+	else if( stem == "MusicVolume" )
+		TheAudio->setVolume( vol, (AudioAffect)( AudioAffect_Music | AudioAffect_SystemSetting ) );
+	else if( stem == "SFXVolume" )
+	{
+		Real sound2D = vol, sound3D = vol;
+		Real rel = MIN( 1.0f, MAX( -1.0f, TheAudio->getAudioSettings()->m_relative2DVolume ) );
+		if( rel < 0.0f )
+			sound2D *= 1.0f + rel;
+		else
+			sound3D *= 1.0f - rel;
+		TheAudio->setVolume( sound2D, (AudioAffect)( AudioAffect_Sound | AudioAffect_SystemSetting ) );
+		TheAudio->setVolume( sound3D, (AudioAffect)( AudioAffect_Sound3D | AudioAffect_SystemSetting ) );
+	}
+	else if( stem == "VoiceVolume" )
+		TheAudio->setVolume( vol, (AudioAffect)( AudioAffect_Speech | AudioAffect_SystemSetting ) );
+	else if( stem == "AmbientVolume" )
+		TheAudio->setVolume( vol, (AudioAffect)( AudioAffect_Ambient | AudioAffect_SystemSetting ) );
+	else if( stem == "AnnouncerVolume" )
+		TheWritableGlobalData->m_announcerVolume = val;
+}
+
+static void lookPlayAudioSample( const AsciiString &stem, Int val )
+{
+	if( TheAudio == NULL || val <= 0 )
+		return;
+	if( stem == "SFXVolume" || stem == "MasterVolume" || stem == "AmbientVolume" )
+	{
+		AudioEventRTS sample( "GUIClick" );
+		TheAudio->addAudioEvent( &sample );
+	}
+	else if( stem == "VoiceVolume" )
+	{
+		AudioEventRTS sample( "Taunts_GCAnnouncer12" );
+		TheAudio->addAudioEvent( &sample );
+	}
+	else if( stem == "AnnouncerVolume" )
+	{
+		AudioEventRTS sample( "Taunts_GCAnnouncer12" );
+		sample.setVolume( max( 0.0f, min( 1.0f, (Real)val / 100.0f ) ) );
+		TheAudio->addAudioEvent( &sample );
+	}
+}
+
+static void lookRestoreAudioPreview( void )
+{
+	if( !s_lookAudioPreviewed )
+		return;
+	static const char *const stems[ 6 ] = { "MasterVolume", "MusicVolume", "SFXVolume", "VoiceVolume", "AmbientVolume", "AnnouncerVolume" };
+	for( Int i = 0; i < 6; ++i )
+		lookApplyLiveAudio( AsciiString( stems[ i ] ), s_lookInitialAudio[ i ] );
+	s_lookAudioPreviewed = FALSE;
+}
+
+static void lookSnapshotInitial( void )
+{
+	s_lookInitialClassic = lookClassicPicked();
+	s_lookAudioPreviewed = FALSE;
+	static const char *const audioStems[ 6 ] = { "MasterVolume", "MusicVolume", "SFXVolume", "VoiceVolume", "AmbientVolume", "AnnouncerVolume" };
+	for( Int page = 0; page < OPTIONS_PAGE_COUNT - 1; ++page )
+		for( Int i = 0; i < (Int)s_lookPage[ page ].items.size(); ++i )
+		{
+			LookItem &item = s_lookPage[ page ].items[ i ];
+			item.initialValue = -1;
+			item.initialText.clear();
+			if( item.kind == LOOK_HEAD || item.control == NULL )
+				continue;
+			if( BitTest( item.control->winGetStyle(), GWS_ENTRY_FIELD ) )
+				item.initialText = GadgetTextEntryGetText( item.control );
+			else
+				item.initialValue = lookValueOf( item.control );
+			for( Int a = 0; a < 6; ++a )
+				if( item.stem == audioStems[ a ] )
+					s_lookInitialAudio[ a ] = item.initialValue;
+		}
+	s_lookInitialReady = TRUE;
+}
+
+static Bool lookItemDirty( const LookItem &item )
+{
+	if( !s_lookInitialReady || item.kind == LOOK_HEAD || item.control == NULL )
+		return FALSE;
+	if( BitTest( item.control->winGetStyle(), GWS_PUSH_BUTTON ) )
+		return FALSE;
+	if( BitTest( item.control->winGetStyle(), GWS_ENTRY_FIELD ) )
+		return GadgetTextEntryGetText( item.control ).compare( item.initialText ) != 0;
+	return lookValueOf( item.control ) != item.initialValue;
+}
+
+static Bool lookAnyDirty( void )
+{
+	if( !s_lookInitialReady )
+		return FALSE;
+	if( lookClassicPicked() != s_lookInitialClassic )
+		return TRUE;
+	for( Int page = 0; page < OPTIONS_PAGE_COUNT - 1; ++page )
+		for( Int i = 0; i < (Int)s_lookPage[ page ].items.size(); ++i )
+			if( lookItemDirty( s_lookPage[ page ].items[ i ] ) )
+				return TRUE;
+	return FALSE;
+}
+
+static Bool lookAnyRestartDirty( void )
+{
+	if( !s_lookInitialReady )
+		return FALSE;
+	if( lookClassicPicked() != s_lookInitialClassic )
+		return TRUE;
+	for( Int page = 0; page < OPTIONS_PAGE_COUNT - 1; ++page )
+		for( Int i = 0; i < (Int)s_lookPage[ page ].items.size(); ++i )
+		{
+			const LookItem &item = s_lookPage[ page ].items[ i ];
+			if( ( item.flags & ROW_RESTART ) && lookItemDirty( item ) )
+				return TRUE;
+		}
+	return FALSE;
+}
+
+/// a fader moved by the pointer: the hidden slider it stands for takes the value, live volume previews, and a sample plays on release
 static WindowMsgHandledType lookFaderInput( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
 {
 	if( msg != GWM_LEFT_DOWN && msg != GWM_LEFT_DRAG && msg != GWM_LEFT_UP )
@@ -3651,16 +4682,22 @@ static WindowMsgHandledType lookFaderInput( GameWindow *window, UnsignedInt msg,
 	else if( msg == GWM_LEFT_UP )
 	{
 		TheWindowManager->winRelease( window );
+		const Int val = GadgetSliderGetPosition( item->control );
+		lookApplyLiveAudio( item->stem, val );
+		lookPlayAudioSample( item->stem, val );
 		return MSG_HANDLED;
 	}
 	const Int mouseY = (Int)( ( mData1 >> 16 ) & 0xFFFF );
 	const IRegion2D r = lookWindowRect( window );
-	const Int top = r.lo.y + lookPx( 48.0f ), bottom = r.hi.y - lookPx( 40.0f );
+	Int valueMiddle, top, bottom, labelMiddle;
+	lookFaderSpan( r, &valueMiddle, &top, &bottom, &labelMiddle );
 	Int lo = 0, hi = 100;
 	GadgetSliderGetMinMax( item->control, &lo, &hi );
 	const Real frac = bottom > top ? (Real)( bottom - max( top, min( bottom, mouseY ) ) ) / (Real)( bottom - top ) : 0.0f;
-	GadgetSliderSetPosition( item->control, lo + REAL_TO_INT_FLOOR( frac * (Real)( hi - lo ) + 0.5f ) );
+	const Int newVal = lo + REAL_TO_INT_FLOOR( frac * (Real)( hi - lo ) + 0.5f );
+	GadgetSliderSetPosition( item->control, newVal );
 	updateSliderReadouts();
+	lookApplyLiveAudio( item->stem, newVal );
 	return MSG_HANDLED;
 }
 
@@ -3673,7 +4710,7 @@ static void lookTabDraw( GameWindow *window, WinInstanceData *instData )
 		if( optionsTab[ p ] == window )
 			page = p;
 	const IRegion2D r = lookWindowRect( window );
-	const Bool open = page == s_lookShown;
+	const Bool open = !s_lookSearching && page == s_lookShown;
 	const Bool hovered = BitTest( instData->getState(), WIN_STATE_HILITED ) && !open;
 	lookFill( r, GameMakeColor( 0, 0, 0, open ? 150 : 110 ) );
 	lookOutline( r, open ? GameMakeColor( 90, 120, 40, 255 ) : hovered ? UIStyle::EDGE_LIT : UIStyle::withAlpha( UIStyle::TAB_EDGE, 150 ) );
@@ -3681,13 +4718,26 @@ static void lookTabDraw( GameWindow *window, WinInstanceData *instData )
 		UIStyle::litLine( r.lo.x, r.lo.y, max( 2, lookPx( 3.0f ) ), r.hi.y - r.lo.y, UIStyle::ACTIVE );
 	const Int x = r.lo.x + lookPx( 16.0f );
 	const Int right = r.hi.x - lookPx( 14.0f );
+	const Bool touch = TouchUI_enabled();
 	GameFont *name = UIStyle::menuFont( UIStyle::MENU_TEXT_KEY, TRUE );
-	lookDraw( window->winGetText(), name, x, r.lo.y + lookPx( 24.0f ), open ? UIStyle::ACTIVE : UIStyle::INK );
+	Int nameMiddle = r.lo.y + lookPx( 24.0f );
+	Int groupsMiddle = r.lo.y + lookPx( 52.0f );
+	if( touch )
+	{
+		// the name and the groups line from their fonts' own heights, the tab's air shared in three, so
+		// neither sits on the tab's edge
+		GameFont *caps = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+		const Int nameH = name ? name->height : 0, capsH = caps ? caps->height : 0;
+		const Int air = max( 0, ( r.hi.y - r.lo.y ) - nameH - capsH ) / 3;
+		nameMiddle = r.lo.y + air + nameH / 2;
+		groupsMiddle = r.lo.y + 2 * air + nameH + capsH / 2;
+	}
+	lookDraw( window->winGetText(), name, x, nameMiddle, open ? UIStyle::ACTIVE : UIStyle::INK );
 	if( page >= 0 && s_lookPage[ page ].settings > 0 )
 	{
 		UnicodeString count;
 		count.format( u"%d", s_lookPage[ page ].settings );
-		lookDraw( count, UIStyle::menuFont( UIStyle::MENU_TEXT_BODY ), right, r.lo.y + lookPx( 24.0f ), UIStyle::MUTED, 2 );
+		lookDraw( count, UIStyle::menuFont( UIStyle::MENU_TEXT_BODY ), right, nameMiddle, UIStyle::MUTED, 2 );
 	}
 	if( page < 0 )
 		return;
@@ -3701,8 +4751,20 @@ static void lookTabDraw( GameWindow *window, WinInstanceData *instData )
 	}
 	else
 		for( Int i = 0; i < (Int)s_lookPage[ page ].items.size(); ++i )
-			if( s_lookPage[ page ].items[ i ].kind == LOOK_HEAD )
-				heads.push_back( GadgetStaticTextGetText( s_lookPage[ page ].items[ i ].window ) );
+		{
+			const LookItem &headItem = s_lookPage[ page ].items[ i ];
+			if( headItem.kind != LOOK_HEAD )
+				continue;
+			Bool anyVisible = FALSE;
+			for( Int j = i + 1; j < (Int)s_lookPage[ page ].items.size() && s_lookPage[ page ].items[ j ].kind != LOOK_HEAD; ++j )
+				if( lookRowVisible( page, s_lookPage[ page ].items[ j ] ) )
+				{
+					anyVisible = TRUE;
+					break;
+				}
+			if( anyVisible )
+				heads.push_back( GadgetStaticTextGetText( headItem.window ) );
+		}
 	const UnicodeString longRate = TheGameText->fetch( "GUI:OptionsHeadFrameRate" );
 	const Int room = r.hi.x - lookPx( 10.0f ) - x;
 	for( Int pass = 0; pass < 2; ++pass )
@@ -3720,7 +4782,7 @@ static void lookTabDraw( GameWindow *window, WinInstanceData *instData )
 			// the first pass tries every group whole; the second shortens and then drops
 			if( lookCapsWidth( line ) <= room && ( pass == 1 || keep == (Int)heads.size() ) )
 			{
-				lookCaps( line, x, r.lo.y + lookPx( 52.0f ), open ? UIStyle::ACTIVE : UIStyle::MUTED );
+				lookCaps( line, x, groupsMiddle, open ? UIStyle::ACTIVE : UIStyle::MUTED );
 				return;
 			}
 			if( pass == 0 )
@@ -3739,6 +4801,63 @@ static void lookLookDraw( GameWindow *window, WinInstanceData *instData )
 		BitTest( instData->getState(), WIN_STATE_HILITED ) );
 }
 
+/** The notches' words for a track from x0 to x1, inside left to right, their middle on y, the preset
+	* in use lit: LOW and ULTRA flush with the ends (centred on their notches, held inside, when
+	* `centred`), HIGH centred on its notch and pushed left only as far as ULTRA needs; a word reaching
+	* into hideLo..hideHi (the phone's thumb) is not drawn, and where MEDIUM and HIGH would touch, the
+	* unlit one goes and its tick stays. */
+static void lookQualityWords( Int x0, Int x1, Int left, Int right, Int y, Bool centred, Int hideLo, Int hideHi )
+{
+	static const char *const steps[] = { "GUI:OptionsQualityStep0", "GUI:OptionsQualityStep1", "GUI:OptionsQualityStep2", "GUI:OptionsQualityStep3" };
+	Int lefts[ 4 ], rights[ 4 ];
+	for( Int level = 0; level < 4; ++level )
+	{
+		const Int nx = x0 + ( x1 - x0 ) * TheGraphicsQualityAnchors[ level ] / ( GRAPHICS_QUALITY_STEPS - 1 );
+		const Int w = lookCapsWidth( TheGameText->fetch( steps[ level ] ) );
+		if( centred )
+			lefts[ level ] = max( left, min( right - w, nx - w / 2 ) );
+		else
+			lefts[ level ] = level == 0 ? left : level == 3 ? right - w : nx - w / 2;
+		rights[ level ] = lefts[ level ] + w;
+	}
+	// a word under the thumb steps off it to the side its notch is on, and is left out if it still meets it
+	Bool hidden[ 4 ];
+	const Int air = lookPx( 4.0f );
+	for( Int level = 0; level < 4; ++level )
+	{
+		const Int w = rights[ level ] - lefts[ level ];
+		if( rights[ level ] > hideLo && lefts[ level ] < hideHi )
+		{
+			const Int nx = x0 + ( x1 - x0 ) * TheGraphicsQualityAnchors[ level ] / ( GRAPHICS_QUALITY_STEPS - 1 );
+			lefts[ level ] = nx < ( hideLo + hideHi ) / 2 ? hideLo - air - w : hideHi + air;
+			if( lefts[ level ] < left || lefts[ level ] + w > right )
+				lefts[ level ] = max( left, min( right - w, lefts[ level ] ) );
+			rights[ level ] = lefts[ level ] + w;
+		}
+		hidden[ level ] = rights[ level ] > hideLo && lefts[ level ] < hideHi;
+		for( Int before = 0; before < level && !hidden[ level ]; ++before )
+			if( !hidden[ before ] && rights[ before ] + air > lefts[ level ] && lefts[ before ] < rights[ level ] + air )
+				hidden[ level ] = before != 1 || level != 2;	// MEDIUM against HIGH: the rule below picks
+	}
+	// a hidden ULTRA leaves HIGH where it is: pushed back toward it, HIGH would land under the thumb
+	const Bool thumbHides = hideLo < hideHi;
+	if( !( thumbHides && hidden[ 3 ] ) && rights[ 2 ] > lefts[ 3 ] - lookPx( 6.0f ) )
+	{
+		lefts[ 2 ] -= rights[ 2 ] - ( lefts[ 3 ] - lookPx( 6.0f ) );
+		rights[ 2 ] = lefts[ 3 ] - lookPx( 6.0f );
+		hidden[ 2 ] = hidden[ 2 ] || ( thumbHides && rights[ 2 ] > hideLo && lefts[ 2 ] < hideHi );
+	}
+	Int detail = CUSTOMDETAIL;
+	if( comboBoxDetail )
+		GadgetComboBoxGetSelectedPos( comboBoxDetail, &detail );
+	const Int lit = detail >= ULTRADETAIL && detail < CUSTOMDETAIL ? (Int)detailLevel( detail ) : -1;
+	const Bool touching = !hidden[ 1 ] && !hidden[ 2 ] && rights[ 1 ] > lefts[ 2 ] - lookPx( 4.0f );
+	const Int dropped = touching ? ( lit == 1 ? 2 : 1 ) : -1;
+	for( Int level = 0; level < 4; ++level )
+		if( level != dropped && !hidden[ level ] )
+			lookCaps( TheGameText->fetch( steps[ level ] ), lefts[ level ], y, level == lit ? UIStyle::ACTIVE : UIStyle::MUTED );
+}
+
 /// the quality track: its Low, Medium, High and Ultra notches, the thumb on it
 static void lookQualityDraw( GameWindow *window, WinInstanceData *instData )
 {
@@ -3747,10 +4866,14 @@ static void lookQualityDraw( GameWindow *window, WinInstanceData *instData )
 	GameWindow *thumb = GadgetSliderGetThumb( window );
 	const IRegion2D t = thumb ? lookWindowRect( thumb ) : r;
 	const Int tw = t.hi.x - t.lo.x;
-	const Int x0 = r.lo.x + tw / 2, x1 = r.hi.x - tw / 2;
+	Int x0 = r.lo.x + tw / 2, x1 = r.hi.x - tw / 2;
+	// the phone's thumb keeps its 48 dp in both directions, as every other slider's, and the notch words
+	// stand under the track inside the slider's height, the one under the thumb hidden by it
+	const Int thumbH = r.hi.y - r.lo.y;
 	const Int middle = ( r.lo.y + r.hi.y ) / 2;
 	const Int line = max( 1, lookPx( 2.0f ) );
-	const Int cx = ( t.lo.x + t.hi.x ) / 2;
+	Int cx = ( t.lo.x + t.hi.x ) / 2;
+	lookTouchTrack( window, r, &x0, &x1, &cx );
 	TheDisplay->drawFillRect( x0, middle - line / 2, max( 1, x1 - x0 ), line, UIStyle::FRAME );
 	if( enabled )
 		UIStyle::litLine( x0, middle - line / 2, max( 1, cx - x0 ), line, UIStyle::EDGE );
@@ -3760,13 +4883,139 @@ static void lookQualityDraw( GameWindow *window, WinInstanceData *instData )
 		const Int nx = x0 + ( x1 - x0 ) * step / ( GRAPHICS_QUALITY_STEPS - 1 );
 		TheDisplay->drawFillRect( nx, middle - lookPx( 6.0f ), 1, lookPx( 12.0f ), UIStyle::FRAME );
 	}
-	IRegion2D mark;
-	mark.lo.x = cx - lookPx( 5.0f );
-	mark.hi.x = mark.lo.x + max( 4, lookPx( 10.0f ) );
-	mark.lo.y = middle - lookPx( 11.0f );
-	mark.hi.y = mark.lo.y + max( 8, lookPx( 22.0f ) );
-	lookFill( mark, GameMakeColor( 0, 0, 0, 220 ) );
-	lookOutline( mark, enabled ? UIStyle::EDGE_LIT : UIStyle::FRAME );
+	if( TouchUI_enabled() )
+	{
+		const Int half = TouchUI_dp( LOOK_TOUCH_THUMB_W_DP ) / 2;
+		lookQualityWords( x0, x1, r.lo.x, r.hi.x, ( middle + r.hi.y ) / 2 + lookPx( 2.0f ), TRUE, cx - half, cx + half );
+	}
+	lookThumb( cx, middle, thumbH, enabled );
+}
+
+static void lookAdvancedDraw( GameWindow *window, WinInstanceData *instData )
+{
+	UIStyle::menuTab( lookWindowRect( window ), instData->getTextDisplayString(), s_lookAdvanced,
+		BitTest( instData->getState(), WIN_STATE_HILITED ) );
+}
+
+static WindowMsgHandledType lookSearchInput( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
+{
+	if( msg == GWM_LEFT_DOWN && !GadgetTextEntryGetText( window ).isEmpty() )
+	{
+		const IRegion2D r = lookWindowRect( window );
+		const Int mouseX = (Int)( mData1 & 0xFFFF );
+		if( mouseX >= r.hi.x - ( r.hi.y - r.lo.y ) )
+		{
+			lookClearSearch();
+			showOptionsPage( s_lookShown );
+			TheWindowManager->winSetFocus( window );
+			return MSG_HANDLED;
+		}
+	}
+	return s_lookSearchOrigInput ? s_lookSearchOrigInput( window, msg, mData1, mData2 ) : MSG_IGNORED;
+}
+
+static void lookSearchDraw( GameWindow *window, WinInstanceData *instData )
+{
+	if( GameWinDrawFunc original = s_lookControlDraws[ window ] )
+		original( window, instData );
+	const IRegion2D r = lookWindowRect( window );
+	const UnicodeString text = GadgetTextEntryGetText( window );
+	if( text.isEmpty() )
+	{
+		GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
+		lookDraw( TheGameText->fetch( "GUI:OptionsSearchPlaceholder" ), body,
+			r.lo.x + lookPx( 14.0f ), ( r.lo.y + r.hi.y ) / 2, UIStyle::MUTED );
+	}
+	else
+	{
+		const Int h = r.hi.y - r.lo.y;
+		const Int cx = r.hi.x - h / 2;
+		const Int cy = ( r.lo.y + r.hi.y ) / 2;
+		const Int d = max( 4, h / 6 );
+		const Color col = BitTest( instData->getState(), WIN_STATE_HILITED ) ? UIStyle::INK : UIStyle::MUTED;
+		TheDisplay->drawLine( cx - d, cy - d, cx + d, cy + d, 2.0f, col );
+		TheDisplay->drawLine( cx + d, cy - d, cx - d, cy + d, 2.0f, col );
+	}
+}
+
+/// the phone's scroll thumb is never shorter than a finger
+static const Real LOOK_TOUCH_SCROLL_THUMB_DP = 48.0f;
+static Bool s_lookScrollDragging = FALSE;	///< the thumb is held, by a finger or the left button
+static Int s_lookScrollGrab = 0;					///< where on the thumb, screen pixels from its top
+
+/// a long page's scroll track on the screen
+static IRegion2D lookScrollTrack( void )
+{
+	return lookRect( LOOK_TRACK_LEFT, LOOK_ROWS_TOP, LOOK_TRACK_RIGHT, LOOK_BODY_BOTTOM );
+}
+
+/// the thumb's top and height on track for a page scrolled scroll of maxScroll
+static void lookScrollThumb( const IRegion2D &track, Int scroll, Int maxScroll, Int *top, Int *height )
+{
+	const Int span = track.hi.y - track.lo.y;
+	const Int least = TouchUI_enabled() ? TouchUI_dp( LOOK_TOUCH_SCROLL_THUMB_DP ) : 4;
+	*height = min( span, max( least, span * span / max( 1, span + lookPx( (Real)maxScroll ) ) ) );
+	*top = track.lo.y + ( span - *height ) * scroll / max( 1, maxScroll );
+}
+
+/** A long page's scroll bar: on the desktop a FRAME line with a cyan thumb; on the phone a groove down
+	* the bar's middle and a thumb its whole width, edged twice with a grip across it, as a slider's. */
+static void lookScrollBarDraw( Int scroll, Int maxScroll )
+{
+	const IRegion2D track = lookScrollTrack();
+	Int top, height;
+	lookScrollThumb( track, scroll, maxScroll, &top, &height );
+	if( !TouchUI_enabled() )
+	{
+		lookFill( track, UIStyle::FRAME );
+		UIStyle::litLine( track.lo.x, top, track.hi.x - track.lo.x, height, UIStyle::EDGE_LIT );
+		return;
+	}
+	const Int middle = ( track.lo.x + track.hi.x ) / 2;
+	const Int groove = max( 2, lookPx( 6.0f ) );
+	const IRegion2D line = { middle - groove / 2, track.lo.y, middle - groove / 2 + groove, track.hi.y };
+	lookFill( line, UIStyle::FRAME );
+	const IRegion2D thumb = { track.lo.x, top, track.hi.x, top + height };
+	lookFill( thumb, GameMakeColor( 0, 0, 0, 255 ) );
+	lookOutline( thumb, UIStyle::EDGE_LIT );
+	const IRegion2D inner = { thumb.lo.x + 1, thumb.lo.y + 1, thumb.hi.x - 1, thumb.hi.y - 1 };
+	lookOutline( inner, UIStyle::EDGE_LIT );
+	const Int grip = ( thumb.hi.x - thumb.lo.x ) / 3;
+	const Int gripMiddle = ( thumb.lo.y + thumb.hi.y ) / 2;
+	const Int gripGap = max( 3, lookPx( 8.0f ) );
+	for( Int k = -1; k <= 1; ++k )
+		TheDisplay->drawFillRect( middle - grip / 2, gripMiddle + k * gripGap - 1, grip, 2, UIStyle::EDGE_LIT );
+}
+
+/** A press on the bar takes the thumb where it lands, or brings the thumb's middle under it, and the
+	* drag that follows moves the page with it.  TRUE when the message was the bar's. */
+static Bool lookScrollBarInput( UnsignedInt msg, WindowMsgData mData1, Int maxScroll, Int *scroll )
+{
+	const Int x = (Int)( mData1 & 0xFFFF );
+	const Int y = (Int)( ( mData1 >> 16 ) & 0xFFFF );
+	const IRegion2D track = lookScrollTrack();
+	Int top, height;
+	lookScrollThumb( track, *scroll, maxScroll, &top, &height );
+	if( msg == GWM_LEFT_DOWN )
+	{
+		s_lookScrollDragging = FALSE;
+		const Bool touch = TouchUI_enabled();
+		if( x < track.lo.x - lookPx( touch ? 16.0f : 10.0f ) || x > track.hi.x + lookPx( touch ? 8.0f : 4.0f ) )
+			return FALSE;
+		s_lookScrollGrab = ( y >= top && y < top + height ) ? y - top : height / 2;
+		s_lookScrollDragging = TRUE;
+	}
+	else if( msg == GWM_LEFT_UP )
+	{
+		const Bool held = s_lookScrollDragging;
+		s_lookScrollDragging = FALSE;
+		return held;
+	}
+	else if( msg != GWM_LEFT_DRAG || !s_lookScrollDragging )
+		return FALSE;
+	const Int travel = max( 1, track.hi.y - track.lo.y - height );
+	*scroll = max( 0, min( maxScroll, maxScroll * ( y - s_lookScrollGrab - track.lo.y ) / travel ) );
+	return TRUE;
 }
 
 /// the page's own figure under its rows: the scroll track
@@ -3778,24 +5027,86 @@ static void lookPageDraw( GameWindow *window, WinInstanceData *instData )
 			page = p;
 	if( page < 0 || page == OPTIONS_PAGE_COUNT - 1 )
 		return;
+	if( s_lookSearching )
+	{
+		if( page != 0 )
+			return;
+		if( s_lookSearchMatches.empty() )
+		{
+			const IRegion2D area = lookRect( TouchUI_enabled() ? 424 : LOOK_ROWS_LEFT, LOOK_ROWS_TOP, LOOK_ROWS_RIGHT, LOOK_BODY_BOTTOM );
+			lookDraw( TheGameText->fetch( "GUI:OptionsSearchEmpty" ), UIStyle::menuFont( UIStyle::MENU_TEXT_BODY ),
+				( area.lo.x + area.hi.x ) / 2, area.lo.y + lookPx( 60.0f ), UIStyle::MUTED, 1 );
+			return;
+		}
+		if( s_lookSearchFlow.maxScroll > 0 )
+			lookScrollBarDraw( s_lookSearchScroll, s_lookSearchFlow.maxScroll );
+		return;
+	}
 	LookPage &p = s_lookPage[ page ];
 
-	// a page taller than the body: a FRAME track at the column's right edge, the thumb cyan
 	if( p.flow.maxScroll > 0 )
-	{
-		const IRegion2D track = lookRect( LOOK_ROWS_RIGHT - 4, LOOK_BODY_TOP, LOOK_ROWS_RIGHT, LOOK_BODY_BOTTOM );
-		lookFill( track, UIStyle::FRAME );
-		const Int height = track.hi.y - track.lo.y;
-		const Int visible = height * height / max( 1, height + lookPx( (Real)p.flow.maxScroll ) );
-		const Int at = track.lo.y + ( height - visible ) * p.scroll / max( 1, p.flow.maxScroll );
-		UIStyle::litLine( track.lo.x, at, track.hi.x - track.lo.x, max( 4, visible ), UIStyle::EDGE_LIT );
-	}
+		lookScrollBarDraw( p.scroll, p.flow.maxScroll );
 
+	// the phone's cue in the band under the rows: two chevrons and how many settings lie past the body,
+	// below while any do, else above, as the rooms' "13 SEATS BELOW" reads
+	if( TouchUI_enabled() && p.flow.maxScroll > 0 )
+	{
+		Int above = 0, below = 0, first = -1;
+		for( Int i = 0; i < (Int)p.items.size(); ++i )
+		{
+			const LookItem &item = p.items[ i ];
+			if( item.kind == LOOK_HEAD || !lookRowHere( item ) || lookClassicHidesRow( page, item ) )
+				continue;
+			if( !item.window->winIsHidden() )
+			{
+				if( first < 0 )
+					first = i;
+			}
+			else if( first < 0 )
+				++above;
+			else
+				++below;
+		}
+		if( below > 0 || above > 0 )
+		{
+			const Bool down = below > 0;
+			const Int middle = lookY( LOOK_BODY_BOTTOM - TOUCH_CUE / 2 );
+			const Int size = lookPx( 14.0f ), line = max( 2, lookPx( 3.0f ) );
+			Int x = lookWindowRect( window ).lo.x + lookPx( 16.0f );
+			for( Int c = 0; c < 2; ++c, x += size + lookPx( 6.0f ) )
+			{
+				const Int tip = down ? middle + size / 2 : middle - size / 2;
+				const Int base = down ? middle - size / 2 : middle + size / 2;
+				TheDisplay->drawLine( x, base, x + size / 2, tip, (Real)line, UIStyle::EDGE_LIT );
+				TheDisplay->drawLine( x + size / 2, tip, x + size, base, (Real)line, UIStyle::EDGE_LIT );
+			}
+			UnicodeString words;
+			words.format( TheGameText->fetch( down ? "GUI:OptionsRowsBelow" : "GUI:OptionsRowsAbove" ).str(), down ? below : above );
+			lookCaps( words, x + lookPx( 6.0f ), middle, UIStyle::EDGE_LIT );
+		}
+	}
 }
 
-/// the wheel scrolls a page taller than its body; a click on its track pages it
+/// the wheel scrolls a page taller than its body, and so does its bar (lookScrollBarInput)
 static WindowMsgHandledType lookPageInput( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
 {
+	if( s_lookSearching )
+	{
+		if( s_lookSearchFlow.maxScroll <= 0 )
+			return MSG_IGNORED;
+		if( msg == GWM_WHEEL_UP || msg == GWM_WHEEL_DOWN )
+		{
+			s_lookSearchScroll += msg == GWM_WHEEL_UP ? -LOOK_WHEEL_STEP : LOOK_WHEEL_STEP;
+			lookLayoutSearch();
+			return MSG_HANDLED;
+		}
+		if( lookScrollBarInput( msg, mData1, s_lookSearchFlow.maxScroll, &s_lookSearchScroll ) )
+		{
+			lookLayoutSearch();
+			return MSG_HANDLED;
+		}
+		return MSG_IGNORED;
+	}
 	Int page = -1;
 	for( Int p = 0; p < OPTIONS_PAGE_COUNT; ++p )
 		if( optionsPage[ p ] == window )
@@ -3805,18 +5116,12 @@ static WindowMsgHandledType lookPageInput( GameWindow *window, UnsignedInt msg, 
 	LookPage &p = s_lookPage[ page ];
 	if( msg == GWM_WHEEL_UP || msg == GWM_WHEEL_DOWN )
 	{
-		p.scroll += msg == GWM_WHEEL_UP ? -3 * 34 : 3 * 34;
+		p.scroll += msg == GWM_WHEEL_UP ? -LOOK_WHEEL_STEP : LOOK_WHEEL_STEP;
 		lookLayoutPage( page );
 		return MSG_HANDLED;
 	}
-	if( msg == GWM_LEFT_DOWN )
+	if( lookScrollBarInput( msg, mData1, p.flow.maxScroll, &p.scroll ) )
 	{
-		const Int x = lookBoardOf( (Int)( mData1 & 0xFFFF ), FALSE );
-		const Int y = lookBoardOf( (Int)( ( mData1 >> 16 ) & 0xFFFF ), TRUE );
-		if( x < LOOK_ROWS_RIGHT - 14 || x > LOOK_ROWS_RIGHT + 4 )
-			return MSG_IGNORED;
-		const Int height = max( 1, LOOK_BODY_BOTTOM - LOOK_BODY_TOP );
-		p.scroll = p.flow.maxScroll * ( y - LOOK_BODY_TOP ) / height;
 		lookLayoutPage( page );
 		return MSG_HANDLED;
 	}
@@ -3879,8 +5184,11 @@ static Int lookPaneHead( const char *key, const UnicodeString &arg, Int y )
 		with.format( words.str(), UIStyle::capitals( arg ).str() );
 		words = with;
 	}
-	lookCaps( words, lookX( LOOK_PANE_INNER_LEFT ), lookY( y + 10 ), UIStyle::ACTIVE );
-	return y + 26;
+	// 26 a head at the desktop's type; the phone's taller capitals their own height and air
+	GameFont *caps = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	const Int step = TouchUI_enabled() ? max( 26, lookBoardLength( caps ? caps->height : 0 ) + 10 ) : 26;
+	lookCaps( words, lookX( LOOK_PANE_INNER_LEFT ), lookY( y + step / 2 - 3 ), UIStyle::ACTIVE );
+	return y + step;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -3894,7 +5202,7 @@ static Int lookPaneHead( const char *key, const UnicodeString &arg, Int y )
 //-------------------------------------------------------------------------------------------------
 namespace
 {
-	enum { LOOK_SHOTS_MAX = 4, LOOK_SHOT_W = 320, LOOK_SHOT_H = 180, LOOK_SHOT_GAP = 20, LOOK_SHOT_PITCH = LOOK_SHOT_H + 40 };
+	enum { LOOK_SHOTS_MAX = 4, LOOK_SHOT_W = 226, LOOK_SHOT_H = 127, LOOK_SHOT_GAP = 12, LOOK_SHOT_PITCH = LOOK_SHOT_H + 34 };
 	const Real LOOK_SWEEP_SECONDS = 5.0f;	///< a before and after's line, across and back
 
 	/// one value's frame
@@ -3928,9 +5236,12 @@ namespace
 		IRegion2D map( const IRegion2D &r ) const { return map( (Real)r.lo.x, (Real)r.lo.y, (Real)r.hi.x, (Real)r.hi.y ); }
 	};
 
-	/// the rows drawn while none of their stills ships
-	const char *const TheLookDrawnRows[] = { "HudLayout", "HudWidth", "MinimapSize", "HealthBars", "HealthBarColors",
-		"PlayerColors", "FullscreenScaling" };
+	/// the rows drawn while none of their stills ships (Graphics and Interface only)
+	const char *const TheLookDrawnRows[] =
+	{
+		"HudLayout", "HudWidth", "MinimapSize", "HealthBars", "HealthBarColors", "PlayerColors",
+		"Ragdoll", "TerrainRelief", "AllyViews", "IncomeReadout", "MenuTransitionSpeed", "TargetMarkers", "HitFlash",
+	};
 }
 
 /// what another row shows now, or otherwise when it is not on the screen
@@ -3939,6 +5250,14 @@ static Int lookShownValue( const char *stem, Int otherwise )
 	LookItem *item = lookFindStem( stem );
 	const Int value = item ? lookValueOf( item->control ) : -1;
 	return value >= 0 ? value : otherwise;
+}
+
+/// the layout the HudLayout box shows now, its entry turned back into the layout
+static Int lookShownLayout( void )
+{
+	const OptionDef *layouts = findOptionDef( "HudLayout" );
+	const Int entry = lookShownValue( "HudLayout", -1 );
+	return entry >= 0 && layouts != NULL ? optionValueForEntry( *layouts, entry ) : (Int)HUD_LAYOUT_CLASSIC;
 }
 
 static void lookMiniWorld( const IRegion2D &r )
@@ -3959,29 +5278,15 @@ static void lookMiniRadar( const IRegion2D &r )
 	lookOutline( r, UIStyle::EDGE_LIT );
 }
 
-/** The interface on rects.screen as a layout places it.  The sidebar's every piece is the rects'; the
-	* bottom bar paints its own plates, so those are its painting's boxes at 1920x1080 (hud_command_bar.py's
-	* layout()), anchored to the area as the bar is: the radar box left, the centre plate centred, the
+/** The interface on rects.screen as a layout places it.  The bottom bar paints its own plates, so those
+	* are its painting's boxes at 1920x1080 (hud_command_bar.py's layout()), anchored to the area as the
+	* bar is: the radar box left, the centre plate centred, the
 	* right box right, all at the rects' scale.  layout is the row's value (Classic keeps no command tabs),
 	* minimap Minimap Size's percent, growing the radar up and right from its corner. */
 static void lookMiniHud( const LookMini &m, const HudLayoutRects &r, Int layout, Int minimap )
 {
 	lookMiniWorld( m.map( r.screen ) );
-	if( r.layout == HUD_LAYOUT_SIDEBAR )
-	{
-		lookMiniPlate( m.map( r.sidebar ) );
-		lookMiniPlate( m.map( r.strip ) );
-		lookMiniPlate( m.map( r.card ) );
-		lookMiniRadar( m.map( r.radar ) );
-		lookFill( m.map( r.powerRail ), UIStyle::EDGE_LIT );
-		for( Int i = 0; i < HUD_SIDEBAR_TABS; ++i )
-			lookOutline( m.map( r.tabs[ i ] ), UIStyle::EDGE_LIT );
-		for( Int i = 0; i < HUD_SIDEBAR_CAMEOS; ++i )
-			lookOutline( m.map( r.cameos[ i ] ), UIStyle::FRAME );
-		for( Int i = 0; i < HUD_STRIP_BUTTONS; ++i )
-			lookOutline( m.map( r.stripButtons[ i ] ), UIStyle::FRAME );
-	}
-	else if( layout == HUD_LAYOUT_GRID )
+	if( layout == HUD_LAYOUT_GRID )
 	{
 		// Key Grid's console on today's glass (KeyGridLayoutForScreen) and the Reforged right box
 		KeyGridRects kg;
@@ -4132,24 +5437,20 @@ static void lookDrawRowValue( const AsciiString &stem, Int value, const IRegion2
 	HudLayoutRects r;
 	if( stem == "HudLayout" )
 	{
-		HudLayoutForScreen( 1920, 1080, value, HUD_WIDTH_FULL, &r );
+		HudLayoutForScreen( 1920, 1080, HUD_WIDTH_FULL, &r );
 		lookMiniHud( LookMini( box, 1920.0f, 1080.0f ), r, value, 100 );
 	}
 	else if( stem == "HudWidth" )
 	{
 		// a 32:9 screen, where every choice parts from the others
-		const Int layout = lookShownValue( "HudLayout", HUD_LAYOUT_CLASSIC );
-		HudLayoutForScreen( 5120, 1440, layout, value, &r );
+		HudLayoutForScreen( 5120, 1440, value, &r );
 		lookFill( box, GameMakeColor( 0, 0, 0, 200 ) );
-		lookMiniHud( LookMini( box, 5120.0f, 1440.0f ), r, layout, 100 );
+		lookMiniHud( LookMini( box, 5120.0f, 1440.0f ), r, lookShownLayout(), 100 );
 	}
 	else if( stem == "MinimapSize" )
 	{
-		Int layout = lookShownValue( "HudLayout", HUD_LAYOUT_CLASSIC );
-		if( layout == HUD_LAYOUT_SIDEBAR )
-			layout = HUD_LAYOUT_CLASSIC;
-		HudLayoutForScreen( 1920, 1080, layout, HUD_WIDTH_FULL, &r );
-		lookMiniHud( LookMini( box, 1920.0f, 1080.0f ), r, layout, value );
+		HudLayoutForScreen( 1920, 1080, HUD_WIDTH_FULL, &r );
+		lookMiniHud( LookMini( box, 1920.0f, 1080.0f ), r, lookShownLayout(), value );
 	}
 	else if( stem == "HealthBars" )
 		lookMiniUnits( box, value, lookShownValue( "HealthBarColors", 0 ), lookShownValue( "PlayerColors", 0 ) );
@@ -4157,19 +5458,124 @@ static void lookDrawRowValue( const AsciiString &stem, Int value, const IRegion2
 		lookMiniUnits( box, 0, value, lookShownValue( "PlayerColors", 0 ) );
 	else if( stem == "PlayerColors" )
 		lookMiniUnits( box, -1, 0, value );
-	else if( stem == "FullscreenScaling" )
-		lookMiniScaling( box, value );
+	else if( stem == "TerrainRelief" )
+	{
+		lookMiniWorld( box );
+		const Int w = box.hi.x - box.lo.x, h = box.hi.y - box.lo.y;
+		for( Int r = 0; r < 5; ++r )
+		{
+			const Int y0 = box.lo.y + ( r + 1 ) * h / 6;
+			const Int lift = value ? ( ( r % 2 ) ? 8 : -6 ) : 0;
+			TheDisplay->drawLine( box.lo.x + w / 8, y0, box.lo.x + w / 2, y0 - lift, 2.0f,
+				value ? GameMakeColor( 165, 148, 108, 220 ) : GameMakeColor( 95, 98, 86, 170 ) );
+			TheDisplay->drawLine( box.lo.x + w / 2, y0 - lift, box.hi.x - w / 8, y0, 2.0f,
+				value ? GameMakeColor( 48, 44, 34, 220 ) : GameMakeColor( 95, 98, 86, 170 ) );
+		}
+	}
+	else if( stem == "Ragdoll" )
+	{
+		lookMiniWorld( box );
+		const Int cx = ( box.lo.x + box.hi.x ) / 2, cy = ( box.lo.y + box.hi.y ) / 2;
+		const Int u = max( 8, ( box.hi.y - box.lo.y ) / 5 );
+		const Color ink = GameMakeColor( 220, 228, 238, 235 );
+		if( value == 0 )
+		{
+			TheDisplay->drawLine( cx - u, cy + u / 2, cx + u, cy + u / 2, 2.0f, ink );
+			IRegion2D head = { cx + u, cy + u / 2 - 4, cx + u + 7, cy + u / 2 + 3 };
+			lookFill( head, ink );
+		}
+		else
+		{
+			TheDisplay->drawLine( cx - u, cy - u / 2, cx, cy, 2.0f, ink );
+			TheDisplay->drawLine( cx, cy, cx + u, cy - u / 3, 2.0f, ink );
+			TheDisplay->drawLine( cx, cy, cx - u / 2, cy + u, 2.0f, ink );
+			TheDisplay->drawLine( cx, cy, cx + u / 2, cy + u, 2.0f, ink );
+			IRegion2D head = { cx - u - 6, cy - u / 2 - 6, cx - u + 1, cy - u / 2 + 1 };
+			lookFill( head, UIStyle::EDGE_LIT );
+		}
+	}
+	else if( stem == "AllyViews" )
+	{
+		lookFill( box, GameMakeColor( 16, 36, 22, 240 ) );
+		lookOutline( box, UIStyle::FRAME );
+		const Int w = box.hi.x - box.lo.x, h = box.hi.y - box.lo.y;
+		IRegion2D own = { box.lo.x + w / 8, box.lo.y + h / 2, box.lo.x + w / 8 + w / 4, box.lo.y + h / 2 + h / 4 };
+		lookOutline( own, UIStyle::INK );
+		if( value )
+		{
+			IRegion2D ally = { box.lo.x + w / 2, box.lo.y + h / 5, box.lo.x + w / 2 + w / 4, box.lo.y + h / 5 + h / 4 };
+			lookOutline( ally, UIStyle::EDGE_LIT );
+			const Int px = ally.lo.x + ( ally.hi.x - ally.lo.x ) / 2, py = ally.lo.y + ( ally.hi.y - ally.lo.y ) / 2;
+			TheDisplay->drawLine( px, py, px + 7, py + 7, 2.0f, UIStyle::EDGE_LIT );
+		}
+	}
+	else if( stem == "IncomeReadout" )
+	{
+		lookMiniWorld( box );
+		const Int w = box.hi.x - box.lo.x, h = box.hi.y - box.lo.y;
+		IRegion2D bar = { box.lo.x + w / 6, box.lo.y + h / 3, box.hi.x - w / 6, box.hi.y - h / 3 };
+		lookFill( bar, GameMakeColor( 14, 20, 28, 235 ) );
+		lookOutline( bar, UIStyle::FRAME );
+		GameFont *hint = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
+		UnicodeString money( u"$5000" );
+		if( value == 1 )
+			money.set( u"$5000  +120/m" );
+		else if( value >= 2 )
+			money.set( u"$5000  +2/s" );
+		lookDraw( money, hint, ( bar.lo.x + bar.hi.x ) / 2, ( bar.lo.y + bar.hi.y ) / 2, value ? UIStyle::ACTIVE : UIStyle::INK, 1 );
+	}
+	else if( stem == "MenuTransitionSpeed" )
+	{
+		lookFill( box, GameMakeColor( 12, 16, 22, 235 ) );
+		const Int w = box.hi.x - box.lo.x, h = box.hi.y - box.lo.y;
+		const Real seconds = (Real)std::chrono::duration< double >( std::chrono::steady_clock::now().time_since_epoch() ).count();
+		const Real speed = max( 0.25f, (Real)value / 100.0f );
+		const Real phase = fmodf( seconds * speed * 0.6f, 1.0f );
+		const Int fillW = max( 4, REAL_TO_INT_FLOOR( phase * (Real)( w - 24 ) ) );
+		IRegion2D track = { box.lo.x + 12, box.lo.y + h / 2 - 6, box.hi.x - 12, box.lo.y + h / 2 + 6 };
+		lookFill( track, UIStyle::FRAME );
+		IRegion2D bar = { track.lo.x, track.lo.y, track.lo.x + fillW, track.hi.y };
+		lookFill( bar, UIStyle::EDGE_LIT );
+	}
+	else if( stem == "TargetMarkers" )
+	{
+		lookMiniWorld( box );
+		const Int cx = ( box.lo.x + box.hi.x ) / 2, cy = ( box.lo.y + box.hi.y ) / 2;
+		const Int rad = max( 12, ( box.hi.y - box.lo.y ) / 4 );
+		if( value == 0 )
+		{
+			IRegion2D outer = { cx - rad, cy - rad, cx + rad, cy + rad };
+			IRegion2D inner = { cx - rad / 2, cy - rad / 2, cx + rad / 2, cy + rad / 2 };
+			lookOutline( outer, UIStyle::EDGE_LIT );
+			lookOutline( inner, UIStyle::ACTIVE );
+		}
+		else
+		{
+			TheDisplay->drawLine( cx - rad, cy, cx + rad, cy, 2.0f, GameMakeColor( 240, 80, 60, 240 ) );
+			TheDisplay->drawLine( cx, cy - rad, cx, cy + rad, 2.0f, GameMakeColor( 240, 80, 60, 240 ) );
+		}
+	}
+	else if( stem == "HitFlash" )
+	{
+		lookMiniWorld( box );
+		const Int cx = ( box.lo.x + box.hi.x ) / 2, cy = ( box.lo.y + box.hi.y ) / 2;
+		const Int s = max( 14, ( box.hi.y - box.lo.y ) / 3 );
+		IRegion2D unit = { cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2 };
+		lookFill( unit, value ? GameMakeColor( 255, 248, 220, 255 ) : GameMakeColor( 70, 120, 210, 255 ) );
+		lookOutline( unit, value ? UIStyle::EDGE_LIT : GameMakeColor( 0, 0, 0, 220 ) );
+	}
 }
 
-/// the pane's frames for a row from board y; returns the next block's top, y itself when it has none
-static Int lookPanePictures( const AsciiString &stem, const LookItem *item, Int y )
+/// gather before/after preview shots for a row (or Look); returns TRUE when at least one preview exists
+static Bool lookCollectShots( const AsciiString &stem, const LookItem *item, std::vector< LookShot > &shotsOut, Int &pickedOut )
 {
+	shotsOut.clear();
+	pickedOut = -1;
 	Bool drawn = FALSE;
 	for( Int i = 0; i < ARRAY_SIZE( TheLookDrawnRows ); ++i )
 		if( stem == TheLookDrawnRows[ i ] )
 			drawn = TRUE;
 
-	// every value the row can take, in its own words
 	std::vector< LookShot > values;
 	Int picked = -1;
 	GameWindow *control = item ? item->control : NULL;
@@ -4200,8 +5606,7 @@ static Int lookPanePictures( const AsciiString &stem, const LookItem *item, Int 
 		picked = lookValueOf( control );
 		GameWindow *list = GadgetComboBoxGetListBox( control );
 		const Int count = list ? GadgetListBoxGetNumEntries( list ) : 0;
-		// Smoke lists Off first: its stills stay named by the level they were shot at
-		const OptionDef *levels = stem == "Smoke" ? findOptionDef( "Smoke" ) : NULL;
+		const OptionDef *levels = stem == "Smoke" || stem == "HudLayout" ? findOptionDef( stem.str() ) : NULL;
 		if( levels )
 			picked = optionValueForEntry( *levels, picked );
 		for( Int e = 0; e < count; ++e )
@@ -4213,7 +5618,6 @@ static Int lookPanePictures( const AsciiString &stem, const LookItem *item, Int 
 	}
 	else if( control && BitTest( control->winGetStyle(), GWS_HORZ_SLIDER | GWS_VERT_SLIDER ) )
 	{
-		// the two ends; a drawn slider (Minimap Size, in percent) also where it stands now
 		Int lo = 0, hi = 100;
 		GadgetSliderGetMinMax( control, &lo, &hi );
 		picked = GadgetSliderGetPosition( control );
@@ -4231,32 +5635,76 @@ static Int lookPanePictures( const AsciiString &stem, const LookItem *item, Int 
 		}
 	}
 
-	// the frames there are: the values with a still, every row alike; a drawn row with none of its
-	// stills shipped draws every value instead, so stills and drawings never share a pane
 	Int stills = 0;
 	for( Int v = 0; v < (Int)values.size(); ++v )
 	{
 		AsciiString name;
-		name.format( "OptPreview_%s_%d", stem.str(), values[ v ].value );
-		values[ v ].image = TheMappedImageCollection ? TheMappedImageCollection->findImageByName( name ) : NULL;
+		if( stem == "ParticleCap" )
+		{
+			// Shipped stills are 100 (Low) and 5000 (High/Ultra): show Low vs Ultra (or High)
+			if( values[ v ].value == 0 )
+				name = "OptPreview_ParticleCap_100";
+			else if( values[ v ].value == (Int)values.size() - 1 )
+				name = "OptPreview_ParticleCap_5000";
+		}
+		else
+			name.format( "OptPreview_%s_%d", stem.str(), values[ v ].value );
+		values[ v ].image = !name.isEmpty() && TheMappedImageCollection ? TheMappedImageCollection->findImageByName( name ) : NULL;
+		if( values[ v ].image == NULL && TouchUI_enabled() && TheMappedImageCollection && control && v == (Int)values.size() - 1
+			&& BitTest( control->winGetStyle(), GWS_HORZ_SLIDER | GWS_VERT_SLIDER ) )
+			if( const GraphicsQualityRow *row = findGraphicsQualityRow( lookShortName( control ).str() ) )
+			{
+				name.format( "OptPreview_%s_%d", stem.str(), row->values[ GRAPHICS_QUALITY_STEPS - 1 ] );
+				values[ v ].image = TheMappedImageCollection->findImageByName( name );
+			}
 		if( values[ v ].image )
 			++stills;
 	}
-	std::vector< LookShot > shots;
-	for( Int v = 0; v < (Int)values.size() && (Int)shots.size() < LOOK_SHOTS_MAX; ++v )
+	for( Int v = 0; v < (Int)values.size() && (Int)shotsOut.size() < LOOK_SHOTS_MAX; ++v )
 		if( values[ v ].image || ( drawn && stills == 0 ) )
-			shots.push_back( values[ v ] );
+			shotsOut.push_back( values[ v ] );
+	pickedOut = picked;
+	return !shotsOut.empty();
+}
+
+static Int lookShotsHeight( const std::vector< LookShot > &shots )
+{
+	if( shots.empty() )
+		return 0;
+	const Bool touch = TouchUI_enabled();
+	const Int innerPx = lookSpan( LOOK_PANE_INNER_LEFT, LOOK_PANE_INNER_RIGHT );
+	if( shots.size() == 2 && shots[ 0 ].image && shots[ 1 ].image )
+	{
+		const Int height = touch ? lookBoardLength( innerPx * 9 / 16 ) : ( LOOK_PANE_INNER_RIGHT - LOOK_PANE_INNER_LEFT ) * 9 / 16;
+		return height + 36;
+	}
+	Int shotPitch = LOOK_SHOT_PITCH;
+	if( touch )
+	{
+		GameFont *hint = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
+		const Int gapPx = lookPx( (Real)LOOK_SHOT_GAP );
+		const Int shotWPx = shots.size() == 1 ? innerPx : ( innerPx - gapPx ) / 2;
+		const Int shotH = lookBoardLength( shotWPx * 9 / 16 );
+		const Int hintH = hint ? lookBoardLength( hint->height ) : 26;
+		shotPitch = shotH + hintH + 18;
+	}
+	return ( ( (Int)shots.size() + 1 ) / 2 ) * shotPitch + 4;
+}
+
+/// draw the collected shots starting at board y
+static Int lookDrawShots( const AsciiString &stem, const std::vector< LookShot > &shots, Int picked, Int y )
+{
 	if( shots.empty() )
 		return y;
 	GameFont *hint = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
-
-	// a before and after, both stills of the same moment: one frame the pane's width, the first value
-	// left of a line that sweeps slowly across and the second right of it, so every spot shows both;
-	// the first value's words under the left edge, the second's under the right, the one in use green
+	const Bool touch = TouchUI_enabled();
+	const Int innerPx = lookSpan( LOOK_PANE_INNER_LEFT, LOOK_PANE_INNER_RIGHT );
 	if( shots.size() == 2 && shots[ 0 ].image && shots[ 1 ].image )
 	{
-		const Int height = ( LOOK_PANE_INNER_RIGHT - LOOK_PANE_INNER_LEFT ) * 9 / 16;
-		const IRegion2D box = lookRect( LOOK_PANE_INNER_LEFT, y, LOOK_PANE_INNER_RIGHT, y + height );
+		const Int height = touch ? lookBoardLength( innerPx * 9 / 16 ) : ( LOOK_PANE_INNER_RIGHT - LOOK_PANE_INNER_LEFT ) * 9 / 16;
+		IRegion2D box = lookRect( LOOK_PANE_INNER_LEFT, y, LOOK_PANE_INNER_RIGHT, y + height );
+		if( touch )
+			box.hi.y = box.lo.y + innerPx * 9 / 16;
 		const Real seconds = (Real)std::chrono::duration< double >( std::chrono::steady_clock::now().time_since_epoch() ).count();
 		const Real at = 0.5f + 0.42f * sinf( seconds * 6.2831853f / LOOK_SWEEP_SECONDS );
 		const Int split = box.lo.x + REAL_TO_INT_FLOOR( at * ( box.hi.x - box.lo.x ) );
@@ -4268,20 +5716,37 @@ static Int lookPanePictures( const AsciiString &stem, const LookItem *item, Int 
 		TheDisplay->enableClipping( FALSE );
 		UIStyle::litLine( split, box.lo.y, 1, box.hi.y - box.lo.y, UIStyle::EDGE_LIT );
 		lookOutline( box, UIStyle::FRAME );
-		const Int half = lookPx( (Real)( LOOK_PANE_INNER_RIGHT - LOOK_PANE_INNER_LEFT ) * 0.5f - 8.0f );
+		const Int half = touch ? innerPx / 2 - lookPx( 8.0f ) : lookPx( (Real)( LOOK_PANE_INNER_RIGHT - LOOK_PANE_INNER_LEFT ) * 0.5f - 8.0f );
 		const Int middle = lookY( y + height + 16 );
 		for( Int i = 0; i < 2; ++i )
 			lookDraw( UIStyle::fitText( shots[ i ].words, hint, half ), hint, i ? box.hi.x : box.lo.x, middle,
 				shots[ i ].value == picked ? UIStyle::ACTIVE : UIStyle::INK, i ? 2 : 0 );
-		return y + height + 40;
+		return y + height + 36;
 	}
 
-	// two a row, 16:9, the words under each
+	Int shotW = LOOK_SHOT_W, shotH = LOOK_SHOT_H, shotPitch = LOOK_SHOT_PITCH, wordsBelow = 14;
+	Int shotWPx = 0, gapPx = 0;
+	if( touch )
+	{
+		gapPx = lookPx( (Real)LOOK_SHOT_GAP );
+		shotWPx = shots.size() == 1 ? innerPx : ( innerPx - gapPx ) / 2;
+		shotW = lookBoardLength( shotWPx );
+		shotH = lookBoardLength( shotWPx * 9 / 16 );
+		const Int hintH = hint ? lookBoardLength( hint->height ) : 26;
+		wordsBelow = hintH / 2 + 6;
+		shotPitch = shotH + hintH + 18;
+	}
 	for( Int i = 0; i < (Int)shots.size(); ++i )
 	{
-		const Int left = LOOK_PANE_INNER_LEFT + ( i % 2 ) * ( LOOK_SHOT_W + LOOK_SHOT_GAP );
-		const Int top = y + ( i / 2 ) * LOOK_SHOT_PITCH;
-		const IRegion2D box = lookRect( left, top, left + LOOK_SHOT_W, top + LOOK_SHOT_H );
+		const Int left = LOOK_PANE_INNER_LEFT + ( i % 2 ) * ( shotW + LOOK_SHOT_GAP );
+		const Int top = y + ( i / 2 ) * shotPitch;
+		IRegion2D box = lookRect( left, top, left + shotW, top + shotH );
+		if( touch )
+		{
+			box.lo.x = lookX( LOOK_PANE_INNER_LEFT ) + ( i % 2 ) * ( shotWPx + gapPx );
+			box.hi.x = box.lo.x + shotWPx;
+			box.hi.y = box.lo.y + shotWPx * 9 / 16;
+		}
 		if( shots[ i ].image )
 			TheDisplay->drawImage( shots[ i ].image, box.lo.x, box.lo.y, box.hi.x, box.hi.y );
 		else
@@ -4291,77 +5756,74 @@ static Int lookPanePictures( const AsciiString &stem, const LookItem *item, Int 
 			UIStyle::litEdge( box, UIStyle::ACTIVE );
 		else
 			lookOutline( box, UIStyle::FRAME );
-		lookDraw( UIStyle::fitText( shots[ i ].words, hint, lookPx( (Real)LOOK_SHOT_W ) ), hint, lookX( left ), lookY( top + LOOK_SHOT_H + 16 ),
+		lookDraw( UIStyle::fitText( shots[ i ].words, hint, touch ? shotWPx : lookPx( (Real)shotW ) ), hint, touch ? box.lo.x : lookX( left ), lookY( top + shotH + wordsBelow ),
 			inUse ? UIStyle::ACTIVE : UIStyle::INK );
 	}
-	return y + ( ( (Int)shots.size() + 1 ) / 2 ) * LOOK_SHOT_PITCH + 8;
+	return y + ( ( (Int)shots.size() + 1 ) / 2 ) * shotPitch + 4;
 }
 
+static Int lookPaneNeedsAndChoices( const AsciiString &stem, const LookItem *item, Int flags, Bool pictured, Int y );
+static void lookPaneAsSet( LookPage &p, const LookItem *item, Int y );
+
+/// floating before/after preview popover: drawn ONLY for Look, Graphics, and Interface rows
 static void lookPaneDraw( GameWindow *window, WinInstanceData *instData )
 {
 	if( s_lookShown == OPTIONS_PAGE_COUNT - 1 )
 		return;
-	const IRegion2D pane = lookRect( LOOK_PANE_LEFT, LOOK_BODY_TOP, LOOK_PANE_RIGHT, LOOK_BODY_BOTTOM );
-	lookFill( pane, GameMakeColor( 0, 0, 0, 90 ) );
-	lookOutline( pane, UIStyle::withAlpha( UIStyle::FRAME, 200 ) );
-
-	LookPage &p = s_lookPage[ s_lookShown ];
-	LookItem *item = s_lookRail == 0 ? lookItem( s_lookShown, s_lookHover ) : NULL;
+	const Bool touch = TouchUI_enabled();
+	const Int activePage = s_lookSearching && s_lookHoverPage >= 0 ? s_lookHoverPage : s_lookShown;
+	if( s_lookRail != 1 && activePage != 1 && activePage != 4 )
+		return;
+	LookItem *item = s_lookRail == 0 ? lookItem( activePage, s_lookHover ) : NULL;
 	AsciiString stem;
 	UnicodeString label;
-	Int flags = 0;
+	Int anchorY = ( LOOK_BODY_TOP + LOOK_BODY_BOTTOM ) / 2;
+	Int connectFromX = -1;
+	Int connectY = -1;
 	if( s_lookRail == 1 )
 	{
 		stem = "Look";
 		label = TheGameText->fetch( "GUI:OptionsLookName" );
-		flags = lookFlagsOf( stem );
-	}
-	else if( s_lookRail == 2 )
-	{
-		stem = "Quality";
-		label = TheGameText->fetch( "GUI:OptionsQualityName" );
+		anchorY = 820;
 	}
 	else if( item )
 	{
 		stem = item->stem;
-		label = item->window->winGetText();
-		flags = item->flags;
-		// the line from the row's end into the pane; a fader stands beside others, so its line starts at
-		// the column's edge, where a row ends, and never runs across the faders right of it
+		label = lookRowName( *item, NULL, 0 );
 		const IRegion2D row = lookWindowRect( item->window );
-		const Int middle = ( row.lo.y + row.hi.y ) / 2;
-		const Int from = item->kind == LOOK_FADER ? max( row.hi.x, lookX( LOOK_ROWS_RIGHT ) ) : row.hi.x;
-		UIStyle::litLine( from, middle, max( 1, pane.lo.x - from ), 1, UIStyle::EDGE_LIT );
+		connectY = ( row.lo.y + row.hi.y ) / 2;
+		anchorY = lookBoardOf( connectY, TRUE );
+		connectFromX = item->kind == LOOK_FADER ? max( row.hi.x, lookX( LOOK_ROWS_RIGHT ) ) : row.hi.x;
 	}
-	if( stem.isEmpty() )
+	if( stem.isEmpty() || ( touch && stem == "MinimapSize" ) )
 		return;
 
-	// the label at 24 px and its badges, the plan's sentences
-	GameFont *title = UIStyle::menuFont( UIStyle::MENU_TEXT_ROW_FIGURE, TRUE );
-	GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
-	const Int innerW = lookPx( (Real)( LOOK_PANE_INNER_RIGHT - LOOK_PANE_INNER_LEFT ) );
-	Int y = LOOK_BODY_TOP + 22;
-	const Int tw = lookDraw( UIStyle::fitText( label, title, innerW ), title, lookX( LOOK_PANE_INNER_LEFT ), lookY( y + 14 ), UIStyle::INK );
-	lookBadges( flags, lookX( LOOK_PANE_INNER_LEFT ) + tw + lookPx( 12.0f ), lookY( y + 14 ) );
-	y += 44;
-	AsciiString tipKey;
-	tipKey.format( "OPTIONTIP:%s", stem.str() );
-	if( UIStyle::hasText( tipKey.str() ) )
-	{
-		std::vector< UnicodeString > lines;
-		struct Measure { static Int width( const UnicodeString &text, void *font ) { return lookWidth( text, (GameFont *)font ); } };
-		UIStyle::wrapLines( TheGameText->fetch( tipKey ), innerW, Measure::width, body, lines );
-		for( Int l = 0; l < (Int)lines.size(); ++l, y += 26 )
-			lookDraw( lines[ l ], body, lookX( LOOK_PANE_INNER_LEFT ), lookY( y + 12 ), UIStyle::INK );
-	}
-	y += 18;
+	std::vector< LookShot > shots;
+	Int picked = -1;
+	if( !lookCollectShots( stem, item, shots, picked ) )
+		return;
 
-	// what the row changes, one frame a value: the stills, or the layout drawn
-	const Int picturesTop = y;
-	y = lookPanePictures( stem, item, y );
-	const Bool pictured = y != picturesTop;
+	GameFont *title = UIStyle::menuFont( UIStyle::MENU_TEXT_KEY, TRUE );
+	const Int innerW = lookSpan( LOOK_PANE_INNER_LEFT, LOOK_PANE_INNER_RIGHT );
+	const Int titleH = touch ? max( 36, lookBoardLength( title ? title->height : 0 ) + 12 ) : 34;
+	const Int contentH = lookShotsHeight( shots );
+	const Int popH = 14 + titleH + 8 + contentH + 10;
+	Int popTop = anchorY - popH / 2;
+	popTop = max( LOOK_BODY_TOP, min( LOOK_BODY_BOTTOM - popH, popTop ) );
+	const IRegion2D pop = lookRect( LOOK_PANE_LEFT, popTop, LOOK_PANE_RIGHT, popTop + popH );
 
-	// what the row needs, each with its mark lit when met
+	if( connectFromX >= 0 && connectY >= pop.lo.y && connectY <= pop.hi.y )
+		UIStyle::litLine( connectFromX, connectY, max( 1, pop.lo.x - connectFromX ), 1, UIStyle::EDGE_LIT );
+	lookFill( pop, GameMakeColor( 8, 12, 18, 232 ) );
+	lookOutline( pop, UIStyle::EDGE );
+	lookDraw( UIStyle::fitText( label, title, innerW ), title, lookX( LOOK_PANE_INNER_LEFT ), lookY( popTop + 14 + titleH / 2 ), UIStyle::INK );
+	lookDrawShots( stem, shots, picked, popTop + 14 + titleH + 8 );
+}
+
+/// the desktop pane's middle: what the row needs, what it greys, a list's values where no picture names
+/// them; returns the next block's top
+static Int lookPaneNeedsAndChoices( const AsciiString &stem, const LookItem *item, Int flags, Bool pictured, Int y )
+{
 	std::vector< std::pair< UnicodeString, Bool > > needs;
 	if( flags & ROW_REFORGED )
 	{
@@ -4425,38 +5887,92 @@ static void lookPaneDraw( GameWindow *window, WinInstanceData *instData )
 			y += 12;
 		}
 	}
+	return y;
+}
 
-	// the rest: the whole page as set when it fits at 26 a row, otherwise the row's group, every row's value
-	Int rows = 0;
-	for( Int i = 0; i < (Int)p.items.size(); ++i )
-		if( p.items[ i ].kind == LOOK_ROW && lookRowHere( p.items[ i ] ) )
-			++rows;
-	const Int room = ( LOOK_BODY_BOTTOM - 16 - y - 26 ) / 26;
-	if( room < 2 )
-		return;
-	const Bool whole = rows <= room;
-	const Int group = item ? item->group : -1;
-	UnicodeString name = optionsTab[ s_lookShown ] ? optionsTab[ s_lookShown ]->winGetText() : UnicodeString::TheEmptyString;
-	if( !whole && group >= 0 )
-		for( Int i = 0; i < (Int)p.items.size(); ++i )
-			if( p.items[ i ].kind == LOOK_HEAD && p.items[ i ].group == group )
-				name = GadgetStaticTextGetText( p.items[ i ].window );
-	y = lookPaneHead( "GUI:OptionsGroupAsSet", name, y );
+/** The pane's foot: the whole page as set when it fits, otherwise from the row's group on, every row's
+	* value.  The desktop lists that group alone; the phone runs on through the page's next groups and round
+	* to its first, so a short group never leaves the pane an empty box.  A list longer than the room keeps
+	* the row explained in sight and ends on how many more it left out, never cut silently at the foot.
+	* 26 a row at the desktop's type; the phone's at its own height and air. */
+static void lookPaneAsSet( LookPage &p, const LookItem *item, Int y )
+{
 	GameFont *hint = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
-	const Int nameRight = lookX( LOOK_PANE_INNER_LEFT + 300 );
-	const Int barLeft = lookX( LOOK_PANE_INNER_LEFT + 316 ), barRight = lookX( LOOK_PANE_INNER_RIGHT - 110 );
-	Int drawn = 0;
-	for( Int i = 0; i < (Int)p.items.size() && drawn < room; ++i )
+	const Bool touch = TouchUI_enabled();
+	const Int pitch = touch ? max( 26, lookBoardLength( hint ? hint->height : 0 ) + 8 ) : 26;
+	// the rows the list can name, in the page's order: every row and fader on this machine, the
+	// connection test's key aside
+	std::vector< Int > rows;
+	for( Int i = 0; i < (Int)p.items.size(); ++i )
 	{
 		const LookItem &each = p.items[ i ];
-		if( ( each.kind != LOOK_ROW && each.kind != LOOK_FADER ) || !lookRowHere( each ) || ( !whole && each.group != group ) )
+		if( ( each.kind != LOOK_ROW && each.kind != LOOK_FADER ) || !lookRowVisible( s_lookShown, each ) )
 			continue;
 		if( each.control && BitTest( each.control->winGetStyle(), GWS_PUSH_BUTTON ) )
 			continue;
-		const Int middle = lookY( y + 13 );
+		rows.push_back( i );
+	}
+	const Int room = ( LOOK_BODY_BOTTOM - 16 - y - pitch ) / pitch;
+	if( room < 2 || rows.empty() )
+		return;
+	const Bool whole = (Int)rows.size() <= room;
+	std::vector< Int > order;
+	if( whole )
+		order = rows;
+	else
+	{
+		// a group with nothing to list (the connection test's alone) starts the list at the page's top
+		Int group = item ? item->group : p.items[ rows[ 0 ] ].group;
+		Int start = 0;
+		while( start < (Int)rows.size() && p.items[ rows[ start ] ].group != group )
+			++start;
+		if( start == (Int)rows.size() )
+		{
+			start = 0;
+			group = p.items[ rows[ 0 ] ].group;
+		}
+		for( Int k = 0; k < (Int)rows.size(); ++k )
+		{
+			const Int i = rows[ ( start + k ) % (Int)rows.size() ];
+			if( touch || p.items[ i ].group == group )
+				order.push_back( i );
+		}
+	}
+	// longer than the room: a line kept for how many more, the explained row kept in sight
+	Int skip = 0, shown = (Int)order.size();
+	if( shown > room )
+	{
+		shown = room - 1;
+		for( Int k = 0; k < (Int)order.size(); ++k )
+			if( &p.items[ order[ k ] ] == item && k >= shown )
+				skip = k - shown + 1;
+	}
+	// the head names the page, or the group when the rows listed are that group's alone
+	const Int activePage = s_lookSearching && s_lookHoverPage >= 0 ? s_lookHoverPage : s_lookShown;
+	UnicodeString name = optionsTab[ activePage ] ? optionsTab[ activePage ]->winGetText() : UnicodeString::TheEmptyString;
+	if( !whole )
+	{
+		const Int group = p.items[ order[ skip ] ].group;
+		Bool one = TRUE;
+		for( Int k = skip; k < skip + shown; ++k )
+			if( p.items[ order[ k ] ].group != group )
+				one = FALSE;
+		if( one )
+			for( Int i = 0; i < (Int)p.items.size(); ++i )
+				if( p.items[ i ].kind == LOOK_HEAD && p.items[ i ].group == group )
+					name = GadgetStaticTextGetText( p.items[ i ].window );
+	}
+	y = lookPaneHead( "GUI:OptionsGroupAsSet", name, y );
+	const Int nameRight = lookX( LOOK_PANE_INNER_LEFT + 300 );
+	const Int barLeft = lookX( LOOK_PANE_INNER_LEFT + 316 ), barRight = lookX( LOOK_PANE_INNER_RIGHT - 110 );
+	for( Int k = skip; k < skip + shown; ++k )
+	{
+		const LookItem &each = p.items[ order[ k ] ];
+		const Int middle = lookY( y + pitch / 2 );
 		const Bool lit = &each == item;
 		const Bool dim = lookReasonOf( each ) != NULL || ( each.control && !each.control->winGetEnabled() );
-		lookDraw( UIStyle::fitText( each.window->winGetText(), hint, nameRight - lookX( LOOK_PANE_INNER_LEFT ) ), hint,
+		const Int nameRoom = nameRight - lookX( LOOK_PANE_INNER_LEFT );
+		lookDraw( UIStyle::fitText( lookRowName( each, hint, nameRoom ), hint, nameRoom ), hint,
 			lookX( LOOK_PANE_INNER_LEFT ), middle, lit ? UIStyle::EDGE_LIT : dim ? UIStyle::MUTED : UIStyle::INK );
 		if( each.control && BitTest( each.control->winGetStyle(), GWS_HORZ_SLIDER | GWS_VERT_SLIDER ) )
 		{
@@ -4471,8 +5987,14 @@ static void lookPaneDraw( GameWindow *window, WinInstanceData *instData )
 		else
 			lookDraw( UIStyle::fitText( lookValueText( each ), hint, lookX( LOOK_PANE_INNER_RIGHT ) - barLeft ), hint, lookX( LOOK_PANE_INNER_RIGHT ), middle,
 				dim ? UIStyle::MUTED : UIStyle::INK, 2 );
-		y += 26;
-		++drawn;
+		y += pitch;
+	}
+	const Int more = (Int)order.size() - shown;
+	if( more > 0 )
+	{
+		UnicodeString words;
+		words.format( UIStyle::hasText( "GUI:OptionsAsSetMore" ) ? TheGameText->fetch( "GUI:OptionsAsSetMore" ).str() : u"+%d", more );
+		lookDraw( words, hint, lookX( LOOK_PANE_INNER_LEFT ), lookY( y + pitch / 2 ), UIStyle::MUTED );
 	}
 }
 
@@ -4480,92 +6002,145 @@ static void lookPaneDraw( GameWindow *window, WinInstanceData *instData )
 static void lookFrameDraw( GameWindow *window, WinInstanceData *instData )
 {
 	hideMainMenuColumns();
-	const IRegion2D panel = lookRect( UIStyle::MENU_PANEL_LEFT, UIStyle::MENU_PANEL_TOP, UIStyle::MENU_PANEL_RIGHT, UIStyle::MENU_PANEL_BOTTOM );
+	lookSyncSearch();
+	const Bool touch = TouchUI_enabled();
+	// the phone's panel is the whole safe area and its frame stands wholly inside it, the insets round it
+	// darkened, so nothing of the screen beneath shows at the sides or at the top and foot
+	IRegion2D panel = lookRect( UIStyle::MENU_PANEL_LEFT, UIStyle::MENU_PANEL_TOP, UIStyle::MENU_PANEL_RIGHT, UIStyle::MENU_PANEL_BOTTOM );
+	if( touch )
+	{
+		panel.lo.x = TouchUI_insetLeft();
+		// the rows stand on the board, which keeps the screen's whole height whatever a phone's top and
+		// foot insets say, so the frame takes the board's top and foot where they pass the insets: BACK
+		// and Defaults sat over a frame drawn at a 35 dp top inset
+		panel.lo.y = min( TouchUI_insetTop(), lookY( 0 ) );
+		panel.hi.x = TheDisplay->getWidth() - TouchUI_insetRight();
+		panel.hi.y = max( (Int)TheDisplay->getHeight() - TouchUI_insetBottom(), lookY( 1080 ) );
+	}
 	UIStyle::glass( panel, 168 );
-	UIStyle::frameA( panel );
+	if( touch )
+		UIStyle::frameTouch( panel, 240 );
+	else
+		UIStyle::frameA( panel );
 	GameFont *titleFont = UIStyle::menuFont( UIStyle::MENU_TEXT_TITLE, TRUE );
 	const UnicodeString title = UIStyle::capitals( s_lookTitle ? s_lookTitle->winGetText() : TheGameText->fetch( "GUI:Options" ) );
-	UIStyle::menuHeader( lookText( title, titleFont ), NULL );
-	if( s_lookVersion )
-		lookDraw( GadgetStaticTextGetText( s_lookVersion ), UIStyle::menuFont( UIStyle::MENU_TEXT_HINT ), lookX( 1860 ), lookY( 70 ), UIStyle::MUTED, 2 );
-
-	// which row the pane explains: the one under the pointer, else the focus, else the last
-	const ICoord2D mouse = TheMouse ? TheMouse->getMouseStatus()->pos : ICoord2D();
-	LookPage &p = s_lookPage[ s_lookShown ];
-	Int hit = -1;
-	for( Int i = 0; i < (Int)p.items.size(); ++i )
+	if( touch )
 	{
-		const LookItem &item = p.items[ i ];
-		if( ( item.kind == LOOK_ROW || item.kind == LOOK_FADER ) && !item.window->winIsHidden() && item.window->winPointInWindow( mouse.x, mouse.y ) )
-			hit = i;
+		// the title sits beside BACK, top left, over its own rule
+		lookDraw( title, titleFont, lookX( TOUCH_TITLE_LEFT ), lookY( TOUCH_TITLE_MIDDLE ), UIStyle::INK );
+		// the rule from frameTouch's edge, which stands two glow passes inside the panel, to the other
+		const Int rule = lookY( TOUCH_HEADER_RULE ), in = 2 * lookPx( 2.0f );
+		TheDisplay->drawFillRect( panel.lo.x + in, rule, panel.hi.x - panel.lo.x - 2 * in, max( 1, lookPx( 2.0f ) ), UIStyle::FRAME );
 	}
-	const IRegion2D look = lookRect( LOOK_RAIL_LEFT, 774, LOOK_RAIL_RIGHT, 840 );
-	const IRegion2D quality = lookRect( LOOK_RAIL_LEFT, 858, LOOK_RAIL_RIGHT, 926 );
+	else
+		UIStyle::menuHeader( lookText( title, titleFont ), NULL );
+	// the phone's version stands left of Defaults at the top right
+	if( s_lookVersion )
+		lookDraw( GadgetStaticTextGetText( s_lookVersion ), UIStyle::menuFont( UIStyle::MENU_TEXT_HINT ),
+			touch ? lookTouchDefaultsLeft() - TouchUI_dp( 16.0f ) : lookX( 1860 ), lookY( touch ? TOUCH_TITLE_MIDDLE : 70 ), UIStyle::MUTED, 2 );
+
+	// which row the pane explains: the one under the pointer, else the focus, else the last; a finger only while it is down
+	const Bool pointing = TheMouse && ( !touch || TheMouse->getMouseStatus()->leftState != MBS_Up );
+	ICoord2D mouse;
+	mouse.x = mouse.y = -1;
+	if( pointing )
+		mouse = TheMouse->getMouseStatus()->pos;
+	Int hitPage = -1, hit = -1;
+	if( s_lookSearching )
+	{
+		for( Int m = 0; m < (Int)s_lookSearchMatches.size(); ++m )
+		{
+			const Int mp = s_lookSearchMatches[ m ].page;
+			const Int mi = s_lookSearchMatches[ m ].index;
+			const LookItem &item = s_lookPage[ mp ].items[ mi ];
+			if( !item.window->winIsHidden() && item.window->winPointInWindow( mouse.x, mouse.y ) )
+			{
+				hitPage = mp;
+				hit = mi;
+			}
+		}
+	}
+	else
+	{
+		LookPage &p = s_lookPage[ s_lookShown ];
+		for( Int i = 0; i < (Int)p.items.size(); ++i )
+		{
+			const LookItem &item = p.items[ i ];
+			if( ( item.kind == LOOK_ROW || item.kind == LOOK_FADER ) && !item.window->winIsHidden() && item.window->winPointInWindow( mouse.x, mouse.y ) )
+			{
+				hitPage = s_lookShown;
+				hit = i;
+			}
+		}
+	}
+	const IRegion2D look = touch ? lookRect( TOUCH_LOOK_LEFT, TOUCH_KEYS_TOP, TOUCH_LOOK_RIGHT, TOUCH_KEYS_BOTTOM )
+		: lookRect( LOOK_RAIL_LEFT, 774, LOOK_RAIL_RIGHT, 840 );
+	IRegion2D quality = touch ? lookRect( TOUCH_QUALITY_LEFT, TOUCH_KEYS_TOP, TOUCH_QUALITY_RIGHT, TOUCH_KEYS_BOTTOM )
+		: lookRect( LOOK_RAIL_LEFT, 858, LOOK_RAIL_RIGHT, 926 );
+	// the phone's track runs up to Accept, which keeps its width at the right (lookStretchForTouch)
+	if( touch )
+		quality.hi.x = lookTouchQualityRight();
 	const Bool inLook = mouse.x >= look.lo.x && mouse.x < look.hi.x && mouse.y >= look.lo.y && mouse.y < look.hi.y;
 	const Bool inQuality = mouse.x >= quality.lo.x && mouse.x < quality.hi.x && mouse.y >= quality.lo.y && mouse.y < quality.hi.y;
 	if( inLook || inQuality )
+	{
 		s_lookRail = inLook ? 1 : 2;
+		s_lookHoverPage = -1;
+		s_lookHover = -1;
+	}
 	else if( hit >= 0 )
 	{
 		s_lookRail = 0;
+		s_lookHoverPage = hitPage;
 		s_lookHover = hit;
 	}
-	else if( LookItem *focused = lookItemOfWindow( TheWindowManager->winGetFocus() ) )
+	else
 	{
 		s_lookRail = 0;
-		for( Int i = 0; i < (Int)p.items.size(); ++i )
-			if( &p.items[ i ] == focused )
-				s_lookHover = i;
+		s_lookHoverPage = -1;
+		s_lookHover = -1;
 	}
-	if( s_lookRail == 0 && lookItem( s_lookShown, s_lookHover ) == NULL )
-		for( Int i = 0; i < (Int)p.items.size() && s_lookHover < 0; ++i )
-			if( ( p.items[ i ].kind == LOOK_ROW || p.items[ i ].kind == LOOK_FADER ) && !p.items[ i ].window->winIsHidden() )
-				s_lookHover = i;
 
-	// Look, with its badge; Quality with its word, its notch words, and LOCKED IN A MATCH in one
-	Int x = lookX( LOOK_RAIL_LEFT );
-	x += lookCaps( TheGameText->fetch( "GUI:OptionsLook" ), x, lookY( 784 ), UIStyle::MUTED ) + lookPx( 12.0f );
-	lookBadges( ROW_RESTART, x, lookY( 784 ) );
-	lookCaps( TheGameText->fetch( "GUI:OptionsQuality" ), lookX( LOOK_RAIL_LEFT ), lookY( 868 ), UIStyle::MUTED );
+	// Look, with its badge; Quality with its word, its preset, the desktop's notch words, and LOCKED IN A MATCH in one
+	const Int lookCaption = lookY( touch ? TOUCH_FOOT_CAPTION : 784 );
+	const Int qualityCaption = lookY( touch ? TOUCH_FOOT_CAPTION : 868 );
+	Int x = lookX( touch ? TOUCH_LOOK_LEFT : LOOK_RAIL_LEFT );
+	// the phone's badge stands 16 dp off the caption, so LOOK and RESTART read as two things
+	x += lookCaps( TheGameText->fetch( "GUI:OptionsLook" ), x, lookCaption, UIStyle::MUTED ) + ( touch ? TouchUI_dp( 16.0f ) : lookPx( 12.0f ) );
+	lookBadges( ROW_RESTART, x, lookCaption );
+	const Int qualityWord = lookCaps( TheGameText->fetch( "GUI:OptionsQuality" ), lookX( touch ? TOUCH_QUALITY_LEFT : LOOK_RAIL_LEFT ), qualityCaption, UIStyle::MUTED );
 	Int detail = CUSTOMDETAIL;
 	if( comboBoxDetail )
 		GadgetComboBoxGetSelectedPos( comboBoxDetail, &detail );
-	lookCaps( TheGameText->fetch( detail >= ULTRADETAIL && detail < CUSTOMDETAIL ? TheDetailCaptions[ detail ] : "GUI:Custom" ),
-		lookX( LOOK_RAIL_RIGHT ), lookY( 868 ), UIStyle::INK, 2 );
-	if( s_lookQuality )
+	UnicodeString preset = TheGameText->fetch( detail >= ULTRADETAIL && detail < CUSTOMDETAIL ? TheDetailCaptions[ detail ] : "GUI:Custom" );
+	if( touch )
+	{
+		// the preset right of the word with air between, shortened by the language's rule before they touch
+		const Int room = quality.hi.x - quality.lo.x - qualityWord - lookPx( 16.0f );
+		preset = UIStyle::abbreviate( UIStyle::capitals( preset ), UnicodeString::TheEmptyString, room, TheGlobalData->m_textLanguage, lookCapsMeasure, NULL );
+	}
+	lookCaps( preset, touch ? quality.hi.x : lookX( LOOK_RAIL_RIGHT ), qualityCaption, UIStyle::INK, 2 );
+	if( s_lookQuality && !touch )
 	{
 		const IRegion2D r = lookWindowRect( s_lookQuality );
 		GameWindow *thumb = GadgetSliderGetThumb( s_lookQuality );
 		const Int tw = thumb ? lookWindowRect( thumb ).hi.x - lookWindowRect( thumb ).lo.x : 0;
-		const Int x0 = r.lo.x + tw / 2, x1 = r.hi.x - tw / 2;
-		// HIGH centred on its notch and pushed left only as far as ULTRA needs; an unlit word that would touch goes
-		static const char *const steps[] = { "GUI:OptionsQualityStep0", "GUI:OptionsQualityStep1", "GUI:OptionsQualityStep2", "GUI:OptionsQualityStep3" };
-		Int lefts[ 4 ], rights[ 4 ];
-		for( Int level = 0; level < 4; ++level )
-		{
-			const Int nx = x0 + ( x1 - x0 ) * TheGraphicsQualityAnchors[ level ] / ( GRAPHICS_QUALITY_STEPS - 1 );
-			const Int w = lookCapsWidth( TheGameText->fetch( steps[ level ] ) );
-			lefts[ level ] = level == 0 ? r.lo.x : level == 3 ? r.hi.x - w : nx - w / 2;
-			rights[ level ] = lefts[ level ] + w;
-		}
-		if( rights[ 2 ] > lefts[ 3 ] - lookPx( 6.0f ) )
-		{
-			lefts[ 2 ] -= rights[ 2 ] - ( lefts[ 3 ] - lookPx( 6.0f ) );
-			rights[ 2 ] = lefts[ 3 ] - lookPx( 6.0f );
-		}
-		const Int lit = detail >= ULTRADETAIL && detail < CUSTOMDETAIL ? (Int)detailLevel( detail ) : -1;
-		// where MEDIUM and HIGH would touch, the unlit one goes and its tick stays
-		const Int dropped = rights[ 1 ] > lefts[ 2 ] - lookPx( 4.0f ) ? ( lit == 1 ? 2 : 1 ) : -1;
-		for( Int level = 0; level < 4; ++level )
-			if( level != dropped )
-				lookCaps( TheGameText->fetch( steps[ level ] ), lefts[ level ], lookY( 914 ), level == lit ? UIStyle::ACTIVE : UIStyle::MUTED );
+		lookQualityWords( r.lo.x + tw / 2, r.hi.x - tw / 2, r.lo.x, r.hi.x, lookY( 914 ), FALSE, 0, 0 );
 	}
-	if( s_lookInMatch )
+	if( s_lookInMatch && !touch )
 		lookCaps( TheGameText->fetch( "GUI:OptionsLocked" ), lookX( LOOK_RAIL_LEFT ), lookY( 938 ), UIStyle::MUTED );
 
-	// the foot: a faint rule, the badges' legend beside the keys
-	const IRegion2D foot = lookRect( UIStyle::MENU_PANEL_LEFT + 2, LOOK_FOOT_RULE, UIStyle::MENU_PANEL_RIGHT - 2, LOOK_FOOT_RULE + 1 );
+	// the foot: a faint rule, the badges' legend beside the keys; a phone's foot holds Look and Quality
+	// instead, its rule from the rail's right, the rail running down beside it
+	IRegion2D foot = lookRect( UIStyle::MENU_PANEL_LEFT + 2, LOOK_FOOT_RULE, UIStyle::MENU_PANEL_RIGHT - 2, LOOK_FOOT_RULE + 1 );
+	if( touch )
+	{
+		foot.lo.x = lookX( OPTIONS_TOUCH_STRETCH_LEFT );
+		foot.hi.x = panel.hi.x - 2 * lookPx( 2.0f );
+	}
 	lookFill( foot, UIStyle::withAlpha( UIStyle::FRAME, 160 ) );
+	if( touch )
+		return;
 	GameFont *hint = UIStyle::menuFont( UIStyle::MENU_TEXT_HINT );
 	const Int middle = lookY( LOOK_KEYS_MIDDLE );
 	x = lookX( LOOK_ROWS_LEFT );
@@ -4578,6 +6153,7 @@ static void lookFrameDraw( GameWindow *window, WinInstanceData *instData )
 /// the screen's look, once its layout is up: fonts, draws, the pages as items
 static void lookStyle( void )
 {
+	lookUseTouchGeometry();
 	s_lookTitle = lookFind( "LabelTitle" );
 	s_lookVersion = lookFind( "LabelVersion" );
 	s_lookPane = lookFind( "OptionsPane" );
@@ -4586,6 +6162,14 @@ static void lookStyle( void )
 	s_lookReforged = lookFind( "ButtonLookReforged" );
 	s_lookFiltering = lookFind( "ComboBoxTextureFiltering" );
 	s_lookReflections = lookFind( "ComboBoxReflections" );
+	s_lookParticleCap = lookFind( "ComboBoxParticleCap" );
+	s_lookSearchBox = lookFind( "TextEntryOptionsSearch" );
+	s_lookAdvancedBtn = lookFind( "ButtonOptionsAdvanced" );
+	s_lookAdvanced = FALSE;
+	s_lookSearching = FALSE;
+	s_lookSearchText.clear();
+	s_lookSearchScroll = 0;
+	s_lookSearchMatches.clear();
 	static const char *const drawnByTheFrame[] = { "LabelTitle", "LabelVersion", "Line" };
 	for( Int i = 0; i < ARRAY_SIZE( drawnByTheFrame ); ++i )
 		if( GameWindow *w = lookFind( drawnByTheFrame[ i ] ) )
@@ -4631,22 +6215,57 @@ static void lookStyle( void )
 			looks[ i ]->winSetDrawFunc( lookLookDraw );
 			GadgetButtonEnableCheckLike( looks[ i ], TRUE, FALSE );
 		}
+	if( s_lookSearchBox )
+	{
+		GameFont *searchFont = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
+		GadgetTextEntrySetFont( s_lookSearchBox, searchFont );
+		GadgetTextEntrySetText( s_lookSearchBox, UnicodeString::TheEmptyString );
+		s_lookSearchBox->winClearStatus( WIN_STATUS_IMAGE );
+		s_lookSearchBox->winSetDrawFunc( TheWindowManager->getTextEntryDrawFunc() );
+		GadgetTextEntrySetEnabledColor( s_lookSearchBox, GameMakeColor( 0, 0, 0, 150 ) );
+		GadgetTextEntrySetEnabledBorderColor( s_lookSearchBox, UIStyle::FRAME );
+		GadgetTextEntrySetHiliteColor( s_lookSearchBox, GameMakeColor( 0, 0, 0, 170 ) );
+		GadgetTextEntrySetHiliteBorderColor( s_lookSearchBox, UIStyle::EDGE_LIT );
+		GadgetTextEntrySetDisabledColor( s_lookSearchBox, GameMakeColor( 0, 0, 0, 120 ) );
+		GadgetTextEntrySetDisabledBorderColor( s_lookSearchBox, UIStyle::withAlpha( UIStyle::FRAME, 140 ) );
+		s_lookControlDraws[ s_lookSearchBox ] = s_lookSearchBox->winGetDrawFunc();
+		s_lookSearchBox->winSetDrawFunc( lookSearchDraw );
+		if( s_lookSearchBox->winGetInputFunc() != lookSearchInput )
+		{
+			s_lookSearchOrigInput = s_lookSearchBox->winGetInputFunc();
+			s_lookSearchBox->winSetInputFunc( lookSearchInput );
+		}
+	}
+	if( s_lookAdvancedBtn )
+	{
+		s_lookAdvancedBtn->winSetFont( UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE ) );
+		s_lookAdvancedBtn->winSetDrawFunc( lookAdvancedDraw );
+	}
 	lookShowLook();
 	static const char *const keys[] = { "ButtonDefaults", "ButtonBack", "ButtonFirewallRefresh", "ButtonHotkeyChange", "ButtonHotkeyClear", "ButtonHotkeyDefault" };
 	for( Int i = 0; i < ARRAY_SIZE( keys ); ++i )
 		UIStyle::setMenuKey( lookFind( keys[ i ] ), FALSE );
 	UIStyle::setMenuKey( lookFind( "ButtonAccept" ), TRUE );
+	// the phone's top left key is every screen's BACK, in capitals as the foot's keys read
+	if( TouchUI_enabled() )
+		if( GameWindow *back = lookFind( "ButtonBack" ) )
+			GadgetButtonSetText( back, UIStyle::capitals( TheGameText->fetch( "GUI:Back" ) ) );
 
 	// the merged views' entries; Reflections only where Modern water's reflections draw
-	lookFillView( s_lookFiltering, "GUI:OptionsFiltering%d", TEXTURE_FILTERING_ENTRY_COUNT );
+	// the phone's list stops at Anisotropic 4x, and its water is Classic, which has no reflections
+	lookFillView( s_lookFiltering, "GUI:OptionsFiltering%d",
+		TouchUI_enabled() ? phoneTextureFilteringEntryCount() : (Int)TEXTURE_FILTERING_ENTRY_COUNT );
 	lookFillView( s_lookReflections, "GUI:OptionsReflections%d", WATER_REFLECTIONS_ENTRY_COUNT );
 	if( s_lookReflections )
-		s_lookReflections->winHide( !modernWaterSettingsSupported() );
+		s_lookReflections->winHide( !modernWaterSettingsSupported() || TouchUI_enabled() );
+	lookFillView( s_lookParticleCap, "GUI:OptionsParticleCap%d", TouchUI_enabled() ? 2 : 4 );
 	// one monitor is no choice
 	if( comboBoxMonitor && menuMonitorCount < 2 )
 		comboBoxMonitor->winHide( TRUE );
 
 	lookBuildPages();
+	// after the pages read their rows where the loader put them
+	lookStretchForTouch();
 	GameFont *body = UIStyle::menuFont( UIStyle::MENU_TEXT_BODY );
 	for( Int page = 0; page < OPTIONS_PAGE_COUNT; ++page )
 		for( Int i = 0; i < (Int)s_lookPage[ page ].items.size(); ++i )
@@ -4668,6 +6287,9 @@ static void lookStyle( void )
 					item.readout->winSetFont( body );
 					item.readout->winSetEnabledTextColors( UIStyle::INK, GameMakeColor( 0, 0, 0, 160 ) );
 					item.readout->winSetDisabledTextColors( UIStyle::MUTED, GameMakeColor( 0, 0, 0, 160 ) );
+					// the phone's row draws the value under the slider's name (lookRowDraw)
+					if( TouchUI_enabled() )
+						item.readout->winSetDrawFunc( lookNothingDraw );
 				}
 				GameWindow *control = item.control;
 				if( control == NULL )
@@ -4695,6 +6317,19 @@ static void lookStyle( void )
 				else if( BitTest( style, GWS_ENTRY_FIELD ) )
 				{
 					GadgetTextEntrySetFont( control, body );
+					// the menu's field, as a combo's beside it: a FRAME edge, lit only under the pointer.  EA's
+					// art edged both network entries in bright cyan at once, which read as two focus rings
+					if( control->winGetDrawFunc() != lookControlDraw )
+					{
+						control->winClearStatus( WIN_STATUS_IMAGE );
+						control->winSetDrawFunc( TheWindowManager->getTextEntryDrawFunc() );
+					}
+					GadgetTextEntrySetEnabledColor( control, GameMakeColor( 0, 0, 0, 120 ) );
+					GadgetTextEntrySetEnabledBorderColor( control, UIStyle::FRAME );
+					GadgetTextEntrySetHiliteColor( control, GameMakeColor( 0, 0, 0, 120 ) );
+					GadgetTextEntrySetHiliteBorderColor( control, UIStyle::EDGE_LIT );
+					GadgetTextEntrySetDisabledColor( control, GameMakeColor( 0, 0, 0, 120 ) );
+					GadgetTextEntrySetDisabledBorderColor( control, UIStyle::withAlpha( UIStyle::FRAME, 140 ) );
 					lookWrapDraw( control );
 				}
 			}
@@ -4725,10 +6360,16 @@ static void lookStyle( void )
 static void lookShowPage( Int page )
 {
 	s_lookShown = page;
+	s_lookHoverPage = page;
 	s_lookHover = -1;
 	s_lookRail = 0;
+	const Bool hotkeys = page == OPTIONS_PAGE_COUNT - 1;
 	if( s_lookPane )
-		s_lookPane->winHide( page == OPTIONS_PAGE_COUNT - 1 );
+		s_lookPane->winHide( hotkeys );
+	if( s_lookSearchBox )
+		s_lookSearchBox->winHide( hotkeys );
+	if( s_lookAdvancedBtn )
+		s_lookAdvancedBtn->winHide( hotkeys );
 	lookLayoutPage( page );
 }
 
@@ -4741,13 +6382,23 @@ static void lookForget( void )
 	s_lookLocked.clear();
 	s_lookLockedBuilt = FALSE;
 	s_lookBuilt = FALSE;
+	s_lookSearching = FALSE;
+	s_lookSearchText.clear();
+	s_lookSearchMatches.clear();
+	s_lookSearchScroll = 0;
+	s_lookHoverPage = -1;
+	s_lookHover = -1;
 	for( Int page = 0; page < OPTIONS_PAGE_COUNT; ++page )
 		s_lookPage[ page ].items.clear();
 	s_lookTitle = s_lookVersion = s_lookPane = s_lookQuality = NULL;
-	s_lookClassic = s_lookReforged = s_lookFiltering = s_lookReflections = NULL;
+	s_lookClassic = s_lookReforged = s_lookFiltering = s_lookReflections = s_lookParticleCap = NULL;
+	s_lookSearchBox = s_lookAdvancedBtn = NULL;
+	s_lookSearchOrigInput = NULL;
+	s_lookInitialReady = FALSE;
+	s_lookAudioPreviewed = FALSE;
 }
 
-/// a click the screen's own windows answer: Look's boxes, the merged Heat Haze, the test.
+/// a click the screen's own windows answer: Look's boxes, Advanced toggle.
 /// TRUE when it was one of them.
 static Bool lookClicked( GameWindow *control )
 {
@@ -4756,6 +6407,14 @@ static Bool lookClicked( GameWindow *control )
 		// the press flipped the box's pushed state; the choice puts both back where they belong
 		lookPickLook( control == s_lookClassic );
 		lookShowLook();
+		return TRUE;
+	}
+	if( control == s_lookAdvancedBtn )
+	{
+		s_lookAdvanced = !s_lookAdvanced;
+		lookRefreshCounts();
+		if( !s_lookSearching )
+			lookLayoutPage( s_lookShown );
 		return TRUE;
 	}
 	return FALSE;
@@ -5200,6 +6859,7 @@ void OptionsMenuInit( WindowLayout *layout, void *userData )
 	}
 
 	fillCatalogWidgets();
+	hidePhoneRows();
 	OptionsHotkeysInit();
 	s_lookInMatch = ( TheGameLogic->isInGame() && TheGameLogic->getGameMode() != GAME_SHELL ) || TheGameSpyInfo;
 	lookStyle();
@@ -5309,6 +6969,7 @@ void OptionsMenuInit( WindowLayout *layout, void *userData )
 	updateResolutionEnabled();
 	updateResolutionNote();
 
+	lookSnapshotInitial();
 	TheWindowManager->winSetModal(parent);
 	ignoreSelected = FALSE;
 }  // end OptionsMenuInit
@@ -5342,7 +7003,7 @@ void OptionsMenuShutdown( WindowLayout *layout, void *userData )
 //-------------------------------------------------------------------------------------------------
 void OptionsMenuUpdate( WindowLayout *layout, void *userData )
 {
-
+	lookSyncSearch();
 }  // end OptionsMenuUpdate
 
 //-------------------------------------------------------------------------------------------------
@@ -5365,6 +7026,14 @@ WindowMsgHandledType OptionsMenuInput( GameWindow *window, UnsignedInt msg,
 			if( OptionsHotkeysKey( key, (Int)mData2 ) )
 				return MSG_HANDLED;
 
+			// Ctrl+F focuses the live search box
+			if( key == KEY_F && BitTest( mData2, KEY_STATE_DOWN ) && BitTest( mData2, KEY_STATE_CONTROL )
+				&& s_lookSearchBox && !s_lookSearchBox->winIsHidden() )
+			{
+				TheWindowManager->winSetFocus( s_lookSearchBox );
+				return MSG_HANDLED;
+			}
+
 			switch( key )
 			{
 
@@ -5378,6 +7047,9 @@ WindowMsgHandledType OptionsMenuInput( GameWindow *window, UnsignedInt msg,
 					//
 					if( BitTest( state, KEY_STATE_UP ) )
 					{
+						if( lookHandleEscape() )
+							return MSG_HANDLED;
+
 						AsciiString buttonName( "OptionsMenu.wnd:ButtonBack" );
 						NameKeyType buttonID = TheNameKeyGenerator->nameToKey( buttonName );
 						GameWindow *button = TheWindowManager->winGetWindowFromId( window, buttonID );
@@ -5401,6 +7073,45 @@ WindowMsgHandledType OptionsMenuInput( GameWindow *window, UnsignedInt msg,
 	return MSG_IGNORED;
 
 }  // end OptionsMenuInput
+
+static void lookDiscardAndClose( void )
+{
+	lookRestoreAudioPreview();
+	OptionsHotkeysClose();
+	if( pref )
+	{
+		delete pref;
+		pref = NULL;
+	}
+	comboBoxLANIP = NULL;
+	comboBoxOnlineIP = NULL;
+	if( GameSpyIsOverlayOpen( GSOVERLAY_OPTIONS ) )
+		GameSpyCloseOverlay( GSOVERLAY_OPTIONS );
+	else
+		DestroyOptionsLayout();
+}
+
+static void lookRestartGameNow( void )
+{
+#ifdef _WIN32
+	wchar_t exePath[ MAX_PATH ];
+	if( GetModuleFileNameW( NULL, exePath, MAX_PATH ) > 0 )
+	{
+		STARTUPINFOW si;
+		PROCESS_INFORMATION pi;
+		ZeroMemory( &si, sizeof( si ) );
+		ZeroMemory( &pi, sizeof( pi ) );
+		si.cb = sizeof( si );
+		if( CreateProcessW( exePath, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ) )
+		{
+			CloseHandle( pi.hProcess );
+			CloseHandle( pi.hThread );
+		}
+	}
+#endif
+	if( TheGameEngine )
+		TheGameEngine->setQuitting( TRUE );
+}
 
 //-------------------------------------------------------------------------------------------------
 /** options menu window system callback */
@@ -5448,6 +7159,14 @@ WindowMsgHandledType OptionsMenuSystem( GameWindow *window, UnsignedInt msg,
 			return MSG_HANDLED;
 
 		}  // end input
+
+		//---------------------------------------------------------------------------------------------
+		case GEM_UPDATE_TEXT:
+		case GEM_EDIT_DONE:
+		{
+			lookSyncSearch();
+			break;
+		}
 
 		//---------------------------------------------------------------------------------------------
 		case GCM_SELECTED:
@@ -5528,6 +7247,7 @@ WindowMsgHandledType OptionsMenuSystem( GameWindow *window, UnsignedInt msg,
 			for( Int page = 0; page < OPTIONS_PAGE_COUNT; ++page )
 				if( controlID == optionsTabID[ page ] )
 				{
+					lookClearSearch();
 					showOptionsPage( page );
 					return MSG_HANDLED;
 				}
@@ -5544,28 +7264,21 @@ WindowMsgHandledType OptionsMenuSystem( GameWindow *window, UnsignedInt msg,
 
 			if( controlID == buttonBack )
 			{
-				OptionsHotkeysClose();
-				// go back one screen
-				//TheShell->pop();
-				if (pref)
+				if( lookAnyDirty() )
 				{
-					delete pref;
-					pref = NULL;
+					MessageBoxYesNo( TheGameText->fetch( "GUI:OptionsDiscardTitle" ),
+						TheGameText->fetch( "GUI:OptionsDiscardMsg" ), lookDiscardAndClose, NULL );
 				}
-
-				comboBoxLANIP = NULL;
-				comboBoxOnlineIP = NULL;
-
-				if(GameSpyIsOverlayOpen(GSOVERLAY_OPTIONS))
-					GameSpyCloseOverlay(GSOVERLAY_OPTIONS);
 				else
 				{
-					DestroyOptionsLayout();
+					lookDiscardAndClose();
 				}
 
 			}  // end if
 			else if (controlID == buttonAccept )
 			{
+				const Bool needsRestart = lookAnyRestartDirty();
+				s_lookAudioPreviewed = FALSE;
 				saveOptions();
 				// Hotkeys.ini, and every key read again from it
 				OptionsHotkeysSave();
@@ -5600,6 +7313,11 @@ WindowMsgHandledType OptionsMenuSystem( GameWindow *window, UnsignedInt msg,
 					if (dispChanged)
 					{
 						DoResolutionDialog();
+					}
+					else if( needsRestart )
+					{
+						MessageBoxYesNo( TheGameText->fetch( "GUI:OptionsRestartTitle" ),
+							TheGameText->fetch( "GUI:OptionsRestartMsg" ), lookRestartGameNow, NULL );
 					}
 				}
 

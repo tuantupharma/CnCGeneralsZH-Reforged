@@ -65,6 +65,7 @@
 #include "GameLogic/AIPathfind.h"
 #include "GameLogic/ApocalypseDirector.h"
 #include "GameLogic/AodDirector.h"
+#include "GameLogic/DeathmatchDirector.h"
 #include "GameLogic/DayNightCycle.h"
 #include "GameLogic/ExperienceTracker.h"
 #include "GameLogic/FiringTracker.h"
@@ -105,7 +106,6 @@
 #include "GameLogic/Module/SubdualDamageHelper.h"
 #include "GameLogic/Module/SupplyWarehouseDockUpdate.h"
 #include "GameLogic/Module/TempWeaponBonusHelper.h"
-#include "GameLogic/Module/MarkAndRainBehavior.h"
 #include "GameLogic/Module/ToppleUpdate.h"
 #include "GameLogic/Module/UpdateModule.h"
 #include "GameLogic/Module/UpgradeModule.h"
@@ -340,7 +340,6 @@ Object::Object( const ThingTemplate *tt, const ObjectStatusMaskType &objectStatu
 	if( m_shroudClearingRange == -1.0f )
 		m_shroudClearingRange = m_visionRange;// Backwards compatible, and perfectly logical default to assign
 	m_shroudRange = 0.0f;
-	m_sightJammerCount = 0;
 
 	m_singleUseCommandUsed = false;
 
@@ -1843,7 +1842,7 @@ void Object::setBuilder( const Object *obj )
 //=============================================================================
 void Object::setReinforcement( Int squad, const Coord3D *destination, Bool retargeted )
 {
-	if( !isValidHotkeySquadIndex( squad ) || destination == NULL )
+	if( !isValidSquadTag( squad ) || destination == NULL )
 	{
 		m_reinforcementSquad = -1;
 		m_reinforcementDestination.zero();
@@ -2630,6 +2629,8 @@ Bool Object::clearDisabled( DisabledType type )
 		return FALSE;
 	}
 
+	const Bool aiWasHalted = isAIHaltedByDisable();
+
 	if (m_physics)
 		m_physics->wakeIfDormant();	// a dormant body reads the disabled bits (PhysicsBehavior::mayGoDormant)
 
@@ -2710,6 +2711,10 @@ Bool Object::clearDisabled( DisabledType type )
 	}
 
 	checkDisabledStatus();// in case we just edged
+
+	// the AI runs again from here; a load keeps the clock its save holds
+	if( aiWasHalted && !isAIHaltedByDisable() && !TheGameState->isInLoadGame() )
+		m_ai->spreadMoodCheckAfterDisable();
 
 	// if we're no longer disabled by anything, then call the edge function.
 	if (!isDisabled()) {
@@ -3444,6 +3449,8 @@ void Object::scoreTheKill( const Object *victim )
 
 	// a Direct Strike wave unit's kill, for the match's record
 	TheDirectStrikeStats->onKill( this, victim );
+	// a Deathmatch point (DeathmatchDirector.h); nothing off the mode
+	TheDeathmatchDirector->onKill( this, victim );
 
 	if (controller && !wave)
 	{
@@ -3545,7 +3552,9 @@ void Object::friend_bindToDrawable( Drawable *draw )
 				// the map's hour, or under the day and night cycle this object's lights at this frame
 				// (DayNight_update turns them later); a function of the match's settings, the ObjectID and
 				// the frame, since the logic reads bones from this state
-				const Bool night = DayNight_isOn() ? DayNight_objectLightsOn(this, TheGameLogic->getFrame()) : DayNight_mapNightCondition();
+				const Bool night = DayNight_isOn() ? DayNight_objectLightsOn(this, TheGameLogic->getFrame())
+					: (TheApocalypseDirector != NULL && TheApocalypseDirector->isActive()) ? TheApocalypseDirector->lightsOnFor(this, TheGameLogic->getFrame())
+					: DayNight_mapNightCondition();
 				set.set(MODELCONDITION_NIGHT, night ? 1 : 0);
 			}
 
@@ -4711,13 +4720,14 @@ static void xferModule( Xfer *xfer, BehaviorModule *module, const Object *obj )
 	* 17: the rank auras gone; versions 14 to 16 are read and thrown away
 	* 18: the hotkey squad a group panel reinforcement is walking to
 	* 19: the position and angle the partition last reacted to
+	* 20: no jammer count; versions 13 to 19 read it and throw it away
 	*/
 //-------------------------------------------------------------------------------------------------
 void Object::xfer( Xfer *xfer )
 {
 
 	// version
-	const XferVersion currentVersion = 19;
+	const XferVersion currentVersion = 20;
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -5191,8 +5201,12 @@ void Object::xfer( Xfer *xfer )
 		}
 	}
 
-	if( version >= 13 )
-		xfer->xferInt( &m_sightJammerCount );
+	// a save from when jammers cut sight: versions 13 to 19 carry the count, read and thrown away
+	if( version >= 13 && version <= 19 )
+	{
+		Int discardSightJammerCount;
+		xfer->xferInt( &discardSightJammerCount );
+	}
 
 	// a save from when the rank ladder lived: five aura kinds at 14, eleven at 15 and 16, the rally's
 	// end, and at 16 the ten gathered since the unit's last turn
@@ -5425,9 +5439,6 @@ void Object::onDie( DamageInfo *damageInfo )
 			if (die)
 				die->onDie(damageInfo);
 		}
-
-		// Turkiye's guns: a kill an eye saw starts a burst on the guns that reach it
-		MarkAndRainBehavior::onDeath( this );
 	}
 
 	// When objects die we remove from the radar as they're really not interesting anymore
@@ -5788,33 +5799,6 @@ void Object::removeThreat()
 }
 
 //-------------------------------------------------------------------------------------------------
-/** A jammed drone or spotter still sees what is under its feet, and nothing a battery could use. */
-//-------------------------------------------------------------------------------------------------
-static const Real JAMMED_SHROUD_CLEARING_RANGE = 30.0f;
-
-void Object::addSightJammer()
-{
-	++m_sightJammerCount;
-	if( m_sightJammerCount == 1 )
-		handleShroud();
-}
-
-//-------------------------------------------------------------------------------------------------
-void Object::removeSightJammer()
-{
-	DEBUG_ASSERTCRASH( m_sightJammerCount > 0, ("removeSightJammer on '%s' with no jammer on it", getTemplate()->getName().str()) );
-	--m_sightJammerCount;
-	if( m_sightJammerCount == 0 )
-		handleShroud();
-}
-
-//-------------------------------------------------------------------------------------------------
-Bool Object::isSpotter() const
-{
-	return getTemplate()->hasSpotterSight();
-}
-
-//-------------------------------------------------------------------------------------------------
 void Object::look()
 {
 	if( ! m_partitionLastLook->isInvalid() )
@@ -5847,16 +5831,13 @@ void Object::look()
 			// applied here and not in getShroudClearingRange, so the sight bonuses that multiply the
 			// stored range and later divide it back out never bake the weapon cap into it.  A dozer or
 			// a worker carries a mine-clearing weapon a few feet long, and capped by it the builder
-			// was blind: it keeps its template's sight.  So does a spotter, whose sight is its job and
-			// whose carbine is for show
+			// was blind: it keeps its template's sight.
 			Real shroudClearingRange = getShroudClearingRange();
-			if( !isKindOf( KINDOF_STRUCTURE ) && !isKindOf( KINDOF_DOZER ) && !isSpotter() )
+			if( !isKindOf( KINDOF_STRUCTURE ) && !isKindOf( KINDOF_DOZER ) )
 				shroudClearingRange = Object_armedShroudClearingRange( shroudClearingRange, getLargestWeaponRange() );
 			// night clears the fog less far (DayNightCycle.h); a reveal ability (INERT) opens its whole circle
 			if( !isKindOf( KINDOF_INERT ) )
 				shroudClearingRange *= DayNight_sightScaleFor( getID(), TheGameLogic->getFrame() );
-			if( isSightJammed() )
-				shroudClearingRange = min( shroudClearingRange, JAMMED_SHROUD_CLEARING_RANGE );
 
 			if( shroudClearingRange > 0.0f )
 			{

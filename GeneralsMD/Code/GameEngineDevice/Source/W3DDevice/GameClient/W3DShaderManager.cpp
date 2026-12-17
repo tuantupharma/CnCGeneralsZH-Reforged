@@ -335,6 +335,14 @@ static void setAtmosphere(const float horizon[3], const float tint[3], float sta
 	atmosphere.MapSize[0] = width; atmosphere.MapSize[1] = height; s_nativeEnvironment.Sky = sky;
 #endif
 }
+static void setAtmosphereEdge(float border, float reach)
+{
+#if defined(_WIN32)
+	DX11Post_Set_Atmosphere_Edge(border, reach);
+#else
+	s_nativeEnvironment.Atmosphere.MapSize[2] = border; s_nativeEnvironment.Atmosphere.MapSize[3] = reach;
+#endif
+}
 
 /** The median height of the playable cells, every second cell each way, in world units. */
 static Real protoHazeMiddle(WorldHeightMap *map)
@@ -587,9 +595,7 @@ static Bool pushAtmosphere(Bool weatherHaze)
 			TheTerrainRenderObject->getMinHeight(),
 			(map->getXExtent() - 1 - map->getBorderSizeInline() * 2) * MAP_XY_FACTOR,
 			(map->getYExtent() - 1 - map->getBorderSizeInline() * 2) * MAP_XY_FACTOR, sky->Peek_D3D_Base_Texture());
-#if defined(_WIN32)
-		DX11Post_Set_Atmosphere_Edge(map->getBorderSizeInline() * MAP_XY_FACTOR, TerrainSkirt::REACH);
-#endif
+		setAtmosphereEdge(map->getBorderSizeInline() * MAP_XY_FACTOR, TerrainSkirt::REACH);
 	}
 	else if (s_on)
 	{
@@ -799,6 +805,8 @@ void W3DShaderManager::pushProtoHaze(void)
 		map ? map->getXExtent() : 0, map ? map->getYExtent() : 0)) {
 		s_hazeLevelsMap = NULL; s_hazeLevelsData = NULL; s_hazeLevelsWidth = s_hazeLevelsHeight = 0;
 	}
+	// As on Windows, the skirt's own backdrop and fade (BaseHeightMap) stand down only while the atmosphere draws.
+	m_atmosphereDrawn = FALSE;
 	if (TheGlobalData == NULL || !map || !RenderPost::EnvironmentAvailable() || TheGlobalData->m_classicGraphics) {
 		RenderPost::SetEnvironment(s_nativeEnvironment); return;
 	}
@@ -810,7 +818,7 @@ void W3DShaderManager::pushProtoHaze(void)
 		TheGlobalData->m_mapLight, weatherActive, weatherVisible);
 	if (haze == NativePostEnvironmentPolicy::Weather) pushWeatherHaze();
 	else if (haze == NativePostEnvironmentPolicy::WarmLight) pushProtoHazeFrame();
-	pushAtmosphere(haze == NativePostEnvironmentPolicy::Weather);
+	m_atmosphereDrawn = pushAtmosphere(haze == NativePostEnvironmentPolicy::Weather);
 	// AO can need shroud even when neither atmosphere nor haze is enabled.
 	if (TheGlobalData->m_ambientOcclusion || haze != NativePostEnvironmentPolicy::None || s_nativeEnvironment.Atmosphere.Strength > 0)
 		pushShroudFrame();
@@ -818,11 +826,29 @@ void W3DShaderManager::pushProtoHaze(void)
 #endif
 }
 
-/** The SDL3 frame's post chain, opened with the same chain, glow, grade and HDR choices the
-	Direct3D 11 frame takes from the options.  Nothing on Windows. */
+#if defined(_WIN32)
+/** The Direct3D 11 chain's glow, grade, clarity and HDR choices from the options, pushed every frame
+	so a change on the options screen shows at once. */
+static void pushDirect3D11Post(void)
+{
+	const GlowTuning tuning = glowTuning();
+	DX11Post_Set_Bloom(tuning.threshold, tuning.intensity, tuning.additiveGain, tuning.blurPasses,
+		tuning.saturation);
+	const Bool reforged = TheGlobalData->m_lightingStyle == LIGHTING_STYLE_REFORGED;
+	DX11Post_Set_Grade(reforged ? 1.0f : 0.0f);
+	DX11Post_Set_Clarity(reforged ? REFORGED_CLARITY : 0.0f);
+	DX11Post_Set_Internal_Hdr(TheGlobalData->m_internalHdr != FALSE);
+}
+#endif
+
+/** The frame's post chain opened with the chain, glow, grade and HDR choices the options make: on
+	SDL3 the chain itself, on Direct3D 11 the choices alone, which the chain in place reads. */
 void W3DShaderManager::beginMainPostScene(void)
 {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+	if (TheGlobalData && Direct3D11_Is_Active())
+		pushDirect3D11Post();
+#else
 	if (!TheGlobalData) return;
 	const GlowTuning tuning = glowTuning();
 	RenderPost::Settings settings;
@@ -848,14 +874,7 @@ static Int fixedFunctionBloomIntensity(void)
 	if (Direct3D11_Is_Active())
 	{
 #if defined(_WIN32)
-		//Pushed every frame, so a change on the options screen shows at once.
-		const GlowTuning tuning = glowTuning();
-		DX11Post_Set_Bloom(tuning.threshold, tuning.intensity, tuning.additiveGain, tuning.blurPasses,
-			tuning.saturation);
-		const Bool reforged = TheGlobalData->m_lightingStyle == LIGHTING_STYLE_REFORGED;
-		DX11Post_Set_Grade(reforged ? 1.0f : 0.0f);
-		DX11Post_Set_Clarity(reforged ? REFORGED_CLARITY : 0.0f);
-		DX11Post_Set_Internal_Hdr(TheGlobalData->m_internalHdr != FALSE);
+		pushDirect3D11Post();
 #endif
 		return 0;
 	}

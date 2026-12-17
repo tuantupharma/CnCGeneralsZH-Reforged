@@ -62,6 +62,7 @@ CommandList *TheCommandList = NULL;
 GameMessage::GameMessage( GameMessage::Type type ) 
 { 
 	m_playerIndex = ThePlayerList->getLocalPlayer()->getPlayerIndex();
+	m_slot = -1;
 	m_type = type;
 	m_list = 0;
 }
@@ -702,13 +703,14 @@ AsciiString GameMessage::getCommandTypeAsAsciiString(GameMessage::Type t)
 	CHECK_IF(MSG_CLEAR_RALLY_POINT)
 	CHECK_IF(MSG_SET_STANCE)
 	CHECK_IF(MSG_VOTE_KICK)
+	CHECK_IF(MSG_MATCH_PAUSE)
 	CHECK_IF(MSG_SET_REPEAT_UNIT)
 	CHECK_IF(MSG_TRANSFER_MONEY)
 	CHECK_IF(MSG_TEAM_REQUEST)
 	CHECK_IF(MSG_DO_AUTO_GARRISON)
 	CHECK_IF(MSG_DO_AUTO_REPAIR)
 	CHECK_IF(MSG_QUEUE_UNIT_FOR_GROUP)
-	CHECK_IF(MSG_DO_AIRLIFT_ORDER)
+	CHECK_IF(MSG_RETIRED_AIRLIFT_ORDER)
 	CHECK_IF(MSG_DIRECTSTRIKE_ORDER)
 	CHECK_IF(MSG_DO_GUARD_OBJECT)
 	CHECK_IF(MSG_DO_STOP)

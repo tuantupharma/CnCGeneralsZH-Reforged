@@ -41,6 +41,7 @@
 #include "GameClient/Display.h"
 #include "GameClient/DisplayString.h"
 #include "GameClient/DisplayStringManager.h"
+#include "GameClient/TouchBox.h"
 #include "GameClient/UIStyle.h"
 #include "GameClient/WindowLayout.h"
 #include "GameClient/Gadget.h"
@@ -69,6 +70,8 @@
 #include "GameNetwork/GameSpy/GSConfig.h"
 #include "GameNetwork/Online/OnlineQueues.h"
 #include "GameNetwork/GUIUtil.h"
+#include "GameNetwork/LANAPI.h"
+#include "GameNetwork/LANAPICallbacks.h"	// TheLAN, for a LAN seat's platform
 
 #include "Common/STLTypedefs.h"
 
@@ -226,6 +229,8 @@ static UnicodeString roomMapName( const AsciiString &map )
 		mapName = ModeNameWithVersion("GUI:ApocalypseLower", "GUI:ApocalypseVersion");
 	else if (IsAodMap(map))
 		mapName = ModeNameWithVersion("GUI:RandomMapAod", "GUI:AodVersion");
+	else if (IsKothMap(map))
+		mapName = ModeNameWithVersion("GUI:RandomMapKoth", "GUI:KothVersion");
 	else if (md)
 		mapName = md->m_displayName;
 	else
@@ -389,12 +394,11 @@ void LobbyDrawWords( Int slot, const UnicodeString &text, Int px1080, Bool bold,
 }
 
 /// words cut to a width with an ellipsis (a name never shortens otherwise), at a board point
-static void drawFitted( Int slot, const UnicodeString &text, Int px1080, Bool bold, Int x, Int middle, Int widest, Color color )
+static void drawFitted( Int slot, const UnicodeString &text, GameFont *font, Int x, Int middle, Int widest, Color color )
 {
 	if (text.isEmpty())
 		return;
-	GameFont *font = UIStyle::menuFont( px1080, bold );
-	slot = ( slot % LOBBY_TEXTS + LOBBY_TEXTS ) % LOBBY_TEXTS;
+	slot =( slot % LOBBY_TEXTS + LOBBY_TEXTS ) % LOBBY_TEXTS;
 	DisplayString *s = s_lobbyText[ slot ];
 	// measuring the cut is the dear part: done again only when the words, the width or the face change
 	if (s == NULL || s->getFont() != font || s_lobbyWidest[ slot ] != widest || s_lobbySource[ slot ].compare( text ) != 0)
@@ -406,6 +410,13 @@ static void drawFitted( Int slot, const UnicodeString &text, Int px1080, Bool bo
 	Int w, h;
 	s->getSize( &w, &h );
 	s->draw( x, middle - h / 2, color, UIStyle::withAlpha( GameMakeColor( 0, 0, 0, 255 ), 160 ) );
+}
+
+static void drawFitted( Int slot, const UnicodeString &text, Int px1080, Bool bold, Int x, Int middle, Int widest, Color color )
+{
+	if (text.isEmpty())
+		return;
+	drawFitted( slot, text, UIStyle::menuFont( px1080, bold ), x, middle, widest, color );
 }
 
 void LobbyFreeText( void )
@@ -477,6 +488,14 @@ static void drawSelection( GameWindow *list, Int left, Int top, Int right, Int b
 void LobbyDrawRows( GameWindow *list, LobbyRowDraw draw, Int litRow )
 {
 	ListboxData *data = list ? (ListboxData *)list->winGetUserData() : NULL;
+	/* touch: the thin bar is a mark of where the rows stand, so a list with nothing to scroll (no games, one
+		 player) draws none; drawn before the slider, its child, so it goes the same frame */
+	if (TouchUI_enabled() && data && data->slider)
+	{
+		const Bool idle = data->totalHeight <= data->displayHeight - TOTAL_OUTLINE_HEIGHT;
+		if ((data->slider->winIsHidden() != FALSE) != idle)
+			data->slider->winHide( idle );
+	}
 	if (!data || !data->listData || !draw)
 		return;
 	Int x, y, width, height;
@@ -656,8 +675,8 @@ namespace
 	{
 		{ 60, 86 }, { 94, 440 }, { 452, 620 }, { 632, 850 }, { 862, 1012 }, { 1024, 1136 }, { 1160, 1286 }
 	};
-	Int bx( Int x1080 ) { return UIStyle::boardX( (Real)x1080 ); }
-	Int by( Int y1080 ) { return UIStyle::boardY( (Real)y1080 ); }
+	Int bx( Int x1080 ) { return LobbyBoardX( (Real)x1080 ); }
+	Int by( Int y1080 ) { return LobbyBoardY( (Real)y1080 ); }
 	/// the board x of a screen x, for a click
 	Int boardOfX( Int x )
 	{
@@ -735,6 +754,8 @@ Int LobbyMapMode( const AsciiString &map )
 		return HOST_MODE_APOCALYPSE;
 	if (IsAodMap( map ))
 		return HOST_MODE_AOD;
+	if (IsKothMap( map ))
+		return HOST_MODE_KOTH;
 	return HOST_MODE_CLASSIC;
 }
 
@@ -746,6 +767,14 @@ UnicodeString LobbyModeName( Int mode )
 		return ModeNameWithVersion( "GUI:ApocalypseLower", "GUI:ApocalypseVersion" );
 	if (mode == HOST_MODE_AOD)
 		return ModeNameWithVersion( "GUI:RandomMapAod", "GUI:AodVersion" );
+	if (mode == HOST_MODE_KOTH)
+		return ModeNameWithVersion( "GUI:RandomMapKoth", "GUI:KothVersion" );
+	if (mode == HOST_MODE_COOP)
+		return TheGameText->fetch( "GUI:LobbyModeCoop" );
+	if (mode == HOST_MODE_ONE_FLAG)
+		return TheGameText->fetch( "GUI:Captain" );
+	if (mode == HOST_MODE_NOMAD)
+		return TheGameText->fetch( "GUI:SmallMap" );
 	return TheGameText->fetch( "GUI:LobbyModeClassic" );
 }
 
@@ -917,14 +946,14 @@ void LobbyDrawPicked( const LobbyPicked &game, Int left, Int top, Int right, Int
 	Int wordsLeft, nameY, seatsTop;
 	if (lan)
 	{
-		drawPicture( game, UIStyle::boardRect( left + 6, top + 38, right - 6, top + 302 ) );
+		drawPicture( game, LobbyBoardRect( left + 6, top + 38, right - 6, top + 302 ) );
 		wordsLeft = left;
 		nameY = top + 327;
 		seatsTop = top + 404;
 	}
 	else
 	{
-		drawPicture( game, UIStyle::boardRect( left, top + 38, left + 220, top + 151 ) );
+		drawPicture( game, LobbyBoardRect( left, top + 38, left + 220, top + 151 ) );
 		wordsLeft = left + 236;
 		nameY = top + 54;
 		seatsTop = top + 162;
@@ -953,7 +982,7 @@ void LobbyDrawPicked( const LobbyPicked &game, Int left, Int top, Int right, Int
 	{
 		const LobbySeat &seat = game.seat[ i ];
 		const Int top1080 = seatsTop + i * pitch;
-		const IRegion2D r = UIStyle::boardRect( left, top1080, right, top1080 + pitch );
+		const IRegion2D r = LobbyBoardRect( left, top1080, right, top1080 + pitch );
 		const Int middle = ( r.lo.y + r.hi.y ) / 2;
 		if (i % 2)
 			TheDisplay->drawFillRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, GameMakeColor( 255, 255, 255, 7 ) );
@@ -965,7 +994,9 @@ void LobbyDrawPicked( const LobbyPicked &game, Int left, Int top, Int right, Int
 			const Int side = UIStyle::px( 22.0f );
 			UIStyle::coverImage( seat.portrait, bx( left + 14 ), middle - side / 2, side, side );
 		}
-		drawFitted( slot++, seat.name, UIStyle::MENU_TEXT_BODY, FALSE, bx( left + 52 ), middle, bx( left + 250 ) - bx( left + 52 ),
+		// the platform's mark before the name, as tall as its letters; the name gives way to it
+		const Int mark = UIStyle::drawPlatform( seat.platform, bx( left + 52 ), middle, UIStyle::px( 18.0f ), UIStyle::INK );
+		drawFitted( slot++, seat.name, UIStyle::MENU_TEXT_BODY, FALSE, bx( left + 52 ) + mark, middle, bx( left + 250 ) - bx( left + 52 ) - mark,
 			seat.known ? UIStyle::readable( seat.color ) : UIStyle::INK );
 		drawFitted( slot++, seat.army, UIStyle::MENU_TEXT_HINT, FALSE, bx( left + 258 ), middle, bx( right - 70 ) - bx( left + 258 ),
 			UIStyle::MUTED );
@@ -991,9 +1022,84 @@ void LobbyDrawPicked( const LobbyPicked &game, Int left, Int top, Int right, Int
 
 void LobbyPlaceOnBoard( GameWindow *window, Int left, Int top, Int right, Int bottom )
 {
+	LobbyPlaceOnScreen( window, LobbyBoardRect( left, top, right, bottom ) );
+}
+
+//-------------------------------------------------------------------------------------------------
+// touch: a lobby page's board spread over the safe area
+//-------------------------------------------------------------------------------------------------
+static Bool s_boardSpread = FALSE;
+
+void LobbySpreadBoard( Bool on )
+{
+	s_boardSpread = on;
+}
+
+Bool LobbyBoardSpread( void )
+{
+	return s_boardSpread && TouchUI_enabled();
+}
+
+Int LobbyBoardX( Real x1080 )
+{
+	if (!LobbyBoardSpread())
+		return UIStyle::boardX( x1080 );
+	const IRegion2D s = TouchBox::safe();
+	return LobbySpreadOn( x1080, UIStyle::MENU_PANEL_LEFT, UIStyle::MENU_PANEL_RIGHT, s.lo.x, s.hi.x );
+}
+
+Int LobbyBoardY( Real y1080 )
+{
+	if (!LobbyBoardSpread())
+		return UIStyle::boardY( y1080 );
+	const IRegion2D s = TouchBox::safe();
+	return LobbySpreadOn( y1080, UIStyle::MENU_PANEL_TOP, UIStyle::MENU_PANEL_BOTTOM, s.lo.y, s.hi.y );
+}
+
+IRegion2D LobbyBoardRect( Int left, Int top, Int right, Int bottom )
+{
+	if (!LobbyBoardSpread())
+		return UIStyle::boardRect( left, top, right, bottom );
+	return MenuBox::region( LobbyBoardX( (Real)left ), LobbyBoardY( (Real)top ), LobbyBoardX( (Real)right ), LobbyBoardY( (Real)bottom ) );
+}
+
+/// a window from where the loader fitted it on the board to the spread, then, under a plain window, its children
+/// (a gadget's own parts follow its size); oldX, oldY its parent's screen corner before the move
+static void spreadWindow( GameWindow *window, Int oldX, Int oldY, const UIStyle::BoardFit &fit )
+{
+	Int x, y, width, height;
+	window->winGetPosition( &x, &y );
+	window->winGetSize( &width, &height );
+	x += oldX;
+	y += oldY;
+	const Real scale = fit.scale > 0.0f ? fit.scale : 1.0f;
+	LobbyPlaceOnScreen( window, MenuBox::region( LobbyBoardX( ( x - fit.x ) / scale ), LobbyBoardY( ( y - fit.y ) / scale ),
+		LobbyBoardX( ( x + width - fit.x ) / scale ), LobbyBoardY( ( y + height - fit.y ) / scale ) ) );
+	if (!BitTest( window->winGetStyle(), GWS_USER_WINDOW ))
+		return;
+	for (GameWindow *child = window->winGetChild(); child; child = child->winGetNext())
+		spreadWindow( child, x, y, fit );
+}
+
+void LobbySpreadWindows( GameWindow *panel )
+{
+	if (panel == NULL || !LobbyBoardSpread())
+		return;
+	const IRegion2D now = MenuBox::windowRect( panel );
+	const IRegion2D spread = LobbyBoardRect( UIStyle::MENU_PANEL_LEFT, UIStyle::MENU_PANEL_TOP, UIStyle::MENU_PANEL_RIGHT,
+		UIStyle::MENU_PANEL_BOTTOM );
+	if (now.lo.x == spread.lo.x && now.lo.y == spread.lo.y && now.hi.x == spread.hi.x && now.hi.y == spread.hi.y)
+		return;
+	Int x = 0, y = 0;
+	if (GameWindow *above = panel->winGetParent())
+		above->winGetScreenPosition( &x, &y );
+	spreadWindow( panel, x, y, UIStyle::boardFit( TheDisplay->getWidth(), TheDisplay->getHeight() ) );
+}
+
+void LobbyPlaceOnScreen( GameWindow *window, const IRegion2D &r )
+{
 	if (window == NULL)
 		return;
-	const IRegion2D r = UIStyle::boardRect( left, top, right, bottom );
 	Int x = 0, y = 0;
 	if (GameWindow *above = window->winGetParent())
 		above->winGetScreenPosition( &x, &y );
@@ -1024,6 +1130,21 @@ void LobbyPlaceOnBoard( GameWindow *window, Int left, Int top, Int right, Int bo
 
 void LobbyDrawBoxHead( const IRegion2D &box, const UnicodeString &title, const UnicodeString &question, const UnicodeString &hint )
 {
+	if (TouchUI_enabled())
+	{
+		// touch: TouchBox's shell (24 dp title in its 64 dp head, the lit rule under it, the foot rule over
+		// its 96 dp key band); the question at 16 dp after the title, cut to the box; the hint in the foot
+		DisplayString *words = lobbyWords( LOBBY_TEXT_BOX, UIStyle::capitals( title ), TouchUI_font( TOUCH_TEXT_TITLE_DP, TRUE ) );
+		TouchBox::shell( box, words, FALSE, TRUE );
+		Int w, h;
+		words->getSize( &w, &h );
+		const Int x = box.lo.x + TouchBox::pad() + w + TouchBox::dp( 16.0f );
+		drawFitted( LOBBY_TEXT_BOX + 1, question, TouchBox::body(), x, box.lo.y + TouchBox::head() / 2,
+			box.hi.x - TouchBox::pad() - x, UIStyle::INK );
+		drawFitted( LOBBY_TEXT_BOX + 2, hint, TouchBox::body(), box.lo.x + TouchBox::pad(), box.hi.y - TouchBox::foot() / 2,
+			box.hi.x - box.lo.x - 2 * TouchBox::pad(), UIStyle::MUTED );
+		return;
+	}
 	DisplayString *words = lobbyWords( LOBBY_TEXT_BOX, UIStyle::capitals( title ), UIStyle::menuFont( UIStyle::MENU_TEXT_BOX_TITLE, TRUE ) );
 	UIStyle::boxShell( box, words, FALSE );
 	Int w, h;
@@ -1033,6 +1154,45 @@ void LobbyDrawBoxHead( const IRegion2D &box, const UnicodeString &title, const U
 	UIStyle::boxFootRule( box );
 	LobbyDrawWords( LOBBY_TEXT_BOX + 2, hint, UIStyle::MENU_TEXT_HINT, FALSE, box.lo.x + UIStyle::px( UIStyle::BOX_PAD ),
 		box.hi.y - UIStyle::px( 44.0f ), UIStyle::MUTED );
+}
+
+void LobbyDrawSheet( const TouchBox::Sheet &s, const UnicodeString &title, const UnicodeString &question, Bool backDown )
+{
+	// the title is fitted again only when its words or the bar's room change
+	GameFont *font = TouchUI_font( TOUCH_TEXT_TITLE_DP, TRUE );
+	const UnicodeString caps = UIStyle::capitals( title );
+	const Int widest = s.title.hi.x - s.title.lo.x;
+	if (s_lobbyText[ LOBBY_TEXT_BOX ] == NULL || s_lobbyWidest[ LOBBY_TEXT_BOX ] != widest
+		|| s_lobbySource[ LOBBY_TEXT_BOX ].compare( caps ) != 0)
+	{
+		lobbyWords( LOBBY_TEXT_BOX, UIStyle::fitText( caps, font, widest ), font );
+		s_lobbySource[ LOBBY_TEXT_BOX ] = caps;
+		s_lobbyWidest[ LOBBY_TEXT_BOX ] = widest;
+	}
+	TouchBox::drawSheet( s, s_lobbyText[ LOBBY_TEXT_BOX ], backDown ? UIStyle::KEY_PRESSED : UIStyle::KEY_NORMAL, FALSE );
+	drawFitted( LOBBY_TEXT_BOX + 1, question, TouchBox::body(), s.body.lo.x, s.body.lo.y + TouchBox::line() / 2,
+		s.body.hi.x - s.body.lo.x, UIStyle::MUTED );
+}
+
+Bool LobbySheetBack( const TouchBox::Sheet &s, UnsignedInt msg, UnsignedIntPtr mData1, Bool &down )
+{
+	const Bool on = TouchBox::holds( s.back, (Int)LOLONGTOSHORT( mData1 ), (Int)HILONGTOSHORT( mData1 ) );
+	if (msg == GWM_LEFT_DOWN)
+		down = on;
+	else if (msg == GWM_LEFT_UP)
+	{
+		const Bool pressed = down && on;
+		down = FALSE;
+		return pressed;
+	}
+	return FALSE;
+}
+
+IRegion2D LobbySheetRow( const TouchBox::Sheet &s, Real topDp, Real heightDp, Real widestDp )
+{
+	const Int top = s.body.lo.y + TouchBox::dp( topDp );
+	const Int right = min( s.body.hi.x, s.body.lo.x + TouchBox::dp( widestDp ) );
+	return MenuBox::region( s.body.lo.x, top, right, top + TouchBox::dp( heightDp ) );
 }
 
 void LobbyDrawBoxLabel( const UnicodeString &words, Int x, Int middle )
@@ -1288,6 +1448,17 @@ static void drawChatBadges( GameWindow *list, WinInstanceData *instData )
 		UIStyle::drawBadges( line.nick, line.icons, line.top + font->height / 2, size );
 	}
 	TheDisplay->enableClipping( FALSE );
+}
+
+char LobbySlotPlatform( const GameSlot *slot )
+{
+	if (slot == NULL || !slot->isHuman())
+		return 0;
+	if (TheLAN != NULL)
+		return TheLAN->getPlatform( slot->getIP() );
+	AsciiString nick;
+	nick.translate( slot->getName() );
+	return OnlinePlatformOf( nick );
 }
 
 void LobbyChatBadges( GameWindow *list )

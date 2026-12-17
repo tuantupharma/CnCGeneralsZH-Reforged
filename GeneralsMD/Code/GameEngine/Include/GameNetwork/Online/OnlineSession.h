@@ -121,6 +121,7 @@ struct OnlineCard
 	double aiRating;				///< the Bot ELO, aiElo or an older server's aiRating mapped onto Elo
 	long long aiGames, aiWins;
 	std::string badges;		///< the site's badges as the server words them ("s3 h t"), empty for none
+	std::string platform;	///< his client's platform letter as the server relays it ("plat", NetPlatform.h), empty for none
 	UnsignedInt serial;		///< the session's cardSerial when this card last changed
 
 	OnlineCard() : ping( -1 ), games( -1 ), wins( -1 ), losses( -1 ), rank( 0 ), rating( 0 ),
@@ -157,11 +158,14 @@ struct OnlineFriendRow
 {
 	long long id;
 	std::string nick, status, dir, presence;
+	std::string plat;		///< a signed-in friend's platform letter (NetPlatform.h), empty offline or from an older server
+	std::string badges;	///< a signed-in friend's site badges ("a s3"), as on a card
+	Bool hasBadges;			///< the row said badges (a newer server, a friend signed in holding any); FALSE says nothing
 	long long game;
 	std::string name;
 	Bool joinable, locked;
 
-	OnlineFriendRow() : id( 0 ), game( 0 ), joinable( FALSE ), locked( FALSE ) {}
+	OnlineFriendRow() : id( 0 ), hasBadges( FALSE ), game( 0 ), joinable( FALSE ), locked( FALSE ) {}
 };
 
 /* invite{from,nick,game,name,mode,map}, kept until invite.gone, an answer or ONLINE_INVITE_MS. */
@@ -335,6 +339,7 @@ struct OnlineSession
 	Bool teamOn;						///< welcome.teamai
 	Bool partyNickOn;				///< welcome.partyNick: a party invite may name anyone by nick
 	Bool aodModeOn;					///< welcome.aod: the server lists a room's mode as "aod"; an older one refuses it, so it hears "classic"
+	Bool kothModeOn;				///< welcome.koth: the server takes "koth" and "deathmatch" rooms; without it the Host box has no such cards
 	long long partyLeader;	///< 0 out of a party
 	std::vector< std::pair<long long, std::string> > party;	///< id and nick, the leader first
 	UnsignedInt partySerial;
@@ -344,6 +349,13 @@ struct OnlineSession
 	Int teamQueueSize;			///< ai.team.queued's size, 0 out of the queue
 	std::string teamMatch;	///< the team match the last team ai.ready started, until its report goes (OnlineIsTeamAIMatch)
 	Bool partyScriptInvited, partyScriptStarted;	///< -onlineparty's steps, once each
+
+	// co-op missions (COOP-MISSIONS.md), only once the welcome said coop:1: how far the account has come per track
+	Bool coopOn;						///< welcome.coop
+	std::map<std::string, Int> missionsDone;	///< track -> missions won in order, as missions{} and mission{} said
+	UnsignedInt missionsSerial;	///< moves on with every answer
+	std::map<std::string, Int> missionsStored;	///< track -> what the server said it stored, without our own report's guess
+	Bool missionLive;				///< a mission the hub started alone is on: its win goes up as mission.done
 
 	OnlinePeerQueue *peer;
 	OnlineBuddyQueue *buddy;
@@ -362,6 +374,7 @@ struct OnlineSession
 	void gameListEntry( const OnlineMessage &m );
 	void resolveHostLeft();
 	void noteCard( const OnlineMessage &m );			///< a line's rating, tier, games and ping under its nick
+	void noteBadges( const std::string &nick, const std::string &badges );	///< a line's badges alone onto nick's card
 	void matched( const OnlineMessage &m );			///< qm.matched as QM_MATCHED
 	void noteSkins( const OnlineMessage &m );		///< auth.ok's or skins.ok's owned[] and skins[]
 	void noteMaintenance( const OnlineMessage &m );	///< a request refused for maintenance, with its until

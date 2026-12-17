@@ -191,10 +191,10 @@ enum { SUN_SHAFTS_LEVEL_COUNT = 3 };
 enum { HEALTH_BAR_COLORS_COUNT = 2 };
 
 // The in-game interface's layout ("HudLayout", GlobalData m_hudLayout): 0 Classic, today's bar along the
-// bottom, the default; 1 the Red Alert style sidebar down the right with a command strip along the
-// bottom (docs/plans/HUD-SIDEBAR-LAYOUT.md).  HudLayoutForScreen (GameClient/Display.h) places it.
-// Strings: GUI:HudLayout, GUI:HudLayout0, GUI:HudLayout1, TOOLTIP:HudLayout; the sidebar's own
-// GUI:SidebarTab0..3 (Bina, Yükseltmeler ve güçler, Piyade, Araç), GUI:SidebarAll, later GUI:SidebarSell, GUI:SidebarRepair.
+// bottom, the default.  1 was the Red Alert style sidebar, removed on 2026-12-12; a stored 1 reads as 0
+// (OptionsCatalog.cpp, clampOptionValue) and the number stays free so 2 and 3 keep their meaning.
+// HudLayoutForScreen (GameClient/Display.h) places it.  Strings: GUI:HudLayout, GUI:HudLayout0,
+// TOOLTIP:HudLayout.
 // The owner's two looks of the bottom bar (2026-11-20, TODO "HUD Design and Features" 5): 0, the code's
 // HUD_LAYOUT_CLASSIC since it is the Classic bar's geometry, is shown as "Reforged", the bar with
 // everything the fork added; 2 HUD_LAYOUT_RETAIL, shown as "Classic", stands on the same rectangles, so
@@ -209,16 +209,24 @@ enum { HEALTH_BAR_COLORS_COUNT = 2 };
 // as 0 first, then ControlBar::layoutKeyGrid moves the left half.  The plain layout held 3 only on
 // 2026-11-20 between v4.2.0 and v4.3.0, never in a release, so a dev machine that picked it that
 // afternoon is the only one that opens on Key Grid.  GUI:HudLayout3.
-enum { HUD_LAYOUT_CLASSIC, HUD_LAYOUT_SIDEBAR, HUD_LAYOUT_RETAIL, HUD_LAYOUT_GRID, HUD_LAYOUT_COUNT };
-/// the bottom bar's Buildings, Ground and Aircraft tabs and their painted socket: Reforged's alone (the sidebar has its own)
+enum { HUD_LAYOUT_CLASSIC = 0, HUD_LAYOUT_REMOVED_SIDEBAR = 1, HUD_LAYOUT_RETAIL = 2, HUD_LAYOUT_GRID = 3, HUD_LAYOUT_COUNT = 4 };
+/// the bottom bar's Buildings, Ground and Aircraft tabs and their painted socket: Reforged's alone
 inline Bool hudLayoutHasCommandTabs( Int layout ) { return layout != HUD_LAYOUT_RETAIL && layout != HUD_LAYOUT_GRID; }
 
-// How wide the in-game interface may spread ("HudWidth", GlobalData m_hudWidth), for either layout: 0 the
+// How wide the in-game interface may spread ("HudWidth", GlobalData m_hudWidth), for every layout: 0 the
 // whole screen, the default; 1 a centred 21:9 area, 2 a centred 16:9 one, so a player on a wider screen
-// keeps the bar and the sidebar in front of him while the world still fills the screen.  21:9 is 43:18,
+// keeps the bar in front of him while the world still fills the screen.  21:9 is 43:18,
 // a 3440x1440 panel's own shape, so no 21:9 screen loses a column to it.  HudAreaForScreen (Display.h).
 // Strings: GUI:HudWidth, GUI:HudWidth0..2, TOOLTIP:HudWidth.
 enum { HUD_WIDTH_FULL, HUD_WIDTH_21_9, HUD_WIDTH_16_9, HUD_WIDTH_COUNT };
+
+// The phone's match controls ("TouchLayout", GlobalData m_touchLayout; kanban 1147, the owner's of
+// 2026-12-11): 0 Android, the twin-thumb touch HUD (TouchControls.h), the default; 1 PC, the desktop's
+// Reforged bar (HUD_LAYOUT_CLASSIC, held by forcePhoneOptions) with a finger as the mouse: a tap is a left
+// click, a long press a right click, two fingers on the map pan and pinch.  The menus stay the phone's
+// either way.  Asked once on a phone's first main menu while Options.ini has no line for it; shown on
+// the Interface page under touch only.  Strings: GUI:TouchLayout, GUI:TouchLayout0..1, OPTIONTIP:TouchLayout.
+enum { TOUCH_LAYOUT_ANDROID, TOUCH_LAYOUT_PC, TOUCH_LAYOUT_COUNT };
 
 // The income beside the money on the command bar ("IncomeReadout", GlobalData m_incomeReadout): 0 none,
 // the default, 1 "+40/s", 2 "+2400/min", over the last half minute (IncomeReadings, ScoreScreenLayout.h).
@@ -226,33 +234,36 @@ enum { HUD_WIDTH_FULL, HUD_WIDTH_21_9, HUD_WIDTH_16_9, HUD_WIDTH_COUNT };
 // Strings: GUI:IncomeReadout, GUI:IncomeReadout0..2, GUI:IncomeReadoutSecond, GUI:IncomeReadoutMinute.
 enum { INCOME_READOUT_OFF, INCOME_READOUT_PER_SECOND, INCOME_READOUT_PER_MINUTE, INCOME_READOUT_COUNT };
 
-// The keyboard scheme (GlobalData m_hotkeyScheme): 0 Classic, today's keys, the default; 1 Red Alert,
-// Red Alert 2's defaults fitted to this game, kept in its own HotkeysRedAlert.ini
-// (docs/plans/HOTKEY-SCHEME-RA.md).  The table is GameClient/HotkeyScheme.h.  It has no Options.ini key
-// or control of its own: the layout picks it, the Red Alert style sidebar the Red Alert keys and Classic
-// the Classic ones.  HudLayout's catalog setter keeps the field on it, and the Hotkeys page follows the
-// HudLayout combo through it.  2 Key Grid, the Key Grid layout's with its Grid Keys box ticked
-// ("GridKeys", GlobalData m_gridKeys): the eighteen places on their letters bare and the commands Classic
-// had on them moved to U J M I, kept in HotkeysGrid.ini.  Key Grid with the box clear plays Classic's keys.
-// Both setters, HudLayout's and GridKeys', put the pair's scheme in force.
-enum { HOTKEY_SCHEME_CLASSIC, HOTKEY_SCHEME_RED_ALERT, HOTKEY_SCHEME_GRID, HOTKEY_SCHEME_COUNT };
+// The power targeting markers under the Reforged look ("TargetMarkers", GlobalData m_classicTargetMarkers):
+// 0 the fork's ground markers, the default, 1 EA's circles with the marker sheet never loaded.
+// Strings: GUI:TargetMarkers, GUI:TargetMarkers0..1.
+enum { TARGET_MARKERS_REFORGED, TARGET_MARKERS_CLASSIC, TARGET_MARKERS_COUNT };
+
+// The keyboard scheme (GlobalData m_hotkeyScheme): 0 Classic, today's keys, the default.  The table is
+// GameClient/HotkeyScheme.h.  It has no Options.ini key or control of its own: the layout picks it, and
+// the Hotkeys page follows the HudLayout combo through it.  1 Key Grid, the Key Grid layout's with its
+// Grid Keys box ticked ("GridKeys", GlobalData m_gridKeys): the eighteen places on their letters bare and
+// the commands Classic had on them moved to U J M I, kept in HotkeysGrid.ini.  Key Grid with the box
+// clear plays Classic's keys.  Both setters, HudLayout's and GridKeys', put the pair's scheme in force.
+enum { HOTKEY_SCHEME_CLASSIC, HOTKEY_SCHEME_GRID, HOTKEY_SCHEME_COUNT };
 inline Int hotkeySchemeFor( Int layout, Bool gridKeys )
 {
-	if( layout == HUD_LAYOUT_SIDEBAR )
-		return HOTKEY_SCHEME_RED_ALERT;
 	return layout == HUD_LAYOUT_GRID && gridKeys ? HOTKEY_SCHEME_GRID : HOTKEY_SCHEME_CLASSIC;
 }
 
 // The picture cap: off, 240, 180, 165, 144, 120 or 60 pictures a second, in that order in the combo
 // box.  Options.ini stores the level, and a level never moves: 180 and 165 came later as levels 5 and 6.
-enum { FRAME_RATE_LIMIT_COUNT = 7 };
+// 30 is level 7, the phone's alone (docs/plans/ANDROID-TOUCH-MENUS.md): the desktop box lists the first
+// seven levels and the phone's box 60 and 30 only.  Off the phone clampOptionValue reads a stored 7 as 60,
+// the desktop box's last row, so a file a phone wrote opens on a row there and caps at 60.
+enum { FRAME_RATE_LIMIT_60 = 4, FRAME_RATE_LIMIT_30 = 7, FRAME_RATE_LIMIT_COUNT = 8 };
 
 /** Pictures a second for a stored FrameRateLimit level.  0 is no cap. */
 extern Int frameRateLimitForLevel( Int level );
 
 /** A catalog combo box's entry for a stored value and back: value minus lo, except FrameRateLimit,
-	 whose box lists the rates fastest first while its levels keep the order they were added in, and
-	 Smoke, whose box lists Off first. */
+	 whose box lists the rates fastest first while its levels keep the order they were added in,
+	 Smoke, whose box lists Off first, and HudLayout, whose box skips the removed 1. */
 extern Int optionEntryForValue( const OptionDef& def, Int value );
 extern Int optionValueForEntry( const OptionDef& def, Int entry );
 
@@ -317,6 +328,11 @@ struct OptionsFlowMetrics
 	Int top, bottom;					///< the body
 	Int groupGap;
 	Int faderMin;
+	Bool headWithRow;					///< the phone's: a head whose first row is past the foot goes with it
+	/// the phone's: on a page that scrolls, what is drawn stands from the body's top to its foot, the room
+	/// the next item did not fit in shared out between the drawn items, so no void sits above the foot
+	Bool spreadDrawn;
+	OptionsFlowMetrics() : top( 0 ), bottom( 0 ), groupGap( 0 ), faderMin( 0 ), headWithRow( FALSE ), spreadDrawn( FALSE ) {}
 };
 
 struct OptionsFlowResult
@@ -327,6 +343,29 @@ struct OptionsFlowResult
 };
 
 extern OptionsFlowResult optionsFlow( OptionsFlowItem *items, Int count, const OptionsFlowMetrics &m, Int scroll );
+
+//-----------------------------------------------------------------------------
+// The phone's options screen (OptionsMenuClassicTouch.wnd, authored on the 1920 board) across a screen
+// wider than that board: what stands left of the stretch keeps to the screen's left inset, what stands
+// right of it to the right one, as on a 1920 wide screen with its 36 dp (84 px) insets, and the rows and
+// the pane between stretch, so a wide phone shows no empty strip inside the panel.  The board's x to the
+// screen's at this board scale; pure, for the test.
+//-----------------------------------------------------------------------------
+enum
+{
+	OPTIONS_TOUCH_EDGE_LEFT = 84,				///< a 1920 wide screen's left inset on the board
+	OPTIONS_TOUCH_EDGE_RIGHT = 1836,			///< and its right one
+	OPTIONS_TOUCH_STRETCH_LEFT = 412,			///< the rail's right and its air
+	OPTIONS_TOUCH_STRETCH_RIGHT = 1808,		///< the pane's right
+};
+
+extern Int optionsTouchX( Int boardX, Real scale, Int screenWidth, Int insetLeft, Int insetRight );
+
+/** Words in a line, each [lefts[i], rights[i]) where it wants to stand (centred on its notch), in order:
+	* moved apart only as far as needed to keep air between neighbours and every one inside [lo, hi].
+	* FALSE, with nothing moved, when they cannot all stand side by side there.  Pure, for the test; the
+	* phone's quality track lays its LOW MEDIUM HIGH ULTRA with it. */
+extern Bool optionsSpreadSpans( Int *lefts, Int *rights, Int count, Int lo, Int hi, Int air );
 
 /** Options.ini -> TheWritableGlobalData, for every row.  A key that is absent leaves the field at
 	* whatever GlobalData's constructor put there, which is off for everything the fork added: a detail
@@ -344,5 +383,45 @@ extern void logOptionCatalog( void );
 	* player changed instead, so a value the command line or ClassicGraphics put in GlobalData for one
 	* run does not end up on disk. */
 extern void saveOptionsToPreferences( UserPreferences& pref );
+
+//-----------------------------------------------------------------------------
+// The phone (TheGlobalData->m_touchControls, docs/plans/ANDROID-TOUCH-MENUS.md, "Phone options").  A
+// phone never draws the heavy looks and has no use for the desktop's screen, mouse and HUD rows: the
+// options screen hides them, Accept leaves their lines in Options.ini alone, and forcePhoneOptions holds
+// them off in memory after Options.ini, after every detail preset and after the command line, so a
+// copied Options.ini or a switch cannot turn one on.  Nothing here reaches GameLogic: trees, the static
+// detail level and the shadow volumes, which decide a campaign map's props, are left as they are.
+enum
+{
+	PHONE_MAX_SHADOW_QUALITY = 1,						///< Medium, the 2048 map; High and Ray Traced are a desktop's
+	PHONE_MAX_ANISOTROPY = 4,								///< anisotropic filtering at 4x at most
+	PHONE_TEXTURE_FILTERING_ENTRY_COUNT = 3,	///< the filtering list stops at Anisotropic 4x
+	PHONE_MAX_PARTICLE_COUNT = 1500,				///< the particle slider's ceiling, the High column's middle
+	PHONE_GPU_PARTICLE_CAPACITY = 131072,		///< the GPU particle ring at the Low preset's size
+};
+
+// A weak phone (two fast cores or fewer, CpuClusters.h; GitHub #321's Redmi 14C with a Mali-G52) takes
+// lower ceilings again, shown as the shorter lists its options screen offers.
+enum
+{
+	WEAK_PHONE_MAX_SHADOW_QUALITY = 0,					///< Low, the 1024 map
+	WEAK_PHONE_TEXTURE_FILTERING_ENTRY_COUNT = 2,	///< Bilinear and Trilinear, no anisotropic sampling
+	WEAK_PHONE_MAX_PARTICLE_COUNT = 750,				///< half the phone's ceiling
+};
+
+/** This phone's ceilings: the weak tier's on a weak phone, the phone's elsewhere. */
+extern Int phoneMaxShadowQuality( void );
+extern Int phoneTextureFilteringEntryCount( void );
+extern Int phoneMaxParticleCount( void );
+
+/** A row the phone does not show and Accept does not write. */
+extern Bool optionHiddenOnPhone( const OptionDef& def );
+
+/** The phone's ceilings over TheWritableGlobalData; nothing unless TheGlobalData->m_touchControls. */
+extern void forcePhoneOptions( void );
+
+/** A quality slider column's value held to the phone's ceiling (particle cap, shadow quality,
+	* anisotropy); every other row's value as it is. */
+extern Int phoneGraphicsQualityValue( const GraphicsQualityRow &row, Int value );
 
 #endif // __OPTIONSCATALOG_H_

@@ -603,8 +603,7 @@ Bool Drawable_structureShowsHealthBar( Bool isBridge, Bool isUnowned, Bool isGar
 //-------------------------------------------------------------------------------------------------
 /** China's Artillery Barrage flies twelve invisible AIRCRAFT over the target, one per shell, and each
 	* hung a line and a ring in the sky. What marks them is UNATTACKABLE and IGNORED_IN_GUI together:
-	* either alone is a real plane, the Turkish Kargu drone carrying the first and every general's power
-	* plane the second. Shells, missiles, bombs and parachutes are out by kind as well, so a mod that
+	* either alone is a real plane, every general's power plane carrying the second. Shells, missiles, bombs and parachutes are out by kind as well, so a mod that
 	* calls one of them an aircraft does not grow a line on every round. */
 //-------------------------------------------------------------------------------------------------
 Bool Drawable_kindWearsAltitudeLine( const KindOfMaskType& kinds )
@@ -4372,7 +4371,7 @@ Bool Drawable::drawsAnyUIText( void )
 		return FALSE;
 
 	Player *owner = obj->getControllingPlayer();
-	Int groupNum = owner->getSquadNumberForObject(obj);
+	Int groupNum = owner->getSquadNumberForObject(obj, ThePlayerList->getLocalSeat());
 
 	if (groupNum > NO_HOTKEY_SQUAD && groupNum < NUM_HOTKEY_SQUADS ) 
 		return TRUE;
@@ -5104,7 +5103,7 @@ void Drawable::drawUIText()
 	const Object *obj = getObject();
 
 	Player *owner = obj->getControllingPlayer();
-	Int groupNum = owner->getSquadNumberForObject(obj);
+	Int groupNum = owner->getSquadNumberForObject(obj, ThePlayerList->getLocalSeat());
 
 	Color color = TheDrawGroupInfo->m_usePlayerColor ? clientPlayerColor( owner ) : TheDrawGroupInfo->m_colorForText;
 
@@ -5905,7 +5904,7 @@ void Drawable::drawVeterancy( const IRegion2D *healthBarRegion )
 
 			// the control group digit stands at the region's left end, about as high: start past it
 			const Player *owner = obj->getControllingPlayer();
-			const Int groupNum = owner ? owner->getSquadNumberForObject( obj ) : NO_HOTKEY_SQUAD;
+			const Int groupNum = owner ? owner->getSquadNumberForObject( obj, ThePlayerList->getLocalSeat() ) : NO_HOTKEY_SQUAD;
 			if( obj->isLocallyControlled() && groupNum > NO_HOTKEY_SQUAD && groupNum < NUM_HOTKEY_SQUADS )
 			{
 				DisplayString *digit = TheDisplayStringManager->getGroupNumeralString( groupNum );

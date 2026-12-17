@@ -40,6 +40,7 @@
 #include "Common/PlayerList.h"
 #include "Common/Player.h"
 #include "GameClient/GameText.h"
+#include "GameClient/GUICallbacks.h"
 #include "GameClient/WindowLayout.h"
 #include "GameClient/Gadget.h"
 #include "GameClient/Shell.h"
@@ -51,8 +52,13 @@
 #include "GameClient/GadgetTextEntry.h"
 #include "GameClient/GadgetRadioButton.h"
 #include "GameClient/Display.h"
+#include "GameClient/DisplayString.h"
+#include "GameClient/DisplayStringManager.h"
 #include "GameClient/MenuBoxParts.h"
+#include "GameClient/TouchUI.h"
+#include "GameClient/TouchBox.h"
 #include "GameNetwork/GameSpyOverlay.h"
+#include "GameNetwork/GUIUtil.h"
 #include "GameNetwork/GameSpy/PeerDefs.h"
 #include "GameNetwork/GameSpy/BuddyDefs.h"
 #include "GameNetwork/GameSpy/BuddyThread.h"
@@ -227,7 +233,9 @@ void InitBuddyControls(Int type)
 	default:
 		DEBUG_ASSERTCRASH(FALSE, ("Well, you really shouldn't have gotten here, if you really care about GUI Bugs, search for this string, you you don't care, call chris (who probably doesn't care either"));
 	}
-	
+	// the chat is prose: on a phone its lines keep the font's height, not a list's 56 dp rows
+	if (TouchUI_enabled() && buddyControls.listboxChat)
+		GadgetListBoxSetMinRowHeight( buddyControls.listboxChat, 0 );
 }
 
 WindowMsgHandledType BuddyControlSystem( GameWindow *window, UnsignedInt msg, 
@@ -296,6 +304,7 @@ WindowMsgHandledType BuddyControlSystem( GameWindow *window, UnsignedInt msg,
 					rcData->m_itemType = itemType;
 					setUnignoreText(rcLayout, rcData->m_nick, rcData->m_id);
 					rcMenu->winSetUserData((void *)rcData);
+					WOLTouchRightClickSheet(rcMenu);
 					TheWindowManager->winSetLoneWindow(rcMenu);
 				}
 				else
@@ -437,6 +446,7 @@ static UnsignedInt s_friendRowsSerial = 0;
 static GameWinDrawFunc s_friendsListDraw = NULL;	///< the list box's own draw, under the dots
 static GameWindow *s_friendNameEntry = NULL;			///< the tab row's name field
 static GameWindow *s_friendAddKey = NULL;					///< ADD FRIEND beside it
+static GameWindow *s_friendMoreKey = NULL;				///< a phone's "...": the picked row's right-click choices
 static const char *const INVITE_ENTRY = "RCBuddiesMenu.wnd:ButtonInvite";
 /// the name column starts this many spaces in, clear of the presence dot the list draws before it
 static const WideChar *const DOT_ROOM = u"     ";
@@ -444,6 +454,31 @@ static const WideChar *const DOT_ROOM = u"     ";
 static Bool onlineFriends( void )
 {
 	return OnlineIsEnabled() && OnlineFriendsAvailable();
+}
+
+/// a signed-in friend's platform mark, as tall as the list's words and no taller than the badges elsewhere
+static Int friendMarkSize( GameWindow *list )
+{
+	GameFont *font = list ? list->winGetFont() : NULL;
+	return font ? min( UIStyle::px( 18.0f ), TheWindowManager->winFontHeight( font ) ) : 0;
+}
+
+/// where the name starts after DOT_ROOM in the list's font: the platform mark goes there, the spaces after
+/// DOT_ROOM keep the name clear of it
+static Int dotRoomWidth( GameFont *font )
+{
+	static GameFont *measured = NULL;
+	static Int width = 0;
+	if( font != measured && font != NULL )
+	{
+		DisplayString *room = TheDisplayStringManager->newDisplayString();
+		room->setFont( font );
+		room->setText( UnicodeString( DOT_ROOM ) );
+		width = room->getWidth();
+		TheDisplayStringManager->freeDisplayString( room );
+		measured = font;
+	}
+	return width;
 }
 
 static const OnlineFriend *friendRow( Int id )
@@ -526,7 +561,10 @@ static void showFriendError( void )
 		key.format( "GUI:FriendError_%s", code.str() );
 	const UnicodeString words = UIStyle::hasText( key.str() ) ? TheGameText->fetch( key ) : TheGameText->fetch( "GUI:FriendError" );
 	DEBUG_LOG(("ONLINE FRIEND screen refused %s: %s\n", forWhat.str(), code.str()));
-	if( buddyControls.isInit && buddyControls.listboxChat )
+	// a mission not reached answers the player's own pick, so it is said where he looks, until he closes it
+	if( code == "locked_mission" || code == "declined" )
+		GSMessageBoxOk( UIStyle::capitals( TheGameText->fetch( "GUI:OnlineMissionCoop" ) ), words );
+	else if( buddyControls.isInit && buddyControls.listboxChat )
 		friendsLine( words );
 	else
 	{
@@ -556,6 +594,7 @@ static void fillOnlineFriends( void )
 			continue;
 		UnicodeString name( DOT_ROOM ), nick;
 		nick.translate( row.nick );
+		name.concat( UIStyle::platformSpaces( row.platform, friendMarkSize( list ), list->winGetFont() ) );
 		name.concat( nick );
 		const Bool on = row.status == ONLINE_FRIEND_ACCEPTED && row.presence != ONLINE_PRESENCE_OFFLINE;
 		const Int index = GadgetListBoxAddEntryText( list, name, on || row.status == ONLINE_FRIEND_PENDING_IN ? UIStyle::INK : UIStyle::MUTED, -1, -1 );
@@ -584,7 +623,9 @@ static void friendsListDraw( GameWindow *window, WinInstanceData *instData )
 	if( list == NULL || list->listData == NULL || list->columns < 2 || list->columnWidth == NULL )
 		return;
 	static MenuBox::TextPool pool;
+	static MenuBox::TextPool names;		///< the rows' names in the list's font, measured for the badges after them
 	pool.begin();
+	names.begin();
 	Int x, y, width, height;
 	window->winGetScreenPosition( &x, &y );
 	window->winGetSize( &width, &height );
@@ -609,6 +650,18 @@ static void friendsListDraw( GameWindow *window, WinInstanceData *instData )
 		const Color dotColor = on ? UIStyle::ACTIVE : GameMakeColor( 70, 74, 90, 255 );
 		if( f->status == ONLINE_FRIEND_ACCEPTED )
 			MenuBox::lamp( x + UIStyle::px( 16.0f ) + dot, middle, dot, dotColor );
+		UIStyle::drawPlatform( f->platform, x + TEXT_X_OFFSET + dotRoomWidth( window->winGetFont() ), middle,
+			friendMarkSize( window ), on ? UIStyle::INK : UIStyle::MUTED );
+		// his site badges (the ADMIN pill first) after the name, where the name column still has room for them
+		const Int badges = on ? UIStyle::badgesWidth( f->nick, friendMarkSize( window ) ) : 0;
+		if( badges > 0 )
+		{
+			DisplayString *name = names.get( GadgetListBoxGetText( window, row, 0 ) );
+			name->setFont( window->winGetFont() );
+			const Int after = x + TEXT_X_OFFSET + name->getWidth() + UIStyle::px( 6.0f );
+			if( after + badges <= x + list->columnWidth[ 0 ] )
+				UIStyle::drawBadges( f->nick, after, middle, friendMarkSize( window ) );
+		}
 		if( f->status == ONLINE_FRIEND_PENDING_IN )
 			UIStyle::onlineChip( pool.get( UIStyle::capitals( TheGameText->fetch( "GUI:FriendRequest" ) ) ),
 				x + list->columnWidth[ 0 ] + UIStyle::px( 4.0f ), middle, TRUE );
@@ -967,8 +1020,28 @@ void PopulateOldBuddyMessages(void)
 static DisplayString *friendsTitle = NULL;
 static DisplayString *friendsOnline = NULL;		///< "3 online" after the title, -online with friends
 
+static Bool s_friendsBackDown = FALSE;		///< touch: the sheet's BACK went down and is held
+
 static void friendsBoxDraw( GameWindow *window, WinInstanceData * )
 {
+	if( TouchUI_enabled() )
+	{
+		// touch: the full-screen sheet (dressFriendsBox lays it out), "3 online" after the title
+		const TouchBox::Sheet s = TouchBox::sheet( TRUE );
+		TouchBox::drawSheet( s, friendsTitle, s_friendsBackDown ? UIStyle::KEY_PRESSED : UIStyle::KEY_NORMAL, FALSE );
+		if( onlineFriends() && friendsTitle && friendsOnline )
+		{
+			UnicodeString words;
+			words.format( TheGameText->fetch( "GUI:FriendsOnline" ), OnlineCountFriendsOnline() );
+			if( words.compare( friendsOnline->getText() ) != 0 )
+				friendsOnline->setText( words );
+			Int titleWidth, titleHeight;
+			friendsTitle->getSize( &titleWidth, &titleHeight );
+			MenuBox::words( friendsOnline, TouchBox::body(), s.title.lo.x + titleWidth + TouchBox::dp( 16.0f ),
+				( s.title.lo.y + s.title.hi.y ) / 2, UIStyle::MUTED );
+		}
+		return;
+	}
 	const IRegion2D r = MenuBox::windowRect( window );
 	UIStyle::boxShell( r, friendsTitle, FALSE );
 	UIStyle::boxFootRule( r );
@@ -1111,6 +1184,47 @@ static void dressFriendsBox( GameWindow *box )
 	// CLOSE takes the player nowhere new: no key of this box is lit
 	UIStyle::setMenuKey( buttonHide, FALSE );
 
+	/* A phone: the box is the full-screen sheet.  The tabs at the body's top, the friends' (or the ignored)
+		 list over the body's left two fifths and the chat over the rest; in the key row the chat line and, at
+		 its right, "..." that opens the picked row's choices as a long press on it does.  BACK is CLOSE, so
+		 CLOSE leaves the box (its window stays for the lookups and the add-friend key's width). */
+	s_friendMoreKey = NULL;
+	s_friendsBackDown = FALSE;
+	if( TouchUI_enabled() && buttonHide )
+	{
+		const TouchBox::Sheet s = TouchBox::sheet( TRUE );
+		const Int side = TouchUI_target(), gap = s.gap;
+		box->winClearStatus( WIN_STATUS_DRAGABLE );
+		TouchBox::place( box, s.whole );
+		Int x = s.body.lo.x;
+		GameWindow *tabs[] = { radioButtonBuddies, radioButtonIgnore };
+		for( Int t = 0; t < (Int)ARRAY_SIZE( tabs ); ++t )
+		{
+			if( tabs[ t ] == NULL )
+				continue;
+			const IRegion2D was = MenuBox::windowRect( tabs[ t ] );
+			placeOnScreen( tabs[ t ], MenuBox::region( x, s.body.lo.y, x + ( was.hi.x - was.lo.x ), s.body.lo.y + side ) );
+			x += was.hi.x - was.lo.x + gap;
+		}
+		// the pages reach down over the key row: the chat line is the friends page's child
+		const Int listsTop = s.body.lo.y + side + 2 * gap;
+		const IRegion2D page = MenuBox::region( s.body.lo.x, listsTop, s.body.hi.x, s.keys.hi.y );
+		placeOnScreen( parentBuddies, page );
+		placeOnScreen( parentIgnore, page );
+		const Int split = s.body.lo.x + ( s.body.hi.x - s.body.lo.x ) * 2 / 5;
+		placeOnScreen( buddyControls.listboxBuddies, MenuBox::region( s.body.lo.x, listsTop, split - gap, s.body.hi.y ) );
+		placeOnScreen( listboxIgnore, MenuBox::region( s.body.lo.x, listsTop, split - gap, s.body.hi.y ) );
+		placeOnScreen( buddyControls.listboxChat, MenuBox::region( split + gap, listsTop, s.body.hi.x, s.body.hi.y ) );
+		buttonHide->winHide( TRUE );
+
+		const Int top = s.keys.lo.y + ( s.keys.hi.y - s.keys.lo.y - side ) / 2;
+		const IRegion2D more = MenuBox::region( s.body.hi.x - side, top, s.body.hi.x, top + side );
+		s_friendMoreKey = makeFriendsButton( box, buttonHide, more, "WOLBuddyOverlay.wnd:ButtonFriendMore", "GUI:TouchMore" );
+		if( s_friendMoreKey )
+			UIStyle::setMenuKey( s_friendMoreKey, FALSE );
+		placeOnScreen( buddyControls.textEntryEdit, MenuBox::region( s.body.lo.x, top, more.lo.x - gap, top + side ) );
+	}
+
 	// -online with friends: the dots and chips over the list, "3 online" after the title, and on the
 	// tab row's right a name field and ADD FRIEND (the chat's head the design puts there has no window)
 	s_friendNameEntry = NULL;
@@ -1150,25 +1264,132 @@ static void dressFriendsBox( GameWindow *box )
 	* the entries in small capitals (the game's menu, opened on a game, has no name line to fill), an
 	* entry a row, the one under the pointer lifted with the rail's white bar. */
 //-------------------------------------------------------------------------------------------------
+static Bool s_rcBackDown = FALSE;		///< touch: the right-click sheet's BACK went down and is held
+
+/// touch: the right-click sheet's own input (the RC*Menu.wnd layouts name none): BACK lets the menu go as a
+/// press beside it does on a desktop
+static WindowMsgHandledType rightClickSheetInput( GameWindow *, UnsignedInt msg, WindowMsgData mData1, WindowMsgData )
+{
+	if( msg != GWM_LEFT_DOWN && msg != GWM_LEFT_UP )
+		return MSG_IGNORED;
+	const Bool held = s_rcBackDown;
+	if( LobbySheetBack( TouchBox::sheet( FALSE ), msg, mData1, s_rcBackDown ) )
+		TheWindowManager->winSetLoneWindow( NULL );		// sends the menu its GGM_CLOSE
+	return held || s_rcBackDown ? MSG_HANDLED : MSG_IGNORED;
+}
+
 void RightClickMenuDraw( GameWindow *window, WinInstanceData * )
 {
 	static const NameKeyType gameMenu = NAMEKEY( "RCGameDetailsMenu.wnd:RCParent" );
 	static MenuBox::TextPool pool;
+	if( TouchUI_enabled() )
+	{
+		// touch: the full-screen sheet (WOLTouchRightClickSheet), the player's name its title, cut with the
+		// ellipsis; the game's menu, opened on a game, has none
+		static DisplayString *title = NULL;
+		static UnicodeString titleName;
+		static Int titleWidth = -1;
+		const TouchBox::Sheet s = TouchBox::sheet( FALSE );
+		UnicodeString name;
+		if( (NameKeyType)window->winGetWindowId() != gameMenu && window->winGetUserData() )
+			name.translate( ( (const GameSpyRCMenuData *)window->winGetUserData() )->m_nick );
+		if( title == NULL )
+			title = TheDisplayStringManager->newDisplayString();
+		const Int widest = s.title.hi.x - s.title.lo.x;
+		if( name.compare( titleName ) != 0 || widest != titleWidth )
+		{
+			title->setText( UIStyle::fitName( UIStyle::nameCapitals( name ), TouchUI_font( TOUCH_TEXT_TITLE_DP, TRUE ), widest ) );
+			titleName = name;
+			titleWidth = widest;
+		}
+		TouchBox::drawSheet( s, name.isEmpty() ? NULL : title, s_rcBackDown ? UIStyle::KEY_PRESSED : UIStyle::KEY_NORMAL, FALSE );
+		return;
+	}
 	const IRegion2D r = MenuBox::windowRect( window );
 	const Int shadow = UIStyle::px( 6.0f );
 	MenuBox::fill( MenuBox::region( r.lo.x + shadow, r.lo.y + shadow, r.hi.x + shadow, r.hi.y + shadow ), GameMakeColor( 0, 0, 0, 120 ) );
 	MenuBox::fill( r, GameMakeColor( 4, 6, 12, 242 ) );
 	MenuBox::outline( r, UIStyle::EDGE_LIT );
 	pool.begin();
+	const Int nameMiddle = UIStyle::px( 18.0f );
+	const Int ruleY = UIStyle::px( 33.0f );
 	if( (NameKeyType)window->winGetWindowId() != gameMenu && window->winGetUserData() )
 	{
 		const GameSpyRCMenuData *data = (const GameSpyRCMenuData *)window->winGetUserData();
 		UnicodeString name;
 		name.translate( data->m_nick );
 		MenuBox::words( pool.get( UIStyle::nameCapitals( name ) ), UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE ),
-			r.lo.x + UIStyle::px( 16.0f ), r.lo.y + UIStyle::px( 18.0f ), UIStyle::MUTED );
+			r.lo.x + UIStyle::px( 16.0f ), r.lo.y + nameMiddle, UIStyle::MUTED );
 	}
-	MenuBox::rule( r.lo.x + 1, r.hi.x - 1, r.lo.y + UIStyle::px( 33.0f ), 160 );
+	MenuBox::rule( r.lo.x + 1, r.hi.x - 1, r.lo.y + ruleY, 160 );
+}
+
+void WOLTouchRightClickSheet( GameWindow *menu )
+{
+	if( menu == NULL || !TouchUI_enabled() )
+		return;
+	// the shown entries top to bottom, as the layout and addInviteEntry stood them
+	enum { MOST = 8 };
+	GameWindow *entries[ MOST ];
+	Int count = 0;
+	for( GameWindow *child = menu->winGetChild(); child && count < MOST; child = child->winGetNext() )
+	{
+		if( child->winIsHidden() || !BitTest( child->winGetStyle(), GWS_PUSH_BUTTON ) )
+			continue;
+		Int x, y;
+		child->winGetPosition( &x, &y );
+		Int at = count++;
+		for( ; at > 0; --at )
+		{
+			Int ox, oy;
+			entries[ at - 1 ]->winGetPosition( &ox, &oy );
+			if( oy <= y )
+				break;
+			entries[ at ] = entries[ at - 1 ];
+		}
+		entries[ at ] = child;
+	}
+	if( count == 0 )
+		return;
+	// the full-screen sheet without keys: the player's name in the bar after BACK, the entries 56 dp rows
+	// across the body from its top; BACK lets the menu go
+	// (rows close to 48 dp when a long menu would run past the body's foot)
+	const TouchBox::Sheet s = TouchBox::sheet( FALSE );
+	const Int row = max( TouchUI_target(), min( TouchUI_listRow(), ( s.body.hi.y - s.body.lo.y ) / count ) );
+	TouchBox::place( menu, s.whole );
+	for( Int i = 0; i < count; ++i )
+		TouchBox::place( entries[ i ], MenuBox::region( s.body.lo.x, s.body.lo.y + i * row, s.body.hi.x, s.body.lo.y + ( i + 1 ) * row ) );
+	menu->winSetInputFunc( rightClickSheetInput );
+	s_rcBackDown = FALSE;
+}
+
+void WOLOpenRowMenu( GameWindow *list )
+{
+	if( list == NULL || list->winGetOwner() == NULL )
+		return;
+	// a multi-select list (the lobby's players) hands back a pointer to its -1 terminated array, not a row
+	Int selected = -1;
+	const ListboxData *data = (const ListboxData *)list->winGetUserData();
+	if( data && data->multiSelect )
+	{
+		Int *rows = NULL;
+		GadgetListBoxGetSelected( list, (Int *)&rows );
+		if( rows )
+			selected = rows[ 0 ];
+	}
+	else
+		GadgetListBoxGetSelected( list, &selected );
+	if( selected < 0 )
+		return;
+	// where the long press would have been: the list's middle; the sheet stands itself in the screen's
+	Int x, y, width, height;
+	list->winGetScreenPosition( &x, &y );
+	list->winGetSize( &width, &height );
+	RightClickStruct rc;
+	rc.mouseX = x + width / 2;
+	rc.mouseY = y + height / 2;
+	rc.pos = selected;
+	TheWindowManager->winSendSystemMsg( list->winGetOwner(), GLM_RIGHT_CLICKED, (WindowMsgData)list, (WindowMsgData)&rc );
 }
 
 void RightClickEntryDraw( GameWindow *window, WinInstanceData *instData )
@@ -1182,6 +1403,14 @@ void RightClickEntryDraw( GameWindow *window, WinInstanceData *instData )
 	{
 		MenuBox::fill( r, GameMakeColor( 255, 255, 255, 22 ) );
 		UIStyle::litLine( r.lo.x, r.lo.y, max( 2, UIStyle::px( 3.0f ) ), r.hi.y - r.lo.y, UIStyle::INK );
+	}
+	// touch: a 56 dp row of the sheet (WOLTouchRightClickSheet) in 16 dp words, a faint rule under it
+	if( TouchUI_enabled() )
+	{
+		MenuBox::rule( r.lo.x, r.hi.x, r.hi.y - 1, 70 );
+		MenuBox::words( instData->getTextDisplayString(), TouchBox::body( TRUE ), r.lo.x + TouchBox::dp( 16.0f ), ( r.lo.y + r.hi.y ) / 2,
+			UIStyle::INK );
+		return;
 	}
 	MenuBox::words( instData->getTextDisplayString(), UIStyle::menuFont( UIStyle::MENU_TEXT_HINT, TRUE ),
 		r.lo.x + UIStyle::px( 15.0f ), ( r.lo.y + r.hi.y ) / 2, UIStyle::INK );
@@ -1255,6 +1484,7 @@ void WOLBuddyOverlayShutdown( WindowLayout *layout, void *userData )
 	listboxIgnore = NULL;
 	s_friendNameEntry = NULL;		// the box's own children, destroyed with it
 	s_friendAddKey = NULL;
+	s_friendMoreKey = NULL;
 
 	// hide menu
 	layout->hide( TRUE );
@@ -1307,7 +1537,17 @@ void WOLBuddyOverlayUpdate( WindowLayout * layout, void *userData)
 WindowMsgHandledType WOLBuddyOverlayInput( GameWindow *window, UnsignedInt msg,
 																			 WindowMsgData mData1, WindowMsgData mData2 )
 {
-	switch( msg ) 
+	// touch: the sheet's BACK presses the hidden CLOSE, as Escape does
+	if( TouchUI_enabled() && buttonHide && ( msg == GWM_LEFT_DOWN || msg == GWM_LEFT_UP ) )
+	{
+		const Bool held = s_friendsBackDown;
+		if( LobbySheetBack( TouchBox::sheet( TRUE ), msg, mData1, s_friendsBackDown ) )
+			TheWindowManager->winSendSystemMsg( window, GBM_SELECTED, (WindowMsgData)buttonHide, buttonHideID );
+		if( held || s_friendsBackDown )
+			return MSG_HANDLED;
+	}
+
+	switch( msg )
 	{
 
 		// --------------------------------------------------------------------------------------------
@@ -1322,14 +1562,14 @@ WindowMsgHandledType WOLBuddyOverlayInput( GameWindow *window, UnsignedInt msg,
 				// ----------------------------------------------------------------------------------------
 				case KEY_ESC:
 				{
-					
+
 					//
 					// send a simulated selected event to the parent window of the
 					// back/exit button
 					//
 					if( BitTest( state, KEY_STATE_UP ) )
 					{
-						TheWindowManager->winSendSystemMsg( window, GBM_SELECTED, 
+						TheWindowManager->winSendSystemMsg( window, GBM_SELECTED,
 																							(WindowMsgData)buttonHide, buttonHideID );
 
 					}  // end if
@@ -1440,6 +1680,7 @@ WindowMsgHandledType WOLBuddyOverlaySystem( GameWindow *window, UnsignedInt msg,
 					rcData->m_itemType = (isBuddy)?ITEM_BUDDY:((isRequest)?ITEM_REQUEST:ITEM_NONBUDDY);
 					setUnignoreText(rcLayout, rcData->m_nick, rcData->m_id);
 					rcMenu->winSetUserData((void *)rcData);
+					WOLTouchRightClickSheet(rcMenu);
 					TheWindowManager->winSetLoneWindow(rcMenu);
 				}
 				break;
@@ -1456,6 +1697,11 @@ WindowMsgHandledType WOLBuddyOverlaySystem( GameWindow *window, UnsignedInt msg,
 				else if (control == s_friendAddKey && s_friendAddKey != NULL)
 				{
 					addFriendFromField();
+				}
+				else if (control == s_friendMoreKey && s_friendMoreKey != NULL)
+				{
+					// the shown page's list: the friends' or the ignored names'
+					WOLOpenRowMenu( (parentIgnore && !parentIgnore->winIsHidden()) ? listboxIgnore : buddyControls.listboxBuddies );
 				}
 				else if (controlID == radioButtonBuddiesID)
 				{
@@ -2296,6 +2542,8 @@ static UnicodeString modeWords( const AsciiString &mode )
 		return TheGameText->fetch( "GUI:GameModeApocalypse" );
 	if( mode.compareNoCase( "teamai" ) == 0 )
 		return TheGameText->fetch( "GUI:GameModeTeamAI" );		// a party invite: no room, game 0
+	if( mode.compareNoCase( "coop" ) == 0 )
+		return TheGameText->fetch( "GUI:LobbyModeCoop" );
 	return TheGameText->fetch( "GUI:GameModeClassic" );
 }
 
@@ -2309,6 +2557,8 @@ static void updateToast( GameWindow *parent )
 	{
 		if( s_join.game != 0 && invites[ each ].from == s_join.from && invites[ each ].game == s_join.game )
 			continue;
+		if( IsCoopContinueInvite( invites[ each ].mode, invites[ each ].nick ) )
+			continue;		// NEXT MISSION's: the hub asks it in the middle of the screen
 		show = &invites[ each ];
 	}
 	if( show == NULL )
@@ -2376,8 +2626,13 @@ static void joinInvite( void )
 		s_toastInvite.from = 0;
 		return;
 	}
-	s_join.from = s_toastInvite.from;
-	s_join.game = s_toastInvite.game;
+	FriendsCornerJoin( s_toastInvite.from, s_toastInvite.game );
+}
+
+void FriendsCornerJoin( Int from, Int game )
+{
+	s_join.from = from;
+	s_join.game = game;
 	s_join.until = Clock_Milliseconds() + JOIN_WAIT_MS;
 	s_join.pressedOn = NULL;
 	s_join.asking = FALSE;
@@ -2435,7 +2690,26 @@ static void joinFromLobby( void )
 	DEBUG_LOG(("ONLINE INVITE screen join sent from=%d game=%d\n", from, game));
 }
 
-/// a JOIN carried a screen nearer the lobby: the room left, the end screen closed, the Custom tab taken
+/* A co-op room is in no list, so the hub joins it from the invite alone: the inviter, its host, in seat 0,
+	 which is whose slot list the room then takes.  The hub pushes the room on the answer. */
+static void joinCoopFromHub( const OnlineInvite &invite )
+{
+	s_join.game = 0;
+	if( TheGameSpyInfo == NULL || TheGameSpyGame == NULL )
+		return;
+	TheGameSpyInfo->markAsStagingRoomJoiner( invite.game );
+	TheGameSpyGame->setGameName( invite.roomName );
+	TheGameSpyGame->setExeCRC( TheGlobalData->m_exeCRC );
+	TheGameSpyGame->setIniCRC( TheGlobalData->m_iniCRC );
+	UnicodeString host;
+	host.translate( invite.nick );
+	TheGameSpyGame->getSlot( 0 )->setState( SLOT_PLAYER, host );
+	OnlineAnswerInvite( invite.from, invite.game, TRUE );
+	DEBUG_LOG(("ONLINE INVITE coop join sent from=%d host=%s game=%d\n", invite.from, invite.nick.str(), invite.game));
+}
+
+/// a JOIN carried a screen nearer the lobby (the hub for a co-op room): the room left, the end screen
+/// closed, the Custom or Home tab taken
 static void stepJoin( void )
 {
 	if( s_join.game == 0 || s_join.asking )
@@ -2448,10 +2722,11 @@ static void stepJoin( void )
 	}
 	std::vector<OnlineInvite> invites;
 	OnlineGetInvites( invites );
-	Bool alive = FALSE;
-	for( size_t each = 0; each < invites.size() && !alive; each++ )
-		alive = invites[ each ].from == s_join.from && invites[ each ].game == s_join.game;
-	if( !alive )
+	const OnlineInvite *alive = NULL;
+	for( size_t each = 0; each < invites.size() && alive == NULL; each++ )
+		if( invites[ each ].from == s_join.from && invites[ each ].game == s_join.game )
+			alive = &invites[ each ];
+	if( alive == NULL )
 	{
 		s_join.game = 0;		// gone, filled or started meanwhile
 		return;
@@ -2459,7 +2734,13 @@ static void stepJoin( void )
 	WindowLayout *top = topScreen();
 	if( top == NULL || !TheShell->isAnimFinished() )
 		return;
-	if( topIs( SCREEN_LOBBY ) )
+	const Bool coop = alive->mode == "coop";
+	if( coop && topIs( SCREEN_HUB ) )
+	{
+		joinCoopFromHub( *alive );
+		return;
+	}
+	if( !coop && topIs( SCREEN_LOBBY ) )
 	{
 		joinFromLobby();
 		return;
@@ -2473,10 +2754,12 @@ static void stepJoin( void )
 		key = "ScoreScreen.wnd:ButtonOk";
 	else if( topIs( SCREEN_HUB ) )
 		key = "WOLWelcomeMenu.wnd:TabCustom";
+	else if( topIs( SCREEN_LOBBY ) )
+		key = "WOLCustomLobby.wnd:TabHome";
 	else if( topIs( SCREEN_QUICK_MATCH ) )
-		key = "WOLQuickMatchMenu.wnd:TabCustom";
+		key = coop ? "WOLQuickMatchMenu.wnd:TabHome" : "WOLQuickMatchMenu.wnd:TabCustom";
 	else if( topIs( SCREEN_LADDER ) )
-		key = "WOLLadderScreen.wnd:TabCustom";
+		key = coop ? "WOLLadderScreen.wnd:TabHome" : "WOLLadderScreen.wnd:TabCustom";
 	if( key != NULL && pressKey( top->getFirstWindow(), key ) )
 		s_join.pressedOn = top;
 }

@@ -233,7 +233,7 @@ public:
 	void drawName(Int x, Int y, Color color, Color dropColor);
 	void drawTime(Int x, Int y, Color color, Color dropColor);
 	Real getHeight() const;
-	/// the strings setText fills, for a layout that places them itself (the Red Alert style rows)
+	/// the strings setText fills, for a layout that places them itself
 	DisplayString *getNameString() const { return m_nameDisplayString; }
 	DisplayString *getTimeString() const { return m_timeDisplayString; }
 
@@ -421,6 +421,9 @@ public:  // ********************************************************************
 	virtual void message( AsciiString stringManagerLabel, ... );///< display a message to the user
 	void playerMessage( Player *player, const UnicodeString &text );	///< a message about that player, in his colour
 	void chatMessage( Player *player, const UnicodeString &text );		///< a line of chat, "[name] text" in his colour
+	/// a watcher's line for a general's power or superweapon used, "name: power" in the user's colour, with a
+	/// radar ping where it went; a click on the line looks there. Client only; the logic calls it mid-tick
+	void powerUsedMessage( const Player *owner, const UnicodeString &power, const Coord3D *at );
 	virtual void toggleMessages( void ) { m_messagesOn = 1 - m_messagesOn; }	///< toggle messages on/off
 	virtual Bool isMessagesOn( void ) { return m_messagesOn; }	///< are the display messages on
 	void freeMessageResources( void );				///< empty the message list
@@ -664,6 +667,7 @@ public:  // ********************************************************************
 	virtual void placeBuildAvailable( const ThingTemplate *build, Drawable *buildDrawable );				///< built thing being placed
 	virtual const ThingTemplate *getPendingPlaceType( void );					///< get item we're trying to place
 	virtual const Drawable *getPendingPlaceDrawable( void ) const;		///< the ghost riding the cursor, NULL when not placing
+	Bool isPlacementLegal( void ) const { return m_placementLegal; }	///< the last verdict on the spot under the ghost
 	virtual const ObjectID getPendingPlaceSourceObjectID( void );			///< get producing object
 	virtual Bool getPreventLeftClickDeselectionInAlternateMouseModeForOneClick() const { return m_preventLeftClickDeselectionInAlternateMouseModeForOneClick; }
 	virtual void setPreventLeftClickDeselectionInAlternateMouseModeForOneClick( Bool set ) { m_preventLeftClickDeselectionInAlternateMouseModeForOneClick = set; }
@@ -1174,6 +1178,7 @@ public:  // ********************************************************************
 	/// inside the side bars' 345 wide radar box
 	enum { PRODUCTION_LIST_COLUMNS = 4, PRODUCTION_LIST_CELLS = 4 };
 	enum { SUPERWEAPON_LIST_COLUMNS = 6, SUPERWEAPON_LIST_CELLS = 12 };	///< two rows at most
+	enum { SUPERWEAPON_LIST_OPEN_CELLS = 48 };	///< eight rows: the most the tray opens to under the pointer
 	struct ProductionListSlot
 	{
 		ObjectID			producer;						///< the building it is queued on, or the building going up
@@ -1191,13 +1196,22 @@ public:  // ********************************************************************
 	/// A production cell takes the camera to its building, or with `cancel` takes the newest of its
 	/// items off that building's queue; one of your own superweapons takes the camera to it
 	Bool handleHudCellClick( const ICoord2D *mouse, Bool cancel );
+	/// Click on the GG surrender countdown Cancel button or the Match Paused Resume button
+	Bool handleOverlayClick( const ICoord2D *mouse );
+	/// Escape cancels an active GG surrender countdown
+	Bool handleOverlayEscape( void );
 
-	/// The wheel over the airlift panel, drawn on the last pass: TRUE when the panel is under it; over a
-	/// unit's cell it moves the count
-	Bool handleAirliftWheel( const ICoord2D *mouse, Real notches );
+	/// 10-second surrender countdown triggered when an active player types "gg" in chat
+	void startGGCountdown( void );
+	void cancelGGCountdown( void );
+	Bool isGGCountdownActive( void ) const { return m_ggCountdownActive; }
+
 	/// The wheel over the observer board, drawn on the last pass: TRUE when the board is under it; it steps
 	/// the picked stat
 	Bool handleConsoleWheel( const ICoord2D *mouse, Real notches );
+	/// The wheel over the superweapon cameo tray, drawn on the last pass: TRUE when the tray is under it;
+	/// it scrolls the tray a row a notch
+	Bool handleSuperweaponWheel( const ICoord2D *mouse, Real notches );
 	/// what a press on the observer HUD or one of its hotkeys does (InGameUI.cpp's ConsoleAction)
 	void runConsoleAction( Int action, Int arg );
 	/// one of the observer HUD's CommandMap commands (MSG_META_OBSERVER_*): TRUE when the local player
@@ -1224,9 +1238,6 @@ public:  // ********************************************************************
 
   // mouse over information	
 	virtual DrawableID getMousedOverDrawableID( void ) const;	///< Get drawble ID of drawable under cursor
-	/// the Red Alert style layout is on and `pixel` is on its steel (sidebar, strip or card), where the
-	/// world under it is not to be picked; always FALSE under Classic
-	Bool isOverSidebarHud( const ICoord2D &pixel ) const;
 	
 	/// Set the ingame flag as to if we have the Quit menu up or not
 	virtual void setQuitMenuVisible( Bool t ) { m_isQuitMenuVisible = t; }
@@ -1365,6 +1376,7 @@ public:  // ********************************************************************
 	Object *selectNextIdleUnit( KindOfMaskType mustBeSet, KindOfMaskType mustBeClear );	///< the same cycle for fighting units of those kinds standing with no order; what it selected, or NULL
 	Int selectAllIdleUnits( KindOfMaskType mustBeSet, KindOfMaskType mustBeClear );	///< every one that cycle visits at once, the camera left alone; how many
 	static Bool isIdleCombatUnit( const Object *obj );	///< the local player's fighting unit standing with no order
+	static Int idleWorkerCount( void );	///< the local player's dozers and workers the worker key would pick: the twin thumbs' IDLE badge
 	/// the kinds a MSG_META_SELECT_NEXT_IDLE_* key cycles over: vehicles are ground vehicles only
 	static void idleUnitKinds( GameMessage::Type t, KindOfMaskType *mustBeSet, KindOfMaskType *mustBeClear );
 	void updateIdleUnitButtons( void );	///< the idle infantry, vehicle, aircraft and worker buttons lit while one of their kind stands idle
@@ -1632,6 +1644,9 @@ protected:
 	void drawOnlineNotice( void );				///< the online service's notice banner, on every screen, over everything
 	Int hudStripBottom( void ) const;			///< first screen row below that strip, 0 while it is not drawn
 	void drawKickVoteBanner( void );			///< the open vote kick, top middle, while there is one
+	void drawGGSurrenderBanner( void );		///< 10-second surrender countdown after typing "gg", with Cancel button
+	void drawMatchPauseBanner( void );		///< top-center banner while /pause is active, with Resume button
+	void updateGGCountdown( void );				///< ticks the GG surrender countdown and fires MSG_SELF_DESTRUCT on 0
 	void drawProductionList( void );			///< the production list, cameos on the left above the control bar
 	void drawRadarAlarmPointers( void );	///< a chevron at the view's edge toward each alarm off the screen
 	DisplayString *cellString( DisplayString *&string, const UnicodeString &text );	///< a cell's kept readout string
@@ -1659,10 +1674,12 @@ protected:
 		DisplayString *text;
 		UnsignedInt frame;					///< the logic frame it was written on
 		Color color;
+		Bool hasPlace;							///< a click on the line looks at place
+		Coord3D place;
 	};
 	ClassicMessage							m_classicMessages[ CLASSIC_MESSAGES ];	///< newest first
 	UnsignedInt									m_classicMessageFadeFrame;			///< the last retail 30 Hz frame the fade was stepped on
-	void addClassicMessage( const UnicodeString &text, const Color *color );
+	void addClassicMessage( const UnicodeString &text, const Color *color, const Coord3D *place = NULL );
 	void fadeClassicMessages( void );
 	void drawClassicMessages( void );
 	void freeClassicMessages( void );
@@ -1720,8 +1737,12 @@ protected:
 	IRegion2D										m_productionListTab;
 	ObjectID										m_hero;										///< the local player's living hero, the sweep's, INVALID_ID for none
 	IRegion2D										m_heroCell;								///< the hero's cell over the queue, empty when not drawn
-	IRegion2D										m_superweaponPlace[ SUPERWEAPON_LIST_CELLS ];
-	ObjectID										m_superweaponJump[ SUPERWEAPON_LIST_CELLS ];	///< the building a click looks at, INVALID_ID for none
+	Bool												m_ggCountdownActive;			///< TRUE while the 10-second "gg" surrender countdown is running
+	UnsignedInt									m_ggCountdownEndMs;				///< wall-clock deadline when surrender fires
+	IRegion2D										m_ggCancelRect;						///< Cancel button hitbox on the GG surrender banner
+	IRegion2D										m_pauseResumeRect;				///< Resume button hitbox on the /pause banner
+	IRegion2D										m_superweaponPlace[ SUPERWEAPON_LIST_OPEN_CELLS ];
+	ObjectID										m_superweaponJump[ SUPERWEAPON_LIST_OPEN_CELLS ];	///< the building a click looks at, INVALID_ID for none
 	/// the Classic layout's superweapon lines: laid out by postDraw, drawn by drawHudOverlay, over the health bars
 	struct ClassicSuperweaponLine
 	{
@@ -1733,6 +1754,9 @@ protected:
 	std::vector< ClassicSuperweaponLine >	m_classicSuperweaponLines;
 	Int													m_superweaponCells;				///< cells drawn
 	IRegion2D										m_superweaponTab;
+	IRegion2D										m_superweaponTray;				///< the cameo tray's cells and tab, where the wheel scrolls it; empty when not drawn
+	Int													m_superweaponScroll;			///< rows of the cameo tray scrolled past (issue #316)
+	Int													m_superweaponLastScroll;	///< the most rows the last draw's list could scroll, 0 when it all fit
 	UnsignedInt									m_hudCellPass;						///< client passes, counted by update()
 	UnsignedInt									m_hudCellDrawnPass;				///< m_hudCellPass when postDraw last laid the cells out
 
@@ -1914,5 +1938,15 @@ extern void HudReadout_draw( DisplayString *text, const IRegion2D &cell, HudRead
 /** An amount of money written as the bar's money readout writes the purse: GUI:ControlBarMoneyDisplay,
 	* "$ 10,000", grouped where the scheme groups it. */
 extern UnicodeString HudMoney_format( Int amount );
+
+/* Space during a mission's scripted scene skips it: in a campaign or Challenge mission played alone, while
+	* a script holds the input and the letterbox is up, the scene plays out as fast as the machine goes, drawn
+	* ten times a second and without its sounds, until the script hands the controls back.  Only the pace
+	* changes, so the scripts run every frame they would have and the mission starts as it would after the
+	* scene; a replay of it plays the scene at its own speed. */
+extern Bool CutsceneSkip_available( void );		///< a skippable scene is on screen now
+extern void CutsceneSkip_start( void );				///< Space was pressed: skip from here
+extern Bool CutsceneSkip_active( void );			///< skipping now; ends itself, sounds back on, once the scene is over
+extern Bool CutsceneSkip_drawsThisPass( void );	///< while skipping, the one pass a tenth of a second that draws
 
 #endif // _IN_GAME_UI_H_

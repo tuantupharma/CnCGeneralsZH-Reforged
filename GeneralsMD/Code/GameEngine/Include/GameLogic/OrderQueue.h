@@ -39,6 +39,10 @@
 // with shift is the other way round: it goes on the ground and is paid for at once, and the builder's
 // step is to go and put it up when its list gets there.
 //
+// A shift move or attack move back onto the list's first point closes it into a patrol (GitHub #303):
+// that click is not a step of its own, and the whole list starts over each time it is done, until an
+// order without shift ends it.
+//
 // Everything here is logic state: it is saved with the player, and a replay rebuilds it from the
 // recorded messages.
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -106,6 +110,8 @@ struct OrderChain
 	UnsignedInt							m_settledFrames;		///< how many frames in a row nobody has been working on m_active
 	Bool										m_waitingForRearm;	///< the order stands, but its aircraft have gone home for ammo
 	Bool										m_armedThisStep;		///< an aircraft of the chain has been seen with ammo since m_active went out
+	std::vector<QueuedOrder>	m_route;						///< every order the list was given, in order, so a patrol can go round again
+	Bool										m_patrol;						///< the route was closed on its first point: it starts over when it is done
 };
 
 typedef std::list<OrderChain> OrderChainList;
@@ -120,8 +126,9 @@ public:
 
 	void reset( void );
 
-	/// MSG_QUEUE_NEXT_ORDER: the next message from this player is queued in this way
-	void setNextOrderMode( Int mode );
+	/// MSG_QUEUE_NEXT_ORDER: the next message from this seat of the player is queued in this way (a shared
+	/// Player's seats each shift their own orders, CAPTAIN-MODE.md; every other player has seat 0 alone)
+	void setNextOrderMode( Int mode, Int seat );
 
 	/**
 		Called for every message the player sends.  Returns TRUE when the message was a queued order and
@@ -134,8 +141,8 @@ public:
 	/// A MSG_QUEUE_NEXT_ORDER with no order behind it in the same frame is forgotten, not carried over.
 	void forgetNextOrderMode( void ) { m_nextOrderMode = ORDER_QUEUE_NONE; }
 
-	/// The mark the last MSG_QUEUE_NEXT_ORDER left, used up.  A placement reads it for itself.
-	Int takeNextOrderMode( void ) { const Int mode = m_nextOrderMode; m_nextOrderMode = ORDER_QUEUE_NONE; return mode; }
+	/// The mark the last MSG_QUEUE_NEXT_ORDER of this seat left, used up.  A placement reads it for itself.
+	Int takeNextOrderMode( Int seat );
 
 	/// A placement made with shift: site goes up when builder's list gets to it
 	void queueConstruction( const Object *site, Object *builder, Player *owner );
@@ -163,6 +170,7 @@ private:
 
 	OrderChainList	m_chains;
 	Int							m_nextOrderMode;		///< an OrderQueueMode, set by MSG_QUEUE_NEXT_ORDER for the message after it
+	Int							m_nextOrderSeat;		///< the seat that set m_nextOrderMode, the only one it applies to
 };
 
 /** TRUE while the queue is handing an order to its units: the dispatcher has already seen that order

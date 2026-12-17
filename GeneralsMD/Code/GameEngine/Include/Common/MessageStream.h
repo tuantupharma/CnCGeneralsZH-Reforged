@@ -322,7 +322,7 @@ public:
 		MSG_META_TOGGLE_COMMAND_TAB_BUILDINGS,			///< open/close the control bar's Buildings tab, client only (fork)
 		MSG_META_TOGGLE_COMMAND_TAB_GROUND,					///< open/close the Ground tab (fork)
 		MSG_META_TOGGLE_COMMAND_TAB_AIRCRAFT,				///< open/close the Aircraft tab (fork)
-		MSG_META_TOGGLE_COMMAND_TAB_DEFENSE,				///< the sidebar's fourth tab (Ctrl+R, vehicles: tabs go by place); nothing in the Classic bar (fork)
+		MSG_META_TOGGLE_COMMAND_TAB_DEFENSE,				///< the removed Red Alert style sidebar's fourth tab; does nothing, kept so the numbering stays (fork)
 		
 		MSG_META_BEGIN_CAMERA_ROTATE_LEFT,
 		MSG_META_END_CAMERA_ROTATE_LEFT,
@@ -498,9 +498,9 @@ public:
 		MSG_META_SIGNAL_DEFEND,											///< smoke for the allies: defend here (fork)
 		MSG_META_SIGNAL_ATTENTION,									///< smoke for the allies: look here (fork)
 		MSG_META_REQUEST_MONEY,											///< ask the allies for money: the computer's team board and a chat line (fork)
-		MSG_META_SELL_MODE,													///< enter the sidebar's sell cursor (Red Alert scheme, fork)
-		MSG_META_REPAIR_MODE,												///< enter the sidebar's repair cursor (Red Alert scheme, fork)
-		MSG_META_BEGIN_WAYPOINTS_KEY,								///< second waypoint-mode key held, Z under Red Alert (fork)
+		MSG_META_SELL_MODE,													///< the removed sidebar's sell cursor; does nothing, kept so the numbering stays (fork)
+		MSG_META_REPAIR_MODE,												///< the removed sidebar's repair cursor; does nothing, kept so the numbering stays (fork)
+		MSG_META_BEGIN_WAYPOINTS_KEY,								///< second waypoint-mode key held (fork)
 		MSG_META_END_WAYPOINTS_KEY,									///< that key let go (fork)
 		MSG_META_OBSERVER_CAMERA_FREE,							///< observer HUD: free camera (fork; only while watching)
 		MSG_META_OBSERVER_CAMERA_FOLLOW,						///< observer HUD: follow the selected seat
@@ -696,13 +696,14 @@ public:
 		MSG_CLEAR_RALLY_POINT,											///< (objectID) the building forgets its rally point (fork)
 		MSG_SET_STANCE,															///< (Int 0 defensive, 1 aggressive) how far the selected units go after what they see (fork)
 		MSG_VOTE_KICK,															///< (Int player index, Bool yes) a vote kick: opens one, or answers the open one (fork)
+		MSG_MATCH_PAUSE,														///< (Bool pause) /pause or /resume in chat: deterministically pauses/resumes simulation (fork)
 		MSG_SET_REPEAT_UNIT,												///< (Int template ID, objectID producer, Bool on) the factory builds that unit on repeat, or stops (fork)
 		MSG_TRANSFER_MONEY,													///< (Int player index, Int amount) the sender hands that much of his money to another player (fork)
 		MSG_TEAM_REQUEST,														///< (Int AITeamRequestKind, Location) the sender asks his computer allies for help, money or to join his attack (fork)
 		MSG_DO_AUTO_GARRISON,												///< Every selected soldier looks for a free seat around where he stands (fork)
 		MSG_DO_AUTO_REPAIR,													///< Every selected unit goes to its own nearest building that mends it (fork)
 		MSG_QUEUE_UNIT_FOR_GROUP,										///< (Int template ID, Int squad 0-9 or -1[, ObjectID factory]) the logic picks a factory, and the unit joins that hotkey squad when it comes out; -1 is no squad, the command bar's unit tabs; a factory (squad -1 only) is the sidebar picker's own pick, dropped if it cannot take the unit (fork)
-		MSG_DO_AIRLIFT_ORDER,												///< (Int special power ID, location, objectID source, then Int template ID, Int count pairs) an airlift power's load, picked in its panel (fork)
+		MSG_RETIRED_AIRLIFT_ORDER,									///< an airlift power's load (fork, removed): nothing handles it, the slot is kept so the messages after it keep their numbers in replays
 		MSG_DIRECTSTRIKE_ORDER,													///< (Int DirectStrikeOrderKind, then its integers: template ID, slot x, slot y to place a unit on the sender's plot) a Direct Strike purchase, the buy panel's and the bot's (fork)
 
 		MSG_BEGIN_DEBUG_NETWORK_MESSAGES = 1900,		///< network messages that exist only in debug/internal builds. all grouped separately.
@@ -747,6 +748,9 @@ public:
 	static AsciiString getCommandTypeAsAsciiString(GameMessage::Type t);
 
 	Int getPlayerIndex( void ) const { return m_playerIndex; }		///< Return the originating player
+	/// The network slot that sent it, -1 when nobody's (local, scripted, an old replay).  Two slots can
+	/// drive one Player in a co-op mission, and this is what tells their seats apart.
+	Int getSlot( void ) const { return m_slot; }
 
 	// access methods for GameMessageArgumentType enum
 	void appendIntegerArgument( Int arg );
@@ -772,6 +776,7 @@ public:
 	void friend_setPrev(GameMessage* m) { m_prev = m; }
 	void friend_setList(GameMessageList* m) { m_list = m; }
 	void friend_setPlayerIndex(Int i) { m_playerIndex = i; }
+	void friend_setSlot(Int slot) { m_slot = slot; }
 
 private:
 	// friend classes are bad. don't use them. no, really.
@@ -783,6 +788,7 @@ private:
 	Type m_type;										///< The type of this message
 
 	Int m_playerIndex;													///< The Player who issued the command
+	Int m_slot;																	///< the network slot that issued it, -1 for none
 
 	// A message used to walk a linked list to reach argument n, which made reading every argument of
 	// a message quadratic. The Recorder does exactly that for every command it writes.

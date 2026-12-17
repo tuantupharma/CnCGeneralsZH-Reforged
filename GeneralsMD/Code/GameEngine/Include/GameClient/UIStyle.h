@@ -71,6 +71,9 @@ namespace UIStyle
 	extern const Color SHADOW;
 	extern const Color SHELL_DIM;				///< the staging rooms' dimming of what stands behind their panel
 
+	/// a check box's square on the phone, inside its 48 dp row: 24 read small beside the 48 dp slider thumbs
+	const Real TOUCH_CHECK_BOX_DP = 32.0f;
+
 	/// the staging rooms' geometry on the 1920x1080 board (Tools/lobbyroom_layout.py): the panel on
 	/// the score screen's ruler frame's bright line, the title, the header line, the seat inset and
 	/// the button row; the load and score screens stand on it too
@@ -238,13 +241,13 @@ namespace UIStyle
 		* the selected portrait of the army's StartingBuilding, the Command Center (SAComCentr_L), else its
 		* button, else the army's logo; NULL for none. */
 	const Image *armyPortrait( const PlayerTemplate *army );
-	/** The picture a seat goes by (rooms, army picker, load, score, replays, observer): a plain side (America, China, GLA,
-		* Turkiye) shows its general's face (FactionPortrait<Side>) instead of its Command Center; a
+	/** The picture a seat goes by (rooms, army picker, load, score, replays, observer): a plain side (America, China, GLA)
+		* shows its general's face (FactionPortrait<Side>) instead of its Command Center; a
 		* general, Random and anything else keeps armyPortrait. */
 	const Image *factionPortrait( const PlayerTemplate *army );
 	/// image scaled to cover the box, keeping its shape, the overflow cut off: sideways evenly, from the
-	/// top a quarter of it, so a portrait keeps its head.  within, when given, is a clip the caller holds:
-	/// the picture stays inside it too, and it is the clip again afterwards (else clipping goes off)
+	/// top a quarter of it, so a portrait keeps its head.  within, when given, bounds the picture too.
+	/// Clipping is off afterwards either way
 	void coverImage( const Image *image, Int x, Int y, Int width, Int height, const IRegion2D *within = NULL );
 	/// a rating to two decimals, the language's way: 22.70, and 22,70 in Turkish, German, French,
 	/// Russian and Ukrainian; sign puts a + before a rise, for a change.  Never "-0.00".
@@ -311,13 +314,23 @@ namespace UIStyle
 	/// a ping light for a round trip in milliseconds, the lobby's rule (LobbyPingImage) on
 	/// TheGameSpyConfig's cut-offs: Ping03 good, Ping02 middling, Ping01 bad; NULL for an unknown (< 0)
 	const Image *pingImage( Int ms );
-	/// a nick's zerohour.gg badges (OnlineBadgesOf) as a row of icons size square, a fifth of size apart:
-	/// the supporter grade, Bug Hunter, Special Thanks, the first most of them.  The row's width, 0 for
-	/// none or offline
-	Int badgesWidth( const AsciiString &nick, Int size, Int most = 3 );
+	/// a nick's zerohour.gg badges (OnlineBadgesOf): for an admin, the crimson-gold ADMIN pill followed by
+	/// the command shield, then supporter grade, Bug Hunter, Special Thanks, up to most icons.  The row's
+	/// width, 0 for none or offline
+	Int badgesWidth( const AsciiString &nick, Int size, Int most = 4 );
 	/// that row drawn from x with its middle on middle; its width, 0 when nothing was drawn.  Client
 	/// drawing only: a badge never reaches game logic
-	Int drawBadges( const AsciiString &nick, Int x, Int middle, Int size, Int most = 3 );
+	Int drawBadges( const AsciiString &nick, Int x, Int middle, Int size, Int most = 4 );
+	/// the room a player's platform mark (NetPlatform.h's letter, ReforgedPlatforms.ini) takes before his name
+	/// at size, the gap after it included; 0 for an unknown platform, which draws nothing
+	Int platformRoom( char platform, Int size );
+	/// that mark drawn size square from x with its middle on middle, in color; returns platformRoom.  Client
+	/// drawing only: a platform never reaches game logic
+	Int drawPlatform( char platform, Int x, Int middle, Int size, Color color );
+	/// spaces in font at least platformRoom wide, for a name drawn by a gadget to start clear of the mark
+	UnicodeString platformSpaces( char platform, Int size, GameFont *font );
+	/// TRUE when the nick's online card carries the admin badge (client drawing only)
+	Bool isAdminNick( const AsciiString &nick );
 	/// the server the client is on, as every online page's subtitle has it: "<name> · <city> · 38 ms",
 	/// each part left out while unknown, empty with no server
 	UnicodeString onlineServerLine( void );
@@ -459,6 +472,12 @@ namespace UIStyle
 	/// 20 px off each corner, one cyan accent over the title.  panel is on the screen; the ticks are
 	/// placed by the board's scale.  It dims the world outside the panel itself (dimOutside 120).
 	void frameA( const IRegion2D &panel );
+	/** Touch mode's frame A: the same edge, scale and accent drawn wholly inside panel, so a panel on
+		* the safe area puts nothing in the side inset or past the screen's edge.  The edge stands in by
+		* its own glow, the ticks point inward, the corners' returns are a heavier L on the corner itself
+		* and the accent hangs under the top edge.  outsideAlpha dims the screen round the panel (0 none):
+		* a sheet's 240 leaves the inset strips dark, nothing of the screen beneath at its sides. */
+	void frameTouch( const IRegion2D &panel, Int outsideAlpha );
 	/// the length at 1080 of the tick index steps of 8 px from the corner: 14, 8 or 4
 	Int frameTickLength( Int index );
 	const Int FRAME_TICK_STEP = 8;
@@ -527,6 +546,10 @@ namespace UIStyle
 		* line stands alone on its own.  measure is the font's width on screen (or a test's rule). */
 	void wrapLines( const UnicodeString &text, Int widest, TextMeasure measure, void *context,
 		std::vector< UnicodeString > &lines );
+	/** wrapLines kept to at most mostLines, every line no wider than widest: what runs past the last
+		* line joins it, and a line still too wide is shortened by abbreviate.  language is a TextLanguage. */
+	void wrapFitted( const UnicodeString &text, Int widest, Int mostLines, Int language, TextMeasure measure,
+		void *context, std::vector< UnicodeString > &lines );
 	/** The box's shell on the screen: over a menu the screen steps back (veil 150), then the
 		* glass (black 200), frame A, the title in MENU_TEXT_BOX_TITLE bold capitals from the top
 		* left and the lit FRAME rule under the title band.  title may be NULL (the Victory band).

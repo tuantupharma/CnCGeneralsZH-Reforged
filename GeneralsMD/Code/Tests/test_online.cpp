@@ -22,6 +22,8 @@
 #include "GameNetwork/Online/OnlineConnection.h"
 #include "GameNetwork/Online/OnlineSession.h"
 #include "GameNetwork/GameInfo.h"
+#include "GameNetwork/LANAPI.h"
+#include "GameNetwork/NetPlatform.h"
 #include "Common/InstallFiles.h"
 #include "GameClient/TankSkin.h"
 #include "Common/MultiplayerSettings.h"
@@ -620,6 +622,37 @@ TEST(online_tls_loopback_against_the_test_ca)
 	CHECK( !server.received.empty() && parseText( server.received.substr( 0, server.received.size() - 1 ), first ) );
 	CHECK( first.type() == "hello" );
 	CHECK_EQ( first.getInt( "ini" ), 0x9ABCDEF0LL );
+}
+
+// a port the network refuses (nothing listens on 1) is followed by the fallback, where the server is
+TEST(online_tls_falls_back_to_the_second_port)
+{
+	CHECK( pki().ok );
+	TestServer server;
+	CHECK( server.start() );
+	if (!pki().ok || server.port == 0)
+		return;
+
+	OnlineConnection c;
+	CHECK( c.connect( "127.0.0.1", 1, pki().caPem, server.port ) );
+	OnlineMessage hello;
+	hello.setString( "t", "hello" );
+	CHECK( c.send( hello ) );		// the test server answers once it has a line
+	const std::vector<OnlineMessage> got = collect( c );
+	CHECK( !got.empty() && got[ 0 ].type() == "welcome" );
+	if (!c.error().empty())
+		printf( "  error: %s\n", c.error().c_str() );
+	c.close();
+	if (server.thread.joinable())
+		server.thread.join();
+	CHECK_EQ( server.handshake, 0 );
+
+	// no fallback: the refusal is the error
+	OnlineConnection d;
+	CHECK( d.connect( "127.0.0.1", 1, pki().caPem, 0 ) );
+	collect( d );
+	CHECK_EQ( d.state(), OnlineConnection::CLOSED );
+	CHECK( d.error().find( "could not reach 127.0.0.1:1" ) == 0 );
 }
 
 TEST(online_tls_refuses_a_server_the_ca_did_not_sign)
@@ -1234,7 +1267,7 @@ TEST(online_adapter_quick_match)
 	widen.peerRequestType = PeerRequest::PEERREQUEST_WIDENQUICKMATCHSEARCH;
 	rig.peer->addRequest( widen );
 	CHECK_STR( rig.sentType( 1 ).c_str(), "qm.widen" );
-	// side -25 is a Random pool (America and Turkiye): this binary has no template store, so a pool is the
+	// side -25 is a Random pool (two armies, mask 0x9): this binary has no template store, so a pool is the
 	// one kind of side that reaches the seat unchanged here
 	rig.feed( "{\"t\":\"qm.matched\",\"match\":\"q1\",\"seed\":77,\"mapIdx\":1,\"nicks\":[\"Tank\",\"Kim\"],\"ids\":[7,9],\"vips\":[167772163,167772162],\"sides\":[-25,-1],\"colors\":[3,-1],\"skins\":[\"K1.3\",\"\"]}" );
 
@@ -1268,7 +1301,7 @@ TEST(online_adapter_quick_match_reveal_waits_for_game_start)
 {
 	AdapterRig rig;
 	rig.login();
-	const char *matchedLine = "{\"t\":\"qm.matched\",\"match\":\"q2\",\"seed\":5,\"mapIdx\":0,\"nicks\":[\"Tank\",\"Kim\"],\"ids\":[7,9],"
+	const char *matchedLine = "{\"t\":\"qm.matched\",\"match\":\"q2\",\"seed\":5,\"mapIdx\":4,\"nicks\":[\"Tank\",\"Kim\"],\"ids\":[7,9],"
 		"\"vips\":[167772163,167772162],\"sides\":[-1,-1],\"colors\":[-1,-1],\"server\":\"Frankfurt\",\"revealMs\":3000,"
 		"\"opponents\":[{\"nick\":\"Kim\",\"rating\":31,\"tier\":\"major\"}]}";
 
@@ -1277,6 +1310,7 @@ TEST(online_adapter_quick_match_reveal_waits_for_game_start)
 	OnlineMatchReveal rev;
 	CHECK( OnlineGetMatchReveal( rev ) );
 	CHECK_EQ( rev.revealMs, 3000 );
+	CHECK_EQ( rev.mapIdx, 4 );		// the found page shows the pool map the server drew
 	CHECK_STR( rev.server.str(), "Frankfurt" );
 	CHECK_EQ( rev.opponents.size(), (size_t)1 );
 	if (!rev.opponents.empty())
@@ -1730,6 +1764,118 @@ TEST(online_adapter_badges_on_cards_and_chat)
 	CHECK( OnlineGetPlayerInfo( "Kim", kim ) );
 	CHECK_STR( kim.badges.str(), "" );		// hidden on the site since
 	rig.peerResponses();
+}
+
+/* The platform letter: the hello says ours, a whole card carries a player's as "plat", absent is none, and a
+	 letter this build has no mark for reads as none. */
+TEST(online_adapter_platform_on_hello_and_cards)
+{
+	const OnlineMessage hello = OnlineHelloLine( 1, 2, "test" );
+	CHECK( hello.getString( "plat" ).size() == 1 && NetPlatformValid( hello.getString( "plat" )[0] ) == NetLocalPlatform() );
+
+	AdapterRig rig;
+	rig.login();
+	rig.feed( "{\"t\":\"room\",\"id\":\"lobby1\",\"ids\":[7,9,11,12],\"nicks\":[\"Tank\",\"Kim\",\"Old\",\"Odd\"],"
+		"\"players\":[{\"id\":7,\"nick\":\"Tank\"},{\"id\":9,\"nick\":\"Kim\",\"plat\":\"l\"},{\"id\":11,\"nick\":\"Old\"},{\"id\":12,\"nick\":\"Odd\",\"plat\":\"z\"}]}" );
+	rig.peerResponses();
+	CHECK_EQ( (Int)OnlinePlatformOf( "Kim" ), (Int)'l' );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Old" ), 0 );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Odd" ), 0 );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Nobody" ), 0 );
+	// a stats answer leaves it; the next whole card says it again or clears it
+	rig.feed( "{\"t\":\"stats\",\"id\":9,\"nick\":\"Kim\",\"wins\":5,\"losses\":2}" );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Kim" ), (Int)'l' );
+	rig.feed( "{\"t\":\"player\",\"room\":\"lobby1\",\"id\":9,\"nick\":\"Kim\",\"ping\":30,\"plat\":\"a\"}" );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Kim" ), (Int)'a' );
+	rig.feed( "{\"t\":\"player\",\"room\":\"lobby1\",\"id\":9,\"nick\":\"Kim\",\"ping\":30}" );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Kim" ), 0 );
+	// a stats answer for one signed in says his platform; an older server's says nothing and leaves it
+	rig.feed( "{\"t\":\"stats\",\"id\":9,\"nick\":\"Kim\",\"wins\":5,\"losses\":2,\"plat\":\"m\"}" );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Kim" ), (Int)'m' );
+	rig.feed( "{\"t\":\"stats\",\"id\":9,\"nick\":\"Kim\",\"wins\":5,\"losses\":2}" );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Kim" ), (Int)'m' );
+	// the site's badges on a stats answer reach the card (an admin's ADMIN pill); absent leaves them
+	CHECK( !OnlineBadgesOf( "Kim" ).admin );
+	rig.feed( "{\"t\":\"stats\",\"id\":9,\"nick\":\"Kim\",\"wins\":5,\"losses\":2,\"badges\":\"a s2\"}" );
+	CHECK( OnlineBadgesOf( "Kim" ).admin );
+	CHECK_EQ( OnlineBadgesOf( "Kim" ).supporter, 2 );
+	rig.feed( "{\"t\":\"stats\",\"id\":9,\"nick\":\"Kim\",\"wins\":5,\"losses\":2}" );
+	CHECK( OnlineBadgesOf( "Kim" ).admin );
+	rig.peerResponses();
+}
+
+/* A signed-in friend's row carries his platform: the friends list draws it and the card falls back on it
+	 for a friend never met in a room.  Offline, an older server or a letter we do not know: none. */
+static void friendsLogin( AdapterRig &rig, bool friends );
+TEST(online_friend_rows_carry_the_platform)
+{
+	AdapterRig rig;
+	friendsLogin( rig, true );
+	rig.feed( "{\"t\":\"friends\",\"rows\":["
+		"{\"id\":9,\"nick\":\"Rex\",\"status\":\"accepted\",\"presence\":\"lobby\",\"plat\":\"a\",\"badges\":\"a h\"},"
+		"{\"id\":8,\"nick\":\"amy\",\"status\":\"accepted\",\"presence\":\"offline\",\"plat\":\"w\",\"badges\":\"a\"},"
+		"{\"id\":7,\"nick\":\"Old\",\"status\":\"accepted\",\"presence\":\"online\"},"
+		"{\"id\":6,\"nick\":\"Odd\",\"status\":\"accepted\",\"presence\":\"online\",\"plat\":\"zz\"}]}" );
+	std::vector<OnlineFriend> f;
+	OnlineGetFriends( f );
+	std::map<std::string, Int> platformOf;
+	for (size_t each = 0; each < f.size(); ++each)
+		platformOf[f[each].nick.str()] = f[each].platform;
+	CHECK_EQ( platformOf["Rex"], (Int)'a' );
+	CHECK_EQ( platformOf["amy"], 0 );
+	CHECK_EQ( platformOf["Old"], 0 );
+	CHECK_EQ( platformOf["Odd"], 0 );
+	CHECK_EQ( (Int)OnlinePlatformOf( "rex" ), (Int)'a' );		// no card, the row answers, case aside
+	CHECK_EQ( (Int)OnlinePlatformOf( "amy" ), 0 );
+	// his badges go onto his card, where the friends list and the card draw the ADMIN pill; offline says nothing
+	CHECK( OnlineBadgesOf( "Rex" ).admin && OnlineBadgesOf( "Rex" ).hunter );
+	CHECK( !OnlineBadgesOf( "amy" ).admin );
+	CHECK( !OnlineBadgesOf( "Old" ).admin );
+
+	// he moves to Linux and back out: the pushed row says so, and the serial moves for the list to redraw
+	const UnsignedInt before = OnlineGetFriends( f );
+	rig.feed( "{\"t\":\"friend\",\"id\":9,\"nick\":\"Rex\",\"status\":\"accepted\",\"presence\":\"lobby\",\"plat\":\"l\"}" );
+	CHECK( OnlineGetFriends( f ) != before );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Rex" ), (Int)'l' );
+	rig.feed( "{\"t\":\"friend\",\"id\":9,\"nick\":\"Rex\",\"status\":\"accepted\",\"presence\":\"offline\",\"plat\":\"l\"}" );
+	CHECK_EQ( (Int)OnlinePlatformOf( "Rex" ), 0 );
+	rig.peerResponses();
+}
+
+/* The LAN carries the platform in the byte after the always empty host name: ours goes out there, a newer
+	 sender's is kept by its address, and an older build's 0 or a datagram too short to hold it is none. */
+struct LANPlatformProbe : public LANAPI
+{
+	using LANAPI::notePlatform;
+};
+
+TEST(lan_platform_rides_after_the_empty_host_name)
+{
+	AdapterRig boot;		// the memory manager
+	LANPlatformProbe *lan = new LANPlatformProbe;
+	LANMessage msg;
+	memset( &msg, 0x55, sizeof(msg) );
+	lan->fillInLANMessage( &msg );
+	CHECK_EQ( (Int)msg.hostName[0], 0 );		// an older build reads an empty host name, as before
+	CHECK_EQ( (Int)((const unsigned char *)&msg)[LAN_PLATFORM_OFFSET], (Int)NetLocalPlatform() );
+
+	const UnsignedInt peer = 0x0A000002;
+	CHECK_EQ( (Int)lan->getPlatform( peer ), 0 );
+	msg.hostName[1] = 'm';
+	lan->notePlatform( &msg, sizeof(msg), peer );
+	CHECK_EQ( (Int)lan->getPlatform( peer ), (Int)'m' );
+	CHECK_EQ( (Int)lan->getPlatform( lan->GetLocalIP() ), (Int)NetLocalPlatform() );
+	lan->notePlatform( &msg, LAN_PLATFORM_OFFSET, peer );		// too short to carry it
+	CHECK_EQ( (Int)lan->getPlatform( peer ), 0 );
+	msg.hostName[1] = 'm';
+	lan->notePlatform( &msg, sizeof(msg), peer );
+	msg.hostName[1] = 0;		// an older build
+	lan->notePlatform( &msg, sizeof(msg), peer );
+	CHECK_EQ( (Int)lan->getPlatform( peer ), 0 );
+	msg.hostName[1] = 'q';
+	lan->notePlatform( &msg, sizeof(msg), peer );
+	CHECK_EQ( (Int)lan->getPlatform( peer ), 0 );
+	delete lan;
 }
 
 TEST(online_adapter_proto2_room_cards_and_case)

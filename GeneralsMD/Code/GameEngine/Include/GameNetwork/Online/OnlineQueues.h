@@ -192,10 +192,6 @@ struct OnlineReport
 	OnlineReport();
 };
 Bool OnlineSendReport( const OnlineReport &report );	///< TRUE when it went out, FALSE for no match or one already reported
-/* The Quick Match the last game.start named was called off before it loaded (WOLQuickMatchMenu's map
-	 check): qm.abort, which the server takes as leaving inside its grace, a no contest. Nothing for no
-	 match or one already reported; an older server answers an error that is only logged. */
-void OnlineCallOffQuickMatch( const char *reason );
 
 /* Only a Quick Match's replay goes up: the server keeps no other.  An internet game's recording calls
 	 OnlineClaimQuickMatch as it starts and gets the qm.matched id waiting for a recording, or empty for a
@@ -243,24 +239,27 @@ struct OnlinePlayerInfo
 	Int aiGames;
 	Int aiWins;
 	AsciiString badges;				///< the zerohour.gg badges, "s3 h t" (OnlineParseBadges), empty for none
+	char platform;						///< the platform letter his client told the server (NetPlatform.h), 0 for none
 	UnsignedInt serial;				///< moves on whenever this player's numbers change: redraw on it, not on everyone's
 
 	OnlinePlayerInfo();
 };
 
-/* The badges a player shows on zerohour.gg, read from the server's "s3 h t": a supporter grade 1-6 (0 for
+/* The badges a player shows on zerohour.gg, read from the server's "a s3 h t": admin, a supporter grade 1-6 (0 for
 	 none), Bug Hunter, Special Thanks.  Client drawing only: never in game logic, a replay or the CRC.  A token
 	 this build does not know is skipped. */
 struct OnlineBadges
 {
+	Bool admin;
 	Int supporter;
 	Bool hunter;
 	Bool thanks;
-	Int count( void ) const { return ( supporter > 0 ? 1 : 0 ) + ( hunter ? 1 : 0 ) + ( thanks ? 1 : 0 ); }
-	OnlineBadges() : supporter( 0 ), hunter( FALSE ), thanks( FALSE ) {}
+	Int count( void ) const { return ( admin ? 1 : 0 ) + ( supporter > 0 ? 1 : 0 ) + ( hunter ? 1 : 0 ) + ( thanks ? 1 : 0 ); }
+	OnlineBadges() : admin( FALSE ), supporter( 0 ), hunter( FALSE ), thanks( FALSE ) {}
 };
 OnlineBadges OnlineParseBadges( const AsciiString &badges );
 OnlineBadges OnlineBadgesOf( const AsciiString &nick );		///< the nick's card's badges, none while offline or unheard
+char OnlinePlatformOf( const AsciiString &nick );		///< the nick's card's platform letter (NetPlatform.h), 0 while offline, unheard or from an older server
 Bool OnlineGetPlayerInfo( const AsciiString &nick, OnlinePlayerInfo &out );		///< FALSE: nothing heard about the nick (any case)
 void OnlineRequestStats( const AsciiString &nick );		///< stats{nick}; the answer lands in OnlineGetPlayerInfo
 UnsignedInt OnlinePlayerInfoSerial( void );						///< moves on whenever a player's numbers change
@@ -316,6 +315,7 @@ struct OnlineMatchReveal
 	Int revealMs;
 	Bool hasChance;						///< qm.matched carried chance (an older server does not)
 	Real chance;							///< the local player's win chance, 0 to 1
+	Int mapIdx;								///< qm.matched's index into the Quick Match pool, -1 for none
 	/* The match speed, percent of retail: qm.matched's speed (100 from an older server), then qm.speed's.
 		 When the picks differ the slower player is asked (speedAsk, the faster pick) while the faster one waits
 		 (speedWait); speedFinal says qm.speed came, after which the reveal's countdown starts again. */
@@ -605,6 +605,25 @@ AsciiString OnlineGetLastAIMatchId( void );
 	 comes back finds them before any replay names the match. */
 AsciiString OnlineCurrentMatchId( void );
 
+/* Co-op missions (COOP-MISSIONS.md), on a server whose welcome said coop:1.  A track is a campaign's or a
+	 Challenge general's lower-case campaign name ("usa", "gen_china", "challenge_3"); its count is the missions
+	 won in order, so mission index n is open while n <= count.  OnlineRequestMissions sends missions.get;
+	 OnlineGetMissionsDone reads what the server last said (0 for a track it never named) and returns a serial
+	 that moves on with each answer.  OnlineReportMissionWon sends mission.done{track, index + 1}; the server
+	 keeps the larger.  A mission the hub starts alone is live (OnlineSetMissionLive) until the hub opens again:
+	 its win goes up from the score screen. */
+Bool OnlineCoopAvailable( void );
+/// the server's welcome said koth:1, so a King of the Hill or Deathmatch room may be hosted on it
+Bool OnlineKothAvailable( void );
+void OnlineRequestMissions( void );
+UnsignedInt OnlineGetMissionsDone( const AsciiString &track, Int &done );
+void OnlineReportMissionWon( const AsciiString &campaign, Int index );
+/// the server's own answer (missions{} or mission{}) says the campaign's track has done or more stored: what its
+/// co-op gate will read, where OnlineGetMissionsDone already counts our report in flight
+Bool OnlineMissionStored( const AsciiString &campaign, Int done );
+void OnlineSetMissionLive( Bool live );
+Bool OnlineIsMissionLive( void );
+
 /* The mode the custom lobby's Host button was answered with is TheHostGameMode (GUIUtil.h).  It goes out
 	 in game.host, the host popup leaves Limit Armies out under Direct Strike, and the staging room the host
 	 opens stands on that mode's map from the start.  A joiner reads the mode off the host's map instead
@@ -632,6 +651,7 @@ struct OnlineFriend
 	UnicodeString roomName;
 	Bool joinable;						///< the room has a free seat and has not started
 	Bool locked;							///< the room has a password (an invite waives it)
+	char platform;						///< a signed-in friend's platform letter (NetPlatform.h), 0 for none
 };
 /* Every row, accepted friends first, then requests to us, ours out, blocked; by nick inside each.  Returns
 	 a serial that moves on with every change (0 before any list this sign-in). */
@@ -661,6 +681,7 @@ Bool OnlineInviteByNickAvailable( void );
 /// the serial of the last refused friend or invite request (moves on with each, whoever takes it) and its for
 UnsignedInt OnlinePeekFriendError( AsciiString &forWhat );
 void OnlineInviteFriend( Int to );					///< invite{to,game} from the staging room we sit in, invite{to} into our Team vs AI party outside one
+void OnlineInviteCoopMate( void );					///< invite{mate,game}: the partner of our last co-op mission into the room we sit in
 /* Answers an invite and forgets it.  ok joins that room as a game.join does, the password waived: the
 	 answers are game.join's (PEERRESPONSE_JOINSTAGINGROOM, a refusal as its failure), so the screen that
 	 accepts leaves its own room first, as before any join.  An invite already gone answers invite.gone. */

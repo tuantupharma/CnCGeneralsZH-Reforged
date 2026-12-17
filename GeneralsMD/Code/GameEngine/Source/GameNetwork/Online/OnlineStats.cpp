@@ -30,6 +30,7 @@
 #include "GameLogic/AI.h"
 #include "GameNetwork/GameSpyOverlay.h"
 #include "GameNetwork/Online/OnlineSession.h"
+#include "GameNetwork/NetPlatform.h"
 #include "zhio.h"
 
 #include <ctype.h>
@@ -185,17 +186,6 @@ Bool OnlineSendReport( const OnlineReport &report )
 	return TRUE;
 }
 
-void OnlineCallOffQuickMatch( const char *reason )
-{
-	OnlineSession &s = OnlineSession::get();
-	if (s.matchId.empty() || s.matchId == s.reportedMatch)
-		return;
-	s.quickMatch.clear();		// nothing was recorded, so no replay goes up under it
-	OnlineMessage m;
-	m.setString( "t", "qm.abort" ).setString( "match", s.matchId ).setString( "reason", reason );
-	s.send( m );
-}
-
 //-------------------------------------------------------------------------------------------------
 // the replay
 //-------------------------------------------------------------------------------------------------
@@ -285,7 +275,7 @@ void OnlineSendReplay( const char *match, const AsciiString &path )
 
 OnlinePlayerInfo::OnlinePlayerInfo() :
 	ping( -1 ), hasRating( FALSE ), rating( 0 ), exactRating( 0.0f ), hasElo( FALSE ), elo( 0.0f ), games( -1 ), wins( -1 ), losses( -1 ), rank( 0 ),
-	notOnline( FALSE ), hasStats( FALSE ), hasAIRating( FALSE ), aiRating( 0.0f ), aiGames( 0 ), aiWins( 0 ), serial( 0 )
+	notOnline( FALSE ), hasStats( FALSE ), hasAIRating( FALSE ), aiRating( 0.0f ), aiGames( 0 ), aiWins( 0 ), platform( 0 ), serial( 0 )
 {
 }
 
@@ -328,7 +318,24 @@ Bool OnlineGetPlayerInfo( const AsciiString &nick, OnlinePlayerInfo &out )
 	out.aiGames = (Int)c.aiGames;
 	out.aiWins = (Int)c.aiWins;
 	out.badges = c.badges.c_str();
+	out.platform = c.platform.size() == 1 ? NetPlatformValid( c.platform[0] ) : 0;
 	return TRUE;
+}
+
+char OnlinePlatformOf( const AsciiString &nick )
+{
+	if (!OnlineIsEnabled() || nick.isEmpty())
+		return 0;
+	OnlinePlayerInfo info;
+	if (OnlineGetPlayerInfo( nick, info ) && info.platform)
+		return info.platform;
+	// no card yet (a friend never met in a room): his friend row carries it while he is signed in
+	const std::string key = OnlineNickKey( nick.str() );
+	const OnlineSession &s = OnlineSession::get();
+	for (std::map<long long, OnlineFriendRow>::const_iterator it = s.friendRows.begin(); it != s.friendRows.end(); ++it)
+		if (OnlineNickKey( it->second.nick ) == key && it->second.plat.size() == 1)
+			return NetPlatformValid( it->second.plat[0] );
+	return 0;
 }
 
 OnlineBadges OnlineParseBadges( const AsciiString &badges )
@@ -338,7 +345,9 @@ OnlineBadges OnlineParseBadges( const AsciiString &badges )
 	while (rest.nextToken( &token, " " ))
 	{
 		const char *t = token.str();
-		if (t[ 0 ] == 's' && t[ 1 ] >= '1' && t[ 1 ] <= '6' && t[ 2 ] == 0)
+		if (token == "a")
+			out.admin = TRUE;
+		else if (t[ 0 ] == 's' && t[ 1 ] >= '1' && t[ 1 ] <= '6' && t[ 2 ] == 0)
 			out.supporter = t[ 1 ] - '0';
 		else if (token == "h")
 			out.hunter = TRUE;
@@ -593,6 +602,7 @@ Bool OnlineGetMatchReveal( OnlineMatchReveal &out )
 	out.revealMs = 0;
 	out.hasChance = FALSE;
 	out.chance = 0.0f;
+	out.mapIdx = -1;
 	out.speed = RETAIL_GAME_SPEED_PERCENT;
 	out.speedAsk = out.speedWait = 0;
 	out.speedFinal = FALSE;
@@ -608,6 +618,7 @@ Bool OnlineGetMatchReveal( OnlineMatchReveal &out )
 		out.opponents.push_back( ladderRow( got[i] ) );
 	out.server = s.reveal.getString( "server" ).c_str();
 	out.revealMs = (Int)s.reveal.getInt( "revealMs", 0 );
+	out.mapIdx = (Int)s.reveal.getInt( "mapIdx", -1 );
 	const OnlineValue *chance = s.reveal.find( "chance" );
 	out.hasChance = chance && chance->kind == OnlineValue::NUMBER;
 	out.chance = (Real)s.reveal.getNumber( "chance" );

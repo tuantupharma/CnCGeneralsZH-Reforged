@@ -746,7 +746,8 @@ Bool AIGroup::friend_computeGroundPath( const Coord3D *pos, CommandSourceType cm
 	if (!closeEnough) return false;
 	
 	Coord3D trunkStart = (leadVehicle != NULL) ? *leadVehicle->getPosition() : center;
-	m_groundPath = TheAI->pathfinder()->findGroundPath(&trunkStart, pos, PATH_DIAMETER_IN_CELLS, false);
+	m_groundPath = TheAI->pathfinder()->findGroundPath(&trunkStart, pos, PATH_DIAMETER_IN_CELLS, false,
+		numVehicles > 0 && numInfantry == 0);
 	return m_groundPath!=NULL;
 
 }
@@ -1152,7 +1153,18 @@ void AIGroup::friend_moveFormationToPos( const Coord3D *pos, CommandSourceType c
 {
 	Real dx, dy;
 	Coord3D center;
-	if (!getCenter( &center )) return;
+	if (!getCenter( &center ))
+	{
+		// everybody is underground: there is no formation to walk, and the click is still where
+		// each trip comes out.
+		for( std::list<Object *>::iterator heldIt = m_memberList.begin(); heldIt != m_memberList.end(); ++heldIt )
+		{
+			AIUpdateInterface *held = (*heldIt)->getAI();
+			if (held != NULL && held->hasTunnelTrip())
+				held->redirectTunnelTrip( pos, TUNNEL_TRIP_MOVE, cmdSource );
+		}
+		return;
+	}
 
 
 	PathNode *startNode = NULL;
@@ -1201,7 +1213,12 @@ void AIGroup::friend_moveFormationToPos( const Coord3D *pos, CommandSourceType c
 	{
 		if ((*i)->isDisabledByType( DISABLED_HELD ) ) 
 		{
-			continue; // don't bother telling the occupants to move.
+			// already on a tunnel trip: the new point is where it comes out.  an order here would
+			// end the trip and leave it at the mouth it is in.
+			AIUpdateInterface *held = (*i)->getAI();
+			if (held != NULL && held->hasTunnelTrip())
+				held->redirectTunnelTrip( pos, TUNNEL_TRIP_MOVE, cmdSource );
+			continue;
 		}
 		Object *theUnit = (*i);
 		AIUpdateInterface *ai = theUnit->getAIUpdateInterface();
@@ -1834,6 +1851,10 @@ static void crowdSeedLanes( std::list<Object *>& members, const Coord3D& center,
 		Object *o = *it;
 		if (o->getAIUpdateInterface() == NULL || o->isKindOf( KINDOF_IMMOBILE ))
 			continue;
+		// a held member is at a tunnel mouth.  its offset from the group is not a lane, and a
+		// selection that is entirely underground has no centre to measure one from.
+		if (o->isDisabledByType( DISABLED_HELD ))
+			continue;
 
 		LaneSeed seed;
 		seed.obj = o;
@@ -1904,7 +1925,7 @@ static void crowdSeedLanesAlongWaypoint( AIGroup *group, std::list<Object *>& me
 	/* A waypoint path in a mission is a route a scripter drew, down a road between what the cinematic
 		 puts on either side of it.  With a lane each, China's parade fanned out 80 feet across the road and
 		 off it, so the team drives its own offsets, as in EA's game. */
-	if (TheGameLogic->isInSinglePlayerGame())
+	if (TheGameLogic->isMissionGame())	// a co-op mission too (COOP-MISSIONS.md)
 		return;
 	Coord2D min, max;
 	Coord3D center;
@@ -2074,7 +2095,12 @@ void AIGroup::groupMoveToPosition( const Coord3D *p_posIn, Bool addWaypoint, Com
 		Real dx, dy;
 		if ((*i)->isDisabledByType( DISABLED_HELD ) ) 
 		{
-			continue; // don't bother telling the occupants to move.
+			// already on a tunnel trip: the click is where it comes out.  telling it to move would
+			// end the trip and leave it at the mouth it is in.  a garrison has no trip and stays put.
+			AIUpdateInterface *held = (*i)->getAI();
+			if (held != NULL && held->hasTunnelTrip())
+				held->redirectTunnelTrip( pos, TUNNEL_TRIP_MOVE, cmdSource );
+			continue;
 		}
 		if( (*i)->isKindOf( KINDOF_IMMOBILE ) )
 		{	
@@ -2502,7 +2528,10 @@ void AIGroup::groupTightenToPosition( const Coord3D *pos, Bool addWaypoint, Comm
 		Coord3D unitPos = *((*i)->getPosition());
 		if ((*i)->isDisabledByType( DISABLED_HELD ) ) 
 		{
-			continue; // don't bother telling the occupants to move.
+			AIUpdateInterface *held = (*i)->getAI();
+			if (held != NULL && held->hasTunnelTrip())
+				held->redirectTunnelTrip( pos, TUNNEL_TRIP_MOVE, cmdSource );
+			continue;
 		}
 		if( (*i)->isKindOf( KINDOF_IMMOBILE ) )
 		{	
@@ -3008,7 +3037,16 @@ void AIGroup::groupAttackMoveToPosition( const Coord3D *pos, Int maxShotsToFire,
 	{
 		Object *member = *i;
 		if (member->isDisabledByType( DISABLED_HELD ))
-			continue;			// don't bother telling the occupants to move
+		{
+			// the click, not a cell worked out from the mouth it is sitting in
+			AIUpdateInterface *held = member->getAI();
+			if (held != NULL && held->hasTunnelTrip())
+			{
+				const TunnelTripEnd tripEnd = member->isAbleToAttack() ? TUNNEL_TRIP_ATTACK_MOVE : TUNNEL_TRIP_MOVE;
+				held->redirectTunnelTrip( pos, tripEnd, cmdSource );
+			}
+			continue;
+		}
 		if (member->isKindOf( KINDOF_IMMOBILE ))
 			continue;
 		if (member->getAIUpdateInterface() == NULL)
@@ -3152,12 +3190,41 @@ void AIGroup::groupGetRepaired( Object *repairDepot, CommandSourceType cmdSource
  */
 void AIGroup::groupEnter( Object *obj, CommandSourceType cmdSource )
 {
+	// through the tunnel network when that is shorter, and in at the far end; the same rules as
+	// groupAttackMoveToPosition.  Not into a tunnel, which is the network itself.
+	const ContainModuleInterface *contain = obj->getContain();
+	const Bool tunnels = (cmdSource == CMD_FROM_PLAYER || cmdSource == CMD_FROM_AI) && (contain == NULL || !contain->isTunnelContain());
+	const Object *walker = tunnels ? tunnelWalker( m_memberList ) : NULL;
+	Object *tunnelEntrance = NULL;
+	if (walker != NULL)
+	{
+		Coord2D min, max;
+		Coord3D center;
+		getMinMaxAndCenter( &min, &max, &center );
+		const Real walkX = obj->getPosition()->x - center.x;
+		const Real walkY = obj->getPosition()->y - center.y;
+		const Real walk = (Real)sqrt( walkX * walkX + walkY * walkY );
+		tunnelEntrance = TunnelTracker::findTunnelShortcut( walker, &center, obj->getPosition(), walk );
+	}
+
 	std::list<Object *>::iterator i;
 	for( i = m_memberList.begin(); i != m_memberList.end(); ++i )
 	{
 		AIUpdateInterface *ai = (*i)->getAIUpdateInterface();
 		if (ai)
 		{
+			// already underground on a trip: it comes up near the building instead and goes in
+			if (tunnels && (*i)->isDisabledByType( DISABLED_HELD ) && ai->hasTunnelTrip())
+			{
+				ai->redirectTunnelTrip( obj->getPosition(), TUNNEL_TRIP_ENTER, cmdSource, obj->getID() );
+				continue;
+			}
+			if (tunnelEntrance != NULL && tunnelPaysFor( *i, tunnelEntrance, obj->getPosition() )
+					&& ai->takeTunnelTrip( tunnelEntrance, obj->getPosition(), TUNNEL_TRIP_ENTER, cmdSource, obj->getID() ))
+			{
+				ai->clearCrowdLane();
+				continue;
+			}
 			ai->aiEnter( obj, cmdSource );
 		}
 	}

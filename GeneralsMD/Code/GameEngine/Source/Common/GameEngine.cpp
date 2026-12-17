@@ -72,6 +72,7 @@
 #include "Common/OptionsCatalog.h"		// frameRateLimitForLevel, the picture cap's rate
 #include "Common/PerfTimer.h"
 #include "Common/JobSystem.h"
+#include "Common/CpuClusters.h"
 #include "Common/LogicThread.h"
 #include "GameLogic/TerrainLogic.h"		// -autocamera needs the map extent and the ground height
 #include "Common/RandomValue.h"
@@ -102,6 +103,8 @@
 #include "GameLogic/AI.h"
 #include "GameLogic/AIPathfind.h"		// the headless run summary reports the match's pathfinder totals
 #include "GameLogic/AodDirector.h"		// -aodlevel
+#include "GameLogic/KothDirector.h"		// -kothtarget, -kothminutes
+#include "GameLogic/DeathmatchDirector.h"		// -dmtarget, -dmminutes
 #include "GameLogic/CaveSystem.h"
 #include "GameLogic/CrateSystem.h"
 #include "GameLogic/Damage.h"
@@ -344,8 +347,9 @@ static const Int MODEL_CHECKSUM_LINE_LENGTH = 1024;
 	 the folder in Documents, which outlives every reinstall, carried a model's CRC from one install or
 	 one build into the next, and a clean install was refused every online join as "another version"
 	 until the player deleted the folder.  Format 2 also keys a line on the archive's full path, so two
-	 installs sharing one Documents folder no longer share lines either. */
-static const Int MODEL_CHECKSUM_FORMAT = 2;
+	 installs sharing one Documents folder no longer share lines either.  Format 3 hashes a model's
+	 logic view (FileSystem::modelLogicView) instead of its bytes. */
+static const Int MODEL_CHECKSUM_FORMAT = 3;
 
 static AsciiString modelChecksumCacheHeader( void )
 {
@@ -450,13 +454,15 @@ static Bool isSameFile( const FileInfo &left, const FileInfo &right )
 
 //-------------------------------------------------------------------------------------------------
 /** Every model's bones place fire points, turret pivots and dock positions in logic, so a model
-	* that differs between two machines splits their match.  Each model's bytes go into the checksum
+	* that differs between two machines splits their match.  Each model's logic view
+	* (FileSystem::modelLogicView: every chunk but the meshes that are only drawn) goes into the checksum
 	* as retail resolves it: a loose model beats every archive, and a later patch archive beats an
 	* earlier one, but a model in the fork's Reforged*.big counts as the retail copy it covers.  So
 	* the rebuilt models are a download a player may skip or switch off (Options > Detailed Models)
 	* and Classic Graphics, which mounts none of them, keeps the same checksum.  That holds because
 	* Tools/artpack.py only packs a model that keeps every retail bone where retail has it: what the
-	* logic reads of a model is its bones, never its meshes.
+	* logic reads of a model is its bones, never its meshes, a bridge's pieces excepted (their
+	* vertices give the bridge its width).
 	* Reading all of them is about 375 MB, so what a model hashed to is kept in the user folder
 	* against the size and write time of the file it came from, and read again only when that file
 	* changes.
@@ -486,6 +492,11 @@ static void checksumModels( XferCRC &xferCRC )
 	{
 		AsciiString model = files[i];
 		model.toLower();
+		// the versus load screen's hillside (LSScene) is drawn only while a match loads and no logic reads
+		// it, so a build without it still joins one with it
+		static const char SHOWCASE_SCENE_PREFIX[] = "art\\w3d\\lsscene";
+		if( i < modelCount && strncmp( model.str(), SHOWCASE_SCENE_PREFIX, sizeof( SHOWCASE_SCENE_PREFIX ) - 1 ) == 0 )
+			continue;
 
 		const Bool loose = TheLocalFileSystem->doesFileExist( model.str() );
 		// a fork texture with no loose copy is drawn from nowhere the CRC could vouch for: left out
@@ -516,7 +527,13 @@ static void checksumModels( XferCRC &xferCRC )
 				Int fileSize = file->size();
 				char *contents = file->readEntireAndClose();
 				CRC modelCRC;
-				modelCRC.computeCRC( contents, fileSize );
+				if (i < modelCount)
+				{
+					const std::string view = FileSystem::modelLogicView( contents, (UnsignedInt)fileSize );
+					modelCRC.computeCRC( view.data(), (Int)view.size() );
+				}
+				else
+					modelCRC.computeCRC( contents, fileSize );
 				delete [] contents;
 				entry.crc = modelCRC.get();
 				++modelsRead;
@@ -889,7 +906,7 @@ static void startAutoSkirmish( Int numPlayersWanted )
 			slot.setState( SLOT_PLAYER, localName );
 			slot.setName( localName );
 		}
-		else if (takeover && (TheGlobalData->m_autoSkirmishTakeoverSlot < 0 || TheGlobalData->m_autoSkirmishTakeoverSlot == i))
+		else if (takeover && (TheGlobalData->m_autoSkirmishTakeoverSlots == 0 || (TheGlobalData->m_autoSkirmishTakeoverSlots & (1u << i)) != 0))
 		{
 			slot.setState( SLOT_TAKEOVER );
 			// the one at the keyboard drives it, so it carries his name with its seat, not "Human"
@@ -958,13 +975,25 @@ static void startAutoSkirmish( Int numPlayersWanted )
 	TheSkirmishGameInfo->setDayNight( TheGlobalData->m_dayNight );
 	// -nosupplyregrow: the Supply Regrow box off for an -autoskirmish run; the replay's header carries it as RG=0
 	TheSkirmishGameInfo->setSupplyRegrow( findEarlyCommandLineOption( L"-nosupplyregrow" ) == NULL );
+	// -extremeai: the Extreme AI box for an -autoskirmish run, the computers' income bonus; without it the
+	// replay's header carries EX=0
+	TheSkirmishGameInfo->setExtremeAI( findEarlyCommandLineOption( L"-extremeai" ) != NULL );
 	// -dsmixed: Direct Strike's Mixed box for an -autoskirmish run; the replay's header carries it as MX
 	TheSkirmishGameInfo->setDirectStrikeMixed( findEarlyCommandLineOption( L"-dsmixed" ) != NULL );
 	// -aodlevel <0..6>: Art of Defense's difficulty for an -autoskirmish run, Easy without it; the replay's header carries it as AL
 	char aodLevel[ 16 ];
 	TheSkirmishGameInfo->setAodLevel( findEarlyCommandLineValue( L"-aodlevel", aodLevel, sizeof( aodLevel ) ) ? Aod_clampLevel( atoi( aodLevel ) ) : AOD_LEVEL_EASY );
+	// -kothtarget <300|600|1000|2000> and -kothminutes <0|30|60|90>: King of the Hill's room rules for an -autoskirmish
+	// run, the room's defaults without them; the replay's header carries them as KS and KM
+	char kothValue[ 16 ];
+	TheSkirmishGameInfo->setKothTarget( findEarlyCommandLineValue( L"-kothtarget", kothValue, sizeof( kothValue ) ) ? Koth_clampTarget( atoi( kothValue ) ) : (Int)KOTH_TARGET_ROOM );
+	TheSkirmishGameInfo->setKothMinutes( findEarlyCommandLineValue( L"-kothminutes", kothValue, sizeof( kothValue ) ) ? Koth_clampMinutes( atoi( kothValue ) ) : (Int)KOTH_MINUTES_ROOM );
+	// -dmtarget <200|500|1000|2000> makes an -autoskirmish run a Deathmatch on its map, -dmminutes <0|30|60|90> its limit;
+	// the replay's header carries them as DM and DL
+	TheSkirmishGameInfo->setDeathmatchTarget( findEarlyCommandLineValue( L"-dmtarget", kothValue, sizeof( kothValue ) ) ? Deathmatch_clampTarget( atoi( kothValue ) ) : 0 );
+	TheSkirmishGameInfo->setDeathmatchMinutes( findEarlyCommandLineValue( L"-dmminutes", kothValue, sizeof( kothValue ) ) ? Deathmatch_clampMinutes( atoi( kothValue ) ) : (Int)DEATHMATCH_MINUTES_ROOM );
 	TheSkirmishGameInfo->setSuperweaponRestriction( (UnsignedShort)TheGlobalData->m_superweapons );
-	TheSkirmishGameInfo->setGameSpeedPercent( TheGlobalData->m_autoSkirmishGameSpeedPercent );
+	TheSkirmishGameInfo->setGameSpeedPercent( ClampPlayerGameSpeedPercent( TheGlobalData->m_autoSkirmishGameSpeedPercent ) );	// a room's slow pick is no skirmish speed
 	if (TheGlobalData->m_startingCash > 0)
 	{
 		Money cash;
@@ -1025,10 +1054,17 @@ void GameEngine_startSkirmish( Int numPlayers )
  */
 static void startAutoNetGame( void )
 {
+	// -coop / -coopchallenge: the mission names the map, which is no multiplayer map and seats any count
+	const Bool coop = TheGlobalData->m_coopKind != GameInfo::COOP_KIND_NONE;
 	AsciiString mapName = TheGlobalData->m_mapName;
+	if (coop)
+	{
+		mapName = GameLogic_setUpCoopMission( TheGlobalData->m_coopKind, TheGlobalData->m_coopCampaign,
+			TheGlobalData->m_coopMission, TheGlobalData->m_coopDifficulty, TheGlobalData->m_coopGeneral );
+	}
 	if (mapName.isEmpty())
 	{
-		DEBUG_LOG(("-netgame: no -map was given\n"));
+		DEBUG_LOG(("-netgame: no -map was given, or -coop named no mission\n"));
 		return;
 	}
 
@@ -1038,7 +1074,7 @@ static void startAutoNetGame( void )
 		DEBUG_LOG(("-netgame: '%s' is not in the map cache\n", mapName.str()));
 		return;
 	}
-	if (!md->m_isMultiplayer)
+	if (!md->m_isMultiplayer && !coop)
 	{
 		DEBUG_LOG(("-netgame: '%s' is not a multiplayer map\n", mapName.str()));
 		return;
@@ -1054,7 +1090,7 @@ static void startAutoNetGame( void )
 	}
 
 	const Int numSeats = numSlots + TheGlobalData->m_netGameAISlots;
-	if (numSeats > md->m_numPlayers || numSeats > MAX_SLOTS)
+	if ((numSeats > md->m_numPlayers && !coop) || numSeats > MAX_SLOTS)
 	{
 		DEBUG_LOG(("-netgame: '%s' holds %d players, not %d\n", mapName.str(), md->m_numPlayers, numSeats));
 		return;
@@ -1074,6 +1110,26 @@ static void startAutoNetGame( void )
 	const Bool started = TheLAN->StartAutomatedGame( mapName, TheGlobalData->m_fixedSeed, slotIPs, numSlots,
 		TheGlobalData->m_netGameLocalSlot );
 	TheWritableGlobalData->m_netGameStarted = TRUE;
+	// the MSG_NEW_GAME it queued runs on a later pass, so the room is a co-op one by the time the logic reads it
+	if (started && coop)
+	{
+		TheLAN->GetMyGame()->setCoop( TheGlobalData->m_coopKind, TheGlobalData->m_coopCampaign,
+			TheGlobalData->m_coopMission, TheGlobalData->m_coopDifficulty, TheGlobalData->m_coopGeneral );
+	}
+	// -captain: each -teams team plays one side, its first seat's (CAPTAIN-MODE.md); every copy is given it alike
+	if (started && !coop && findEarlyCommandLineOption( L"-captain" ) != NULL)
+		TheLAN->GetMyGame()->setCaptain( TRUE );
+	// -smallmap: a builder each, no supply, derricks for income (SMALL-MAP-MODE.md), on whatever map -map names
+	if (started && !coop && findEarlyCommandLineOption( L"-smallmap" ) != NULL)
+		TheLAN->GetMyGame()->setSmallMap( TRUE );
+	// -dmtarget and -dmminutes: a Deathmatch on the -map, every copy given the same line
+	char deathmatchValue[ 16 ];
+	if (started && !coop && findEarlyCommandLineValue( L"-dmtarget", deathmatchValue, sizeof( deathmatchValue ) ))
+	{
+		TheLAN->GetMyGame()->setDeathmatchTarget( Deathmatch_clampTarget( atoi( deathmatchValue ) ) );
+		TheLAN->GetMyGame()->setDeathmatchMinutes( findEarlyCommandLineValue( L"-dmminutes", deathmatchValue, sizeof( deathmatchValue ) )
+			? Deathmatch_clampMinutes( atoi( deathmatchValue ) ) : (Int)DEATHMATCH_MINUTES_ROOM );
+	}
 
 	/* -rejoin <file> plays the match from a replay on this disk, -rejoinfrom <slot> from the one that seat
 		 sends once the room has taken this seat back.  A refused replay would start the match from frame 0
@@ -1159,6 +1215,8 @@ void GameEngine::init( int argc, char *argv[] )
 		/* THREADING-ROADMAP.md 3.1.  Started before anything can fork and joined in ~GameEngine.
 			 Costs one thread per spare core sitting on a semaphore until something uses it. */
 		JobSystem::init();
+		// the render runs here beside the tick; on a phone both belong on the fast cores (GitHub #321)
+		CpuClusters_pinThisThreadToFastCores();
 
 		// LOGIC-THREAD.md phase 1: the thread the ticks run on, always.
 		LogicThread::init();
@@ -1431,9 +1489,6 @@ void GameEngine::init( int argc, char *argv[] )
 			 one of EA's that nothing fires broke whenever a Weapon.ini left it out (the Paladin found no
 			 infantry laser and crashed); a new name here exists whatever Weapon.ini loaded. */
 		ini.load( AsciiString( "Data\\INI\\WeaponReforged.ini" ), INI_LOAD_OVERWRITE, &xferCRC );
-		/* Turkiye's own weapons.  OVERWRITE rather than MULTIFILE: a patch file may only edit a weapon
-			 that exists, and every one of these is new. */
-		ini.load( AsciiString( "Data\\INI\\TurkiyeWeaponReforged.ini" ), INI_LOAD_OVERWRITE, &xferCRC );
 		initSubsystem(TheObjectCreationListStore,"TheObjectCreationListStore", MSGNEW("GameEngineSubsystem") ObjectCreationListStore(), &xferCRC, "Data\\INI\\Default\\ObjectCreationList.ini", "Data\\INI\\ObjectCreationList.ini");
 		/* Lists EA left out or got wrong, before any object names one: a list parsed again is cleared
 			 and replaced whole, and a new name is simply added. */
@@ -1466,8 +1521,8 @@ void GameEngine::init( int argc, char *argv[] )
 		/* Mistakes in EA's data for the nine generals, patched the same way: a copy that missed the
 			 original's change, a wrong faction's sound, an icon naming an upgrade that does not exist. */
 		ini.load( AsciiString( "Data\\INI\\FixesReforged.ini" ), INI_LOAD_MULTIFILE, &xferCRC );
-		// Turkiye's objects, reskins of the American ones, so they come after the balance and fixes they copy
-		ini.load( AsciiString( "Data\\INI\\TurkiyeReforged.ini" ), INI_LOAD_MULTIFILE, &xferCRC );
+		// Small Map's buildable derrick, an ObjectReskin of EA's (SMALL-MAP-MODE.md)
+		ini.load( AsciiString( "Data\\INI\\SmallMapReforged.ini" ), INI_LOAD_MULTIFILE, &xferCRC );
 		// The general's talents, ranks 6 to 10: each card a science and whatever it grants
 		ini.load( AsciiString( "Data\\INI\\TalentsReforged.ini" ), INI_LOAD_MULTIFILE, &xferCRC );
 		/* The Apocalypse mode's zombies, their locomotors and weapons: every name new, so OVERWRITE,
@@ -1745,6 +1800,10 @@ void GameEngine::init( int argc, char *argv[] )
 		{
 			RELEASE_CRASHLOCALIZED("ERROR:D3DFailurePrompt", "ERROR:D3DFailureMessage");
 		}
+		if (ec == ERROR_OUT_OF_MEMORY)
+		{
+			ReleaseCrashOutOfMemory("GameEngine::init");
+		}
 		/* Anything else stops here as well.  Running on means running frames against subsystems that
 			 were never built, and the access violation that follows names update() instead of the real
 			 failure - which is how a bad -map argument came to read as "the game crashed on quit". */
@@ -1937,11 +1996,20 @@ Int GameEngine_matchFramesPerSecond( void )
 	return fps > 1000 ? 1000 : fps;
 }
 
+Int GameEngine_roomFramesPerSecond( Int roomSpeedPercent )
+{
+	const Int fps = GameEngine_matchFramesPerSecond();
+	if (!GameSpeed_isRoomSlow( roomSpeedPercent ))
+		return fps;
+	const Int slowed = ( fps * roomSpeedPercent + RETAIL_GAME_SPEED_PERCENT / 2 ) / RETAIL_GAME_SPEED_PERCENT;
+	return slowed > 0 ? slowed : 1;
+}
+
 void GameEngine_appendNewGameRates( GameMessage *msg, Int gameSpeedPercent )
 {
 	DEBUG_ASSERTCRASH( msg->getArgumentCount() == 3, ("MSG_NEW_GAME's rates go after its mode, difficulty and rank points") );
-	msg->appendIntegerArgument( GameEngine_matchFramesPerSecond() );
-	msg->appendIntegerArgument( ClampPlayerGameSpeedPercent( gameSpeedPercent ) );
+	msg->appendIntegerArgument( GameEngine_roomFramesPerSecond( gameSpeedPercent ) );
+	msg->appendIntegerArgument( ClampPlayerGameSpeedPercent( GameSpeed_ofRoomPick( gameSpeedPercent ) ) );
 }
 
 Int GameEngine_missionFramesPerSecond( Int askedRetailFps, Int matchFps )
@@ -1986,11 +2054,11 @@ static Bool lastPassWasFast( void );	// below, beside s_passWasFast
 	 recorded (or the speed keys' share of that), so their animations follow the pacer as a mission's do,
 	 both ways.  A pass that ran a tick a pass (replay fast-forward, a seek, -turbo, -headless) has no
 	 pacer and keeps the wall clock, 1, so a -turbo proof shot keeps its animation phase.  A network game
-	 keeps the native tick. */
+	 follows its room's rate the same way: the native tick, or fewer at a room's slow pick (0.5x is 15). */
 Real GameEngine_missionTimeRate( void )
 {
-	if (TheGameLogic == NULL || TheNetwork != NULL || lastPassWasFast()
-			|| !( TheGameLogic->isInSinglePlayerGame() || TheGameLogic->isInSkirmishGame() || TheGameLogic->isInReplayGame() ))
+	if (TheGameLogic == NULL || lastPassWasFast()
+			|| !( TheNetwork != NULL || TheGameLogic->isInSinglePlayerGame() || TheGameLogic->isInSkirmishGame() || TheGameLogic->isInReplayGame() ))
 		return 1.0f;
 	const Int fps = pacedFramesPerSecond( TheGameEngine->getFramesPerSecondLimit() );
 	return fps > 0 ? (Real)fps / (Real)LOGICFRAMES_PER_SECOND : 1.0f;
@@ -3394,6 +3462,10 @@ void GameEngine::planLogicPass( LogicPassPlan &plan )
 #endif
 	fastMode = fastMode || TheTacticalView->getTimeMultiplier() > 1 || TheScriptEngine->isTimeFast();
 
+	/* Space in a mission's scripted scene: the scene a logic frame a pass until it hands the controls back.
+		 A single-player mission alone, so no network owns the clock (CutsceneSkip_available). */
+	fastMode = fastMode || CutsceneSkip_active();
+
 	/* -headless has no picture to pace the tick against and nobody watching it go by, so it runs
 		 a logic frame every pass and the match plays out as fast as the machine manages.  Same
 		 branch as fast-forward, different reason: this one is not a cheat, it is the whole point
@@ -4128,6 +4200,10 @@ void GameEngine::execute( void )
 					}
 					catch (ErrorCode ec)
 					{
+						if (ec == ERROR_OUT_OF_MEMORY)
+						{
+							ReleaseCrashOutOfMemory("GameEngine::update");
+						}
 						snprintf( why, sizeof(why), "Uncaught ErrorCode 0x%08x in GameEngine::update", (UnsignedInt)ec );
 					}
 					// The INI_* codes are an unnamed enum, so the ErrorCode catch does not take them: a

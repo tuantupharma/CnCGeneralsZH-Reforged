@@ -512,6 +512,9 @@ Int parseRandomMap(char *args[], int num)
 	if (num > eaten && RandomMapGenerator::styleNamed( args[eaten] ) != 0)
 		settings.m_style = RandomMapGenerator::styleNamed( args[eaten++] );
 
+	if (num > eaten && RandomMapGenerator::themeNamed( args[eaten] ) != 0)
+		settings.m_theme = RandomMapGenerator::themeNamed( args[eaten++] );
+
 	// template:<shipped map> - underscores for its spaces, or the name quoted as the next argument
 	const char *const templatePrefix = "template:";
 	const Int templatePrefixLength = (Int)strlen( templatePrefix );
@@ -1462,6 +1465,7 @@ Int parseAIKnobsOff(char *args[], int num)
 		Int mask2 = 0;
 		if (strstr(names.str(), "brokecenter")) mask2 |= AIKNOB2_BROKE_CENTER;
 		if (strstr(names.str(), "builders")) mask2 |= AIKNOB2_BUILDERS;
+		if (strstr(names.str(), "placewait")) mask2 |= AIKNOB2_PLACEMENT_WAIT;
 		TheWritableGlobalData->m_aiKnobsOffMask2 = mask2;
 	}
 	return 3;
@@ -2021,6 +2025,35 @@ Int parseMouseStyle(char *args[], int num)
 	return 1;
 }
 
+/* -touch: the twin-thumb touch controls Android has by default (TouchControls.h), to try them on a
+	 desktop.  The mouse's left button is the first finger there on every build, as SDL's first finger is
+	 on a phone; -control's touch verbs put more fingers down.  -touch off takes them away on a phone.
+	 -touch pc and -touch android pick the layout for the run over Options.ini's TouchLayout (and so skip
+	 the first-run question): pc is the desktop Classic bar with a finger as the mouse. */
+Int parseTouchControls(char *args[], int num)
+{
+	if (TheWritableGlobalData)
+	{
+		const Bool off = num > 1 && strcasecmp(args[1], "off") == 0;
+		TheWritableGlobalData->m_touchControls = !off;
+		if (off)
+			return 2;
+		if (num > 1 && strcasecmp(args[1], "pc") == 0)
+		{
+			TheWritableGlobalData->m_touchLayout = TOUCH_LAYOUT_PC;
+			TheWritableGlobalData->m_touchLayoutFromCommandLine = TRUE;
+			return 2;
+		}
+		if (num > 1 && strcasecmp(args[1], "android") == 0)
+		{
+			TheWritableGlobalData->m_touchLayout = TOUCH_LAYOUT_ANDROID;
+			TheWritableGlobalData->m_touchLayoutFromCommandLine = TRUE;
+			return 2;
+		}
+	}
+	return 1;
+}
+
 /* -dx11dump <directory>: write every program the Direct3D 11 backend generates into that
 	 * directory as it is built, named by the order it was built in with the state it came from on
 	 * its first line.  A generated program that draws the wrong thing cannot be read any other way:
@@ -2438,7 +2471,7 @@ Int parseAIPersonaAll(char *args[], int num)
 
 	 -takeover <slot> empties that one seat and leaves the AI in the others: a scenario then plays one
 	 side by hand against a computer that plays the whole game, which is how an AI is asked what it
-	 does about a given army. */
+	 does about a given army.  A list, -takeover 1,3, empties those seats and leaves the AI in the rest. */
 Int parseTakeover(char *args[], int num)
 {
 	if (TheWritableGlobalData)
@@ -2446,7 +2479,20 @@ Int parseTakeover(char *args[], int num)
 		TheWritableGlobalData->m_autoSkirmishTakeover = TRUE;
 		if (num > 1 && args[1][0] >= '0' && args[1][0] <= '9')
 		{
-			TheWritableGlobalData->m_autoSkirmishTakeoverSlot = atoi(args[1]);
+			UnsignedInt slots = 0;
+			for (const char *at = args[1]; *at; )
+			{
+				const Int slot = atoi(at);
+				if (slot >= 0 && slot < MAX_SLOTS)
+					slots |= 1u << slot;
+				while (*at >= '0' && *at <= '9')
+					++at;
+				while (*at == ',')
+					++at;
+				if (*at != 0 && (*at < '0' || *at > '9'))
+					break;
+			}
+			TheWritableGlobalData->m_autoSkirmishTakeoverSlots = slots;
 			return 2;
 		}
 	}
@@ -2570,7 +2616,7 @@ Int parseSupplyPileLimit(char *args[], int num)
 	return 1;
 }
 
-/* -startshrouded: a ranked Quick Match's black start for an -autoskirmish run (no room offers it), carried the same way as
+/* -startshrouded: Hidden Map's black start for an -autoskirmish run (no room or queue offers it), carried the same way as
 	 -incomesharing (SH= in the slot list, so the replay starts black too). */
 Int parseStartShrouded(char *args[], int num)
 {
@@ -2598,13 +2644,15 @@ Int parseDayNight(char *args[], int num)
 	 pace and taken to the nearest of PLAYER_GAME_SPEED_PERCENTS (100, 125, 150, 200).  The game time
 	 each tick advances: the match still ticks LOGICFRAMES_PER_SECOND times a second, its CRC differs per
 	 speed, and the replay carries the speed (GS=).  A -netgame run plays it as its room's speed (SP=),
-	 and without it a LAN room's retail pace (LANAPI::StartAutomatedGame).  Not
+	 and without it a LAN room's retail pace (LANAPI::StartAutomatedGame); a -netgame run also takes a
+	 room's slow pick, 50 or 75, which an -autoskirmish clamps to 100.  Not
 	 -turbo, which fast-forwards a drawing run as fast as it goes. */
 Int parseGameSpeed(char *args[], int num)
 {
 	if (TheWritableGlobalData && num > 1)
 	{
-		TheWritableGlobalData->m_autoSkirmishGameSpeedPercent = ClampPlayerGameSpeedPercent( atoi( args[1] ) );
+		const Int asked = atoi( args[1] );
+		TheWritableGlobalData->m_autoSkirmishGameSpeedPercent = GameSpeed_isRoomSlow( asked ) ? asked : ClampPlayerGameSpeedPercent( asked );
 		return 2;
 	}
 	return 1;
@@ -2878,7 +2926,10 @@ Int parseLanLobby(char *args[], int num)
    No switch could reach it before: the room is behind two main menu clicks, so a change to its
    layout could be argued about but not photographed.  With -screenshot it can now be looked at from
    a script.  Same shell map handling as -lanlobby, and for the same reason - the room goes on top
-   of the main menu, and the main menu is only pushed when there is no shell map. */
+   of the main menu, and the main menu is only pushed when there is no shell map.  "koth" after it
+   opens the room as the Mods panel's King of the Hill card does, "deathmatch" as its Deathmatch card. */
+extern Bool skirmishKoth;
+extern Bool skirmishDeathmatch;
 Int parseSkirmishLobby(char *args[], int num)
 {
 	if (TheWritableGlobalData)
@@ -2886,13 +2937,17 @@ Int parseSkirmishLobby(char *args[], int num)
 		TheWritableGlobalData->m_skirmishLobbyOnStart = TRUE;
 		TheWritableGlobalData->m_shellMapOn = FALSE;
 	}
-	return 1;
+	const Bool koth = num > 1 && args[1] && strcasecmp(args[1], "koth") == 0;
+	const Bool deathmatch = num > 1 && args[1] && strcasecmp(args[1], "deathmatch") == 0;
+	skirmishKoth = skirmishKoth || koth;
+	skirmishDeathmatch = skirmishDeathmatch || deathmatch;
+	return koth || deathmatch ? 2 : 1;
 }
 
 /* -factionpicker [custom [<side>]] opens the skirmish staging room with the army screen up on the
    first seat, as a click on the seat's army box would, so the screen can be photographed without a
    click.  "custom" opens it on Custom Selection with the Random pool's ticks showing, and a side
-   after it (America, China, GLA, Turkiye) narrows the pool to that side as a click on its name
+   after it (America, China, GLA) narrows the pool to that side as a click on its name
    does.  Implies -skirmishlobby. */
 Int parseFactionPicker(char *args[], int num)
 {
@@ -2976,6 +3031,45 @@ Int parseNetAI(char *args[], int num)
 		TheWritableGlobalData->m_netGameAISlots = max( 0, atoi(args[1]) );
 	}
 	return 2;
+}
+
+// the next argument is a number (an optional one of -coop's and -coopchallenge's)
+static Bool coopNumberAt( char *args[], int num, int i )
+{
+	return i < num && args[i] != NULL && args[i][0] >= '0' && args[i][0] <= '9';
+}
+
+/* -coop <campaign> <missionIndex> [difficulty] and -coopchallenge <general> [missionIndex] [difficulty]
+	 make a -netgame match a co-op mission (COOP-MISSIONS.md): every copy's human seat commands the
+	 mission's one country.  The campaign is a Campaign.ini name (usa, china, gla, gen_usa ...), the
+	 mission its 0-based place in that campaign, the general a Generals Challenge index (0 to 11), the
+	 difficulty 0 easy, 1 normal (the default), 2 hard.  The map is the mission's, so no -map; every copy
+	 is given the same line, as with the rest of -netgame's. */
+Int parseCoop(char *args[], int num)
+{
+	if (TheWritableGlobalData && num > 2)
+	{
+		TheWritableGlobalData->m_coopKind = 1;
+		TheWritableGlobalData->m_coopCampaign = args[1];
+		TheWritableGlobalData->m_coopMission = max( 0, atoi(args[2]) );
+		TheWritableGlobalData->m_coopDifficulty = coopNumberAt( args, num, 3 ) ? atoi(args[3]) : 1;
+		return coopNumberAt( args, num, 3 ) ? 4 : 3;
+	}
+	return 1;
+}
+
+Int parseCoopChallenge(char *args[], int num)
+{
+	if (TheWritableGlobalData && num > 1)
+	{
+		TheWritableGlobalData->m_coopKind = 2;
+		TheWritableGlobalData->m_coopGeneral = max( 0, atoi(args[1]) );
+		Int used = 2;
+		TheWritableGlobalData->m_coopMission = coopNumberAt( args, num, used ) ? atoi(args[used++]) : 0;
+		TheWritableGlobalData->m_coopDifficulty = coopNumberAt( args, num, used ) ? atoi(args[used++]) : 1;
+		return used;
+	}
+	return 1;
 }
 
 /* -replay <file> plays a replay back without the menus, the way -autoskirmish starts a match
@@ -3196,6 +3290,7 @@ static CommandLineParam params[] =
 	{ "-d3d9", parseDirect3D9 },
 	{ "-language", parseTextLanguage },
 	{ "-mouse", parseMouseStyle },
+	{ "-touch", parseTouchControls },
 	{ "-dx11dump", parseDirect3D11Dump },
 	{ "-dx11post", parseDirect3D11Post },
 	{ "-autocamera", parseAutoCamera },
@@ -3236,6 +3331,8 @@ static CommandLineParam params[] =
 	{ "-campaign", parseCampaign },
 	{ "-netgame", parseNetGame },
 	{ "-netslot", parseNetSlot },
+	{ "-coop", parseCoop },
+	{ "-coopchallenge", parseCoopChallenge },
 	{ "-netai", parseNetAI },
 	{ "-rejoin", parseRejoin },
 	{ "-rejoinfrom", parseRejoinFrom },

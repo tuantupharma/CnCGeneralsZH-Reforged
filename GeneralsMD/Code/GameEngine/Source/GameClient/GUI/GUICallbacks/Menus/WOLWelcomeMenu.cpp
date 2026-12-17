@@ -53,6 +53,13 @@
 #include "GameNetwork/GameInfo.h"
 #include "GameNetwork/NetworkInterface.h"
 
+#include "Common/FileSystem.h"
+#include "Common/NameKeyGenerator.h"
+#include "GameClient/CampaignManager.h"
+#include "GameClient/ChallengeGenerals.h"
+#include "GameClient/GameClient.h"
+#include "GameClient/Mouse.h"
+#include "GameLogic/ScriptEngine.h"
 #include "GameClient/AnimateWindowManager.h"
 #include "GameClient/TankSkin.h"
 #include "GameClient/Display.h"
@@ -71,6 +78,7 @@
 #include "GameClient/GameWindowTransitions.h"
 #include "GameClient/GUICallbacks.h"
 #include "GameClient/MapUtil.h"
+#include "GameClient/TouchUI.h"
 #include "GameClient/UIStyle.h"
 
 #include "GameNetwork/FirewallHelper.h"
@@ -115,6 +123,7 @@ static NameKeyType buttonPlayAIID = NAMEKEY_INVALID;
 static NameKeyType buttonSignOutID = NAMEKEY_INVALID;
 // Window Pointers ------------------------------------------------------------------------
 static GameWindow *parentWOLWelcome = NULL;
+static GameWindow *s_coopHold = NULL;		///< NEXT MISSION's still over the hub (holdForCoop)
 static GameWindow *buttonBack = NULL;
 static GameWindow *buttonQuickMatch = NULL;
 static GameWindow *buttonLobby = NULL;
@@ -189,6 +198,11 @@ static void shutdownComplete( WindowLayout *layout )
 
 	// hide the layout
 	layout->hide( TRUE );
+	if (s_coopHold)		// gone with the hub out of sight, the next screen up
+	{
+		TheWindowManager->winDestroy( s_coopHold );
+		s_coopHold = NULL;
+	}
 
 	// our shutdown is complete
 	TheShell->shutdownComplete( layout, (nextScreen != NULL) );
@@ -306,7 +320,7 @@ static Bool s_playOnEntry = FALSE;					///< WOLWelcomeMenuStartPlayVsAIOnEntry: 
 
 /// the army picked on the Quick Match page, which Play vs AI plays too: a player template, or
 /// PLAYERTEMPLATE_RANDOM for -1 and for any army the page does not offer (it offers USA, China and GLA
-/// and their generals: no Turkiye, no Boss)
+/// and their generals: no Boss)
 static Int quickMatchArmy( void )
 {
 	if (TheGameSpyInfo == NULL)
@@ -513,6 +527,15 @@ static Int s_teamListSmallest = -1;				///< the smallest size the Team combo lis
 static GameFont *labelFont( void );		// the cards' faces and lengths, further down
 static Int hpx( Real at1080 );
 
+/// a mode card's status line over its foot key, at 1080: 22 over the key's top (52 high on the desktop,
+/// 112 at touch's 48 dp), 24 over the card's foot
+static const Real CARD_STATUS_RISE = 98.0f, TOUCH_CARD_STATUS_RISE = 158.0f;
+
+static Real cardStatusRise()
+{
+	return TouchUI_enabled() ? TOUCH_CARD_STATUS_RISE : CARD_STATUS_RISE;
+}
+
 static Int partySize( void )
 {
 	std::vector<OnlinePartyMember> party;
@@ -624,7 +647,7 @@ static void updateTeam( GameWindow *card )
 		card->winGetScreenPosition( &x, &y );
 		card->winGetSize( &w, &h );
 		const Int right = x + w - hpx( 24.0f ), keyWidth = hpx( 110.0f );
-		placeTeamKey( buttonLeaveParty, right - keyWidth, y + h - hpx( 98.0f ) - hpx( 14.0f ), keyWidth, hpx( 28.0f ) );
+		placeTeamKey( buttonLeaveParty, right - keyWidth, y + h - hpx( cardStatusRise() ) - hpx( 14.0f ), keyWidth, hpx( 28.0f ) );
 		buttonLeaveParty->winHide( members < 2 );
 	}
 	if (serial == s_teamSerial && queued == s_teamQueued && second == s_teamSecond && s_teamSize == s_teamShownSize)
@@ -960,7 +983,7 @@ static void drawModeCard( const HubCard &card, Int x, Int y, Int w, Int h )
 			cx += UIStyle::onlineChip( card.formWon[ i ] ? card.formWin : card.formLoss, cx, middle, card.formWon[ i ] ) + hpx( 6.0f );
 	}
 	if (card.status->getTextLength())
-		drawAt( card.status, left, y + h - hpx( 98.0f ), UIStyle::INK );
+		drawAt( card.status, left, y + h - hpx( cardStatusRise() ), UIStyle::INK );
 }
 
 /// Custom games: the two figures side by side, then the first open games (name, map, seats)
@@ -992,7 +1015,15 @@ static void drawHead( DisplayString *head, Int x, Int middle, Bool right = FALSE
 
 /** The recent matches: heads over one lit rule, five rows 54 high with a faint zebra, the result's chip,
 	* the mode, the opponent and his rating, the map, the change as the row's figure with its bar, when. */
-static void drawRecent( Int x, Int y, Int w )
+/// rows of pitch from first under a box's top that its height holds; touch only, the desktop's boxes hold all five
+static Int rowsThatFit( Int rows, Int boxHeight, Int first, Int pitch )
+{
+	if (!TouchUI_enabled())
+		return rows;
+	return min( rows, max( 0, ( boxHeight - first - hpx( 8.0f ) ) / pitch ) );
+}
+
+static void drawRecent( Int x, Int y, Int w, Int h )
 {
 	const Int left = x + hpx( 24.0f ), right = x + w - hpx( 24.0f );
 	drawBoxName( s_recentTitle, NULL, left, y );
@@ -1016,7 +1047,8 @@ static void drawRecent( Int x, Int y, Int w )
 	}
 	UIStyle::litLine( left, y + hpx( 88.0f ), right - left, 1, UIStyle::FRAME );
 	const Int pitch = hpx( 54.0f );
-	for (Int r = 0; r < s_recentRows; ++r)
+	const Int shown = rowsThatFit( s_recentRows, h, hpx( 94.0f ), pitch );
+	for (Int r = 0; r < shown; ++r)
 	{
 		DisplayString **cell = s_recent[ r ];
 		const Int top = y + hpx( 94.0f ) + r * pitch, middle = top + pitch / 2;
@@ -1035,7 +1067,7 @@ static void drawRecent( Int x, Int y, Int w )
 
 /** A new player: one line says there is no history yet, and the ladder's top five take the box under
 	* LADDER · TOP 5: place, rank portrait, name, ELO with its bar, W–L. */
-static void drawLadderTop( Int x, Int y, Int w )
+static void drawLadderTop( Int x, Int y, Int w, Int h )
 {
 	const Int left = x + hpx( 24.0f ), right = x + w - hpx( 24.0f );
 	Int titleWidth, titleHeight;
@@ -1050,7 +1082,8 @@ static void drawLadderTop( Int x, Int y, Int w )
 	drawHead( s_ladderColumn[ 3 ], right, headMiddle, TRUE );
 	const Int pitch = hpx( 52.0f );
 	const Real best = s_ladderRows > 0 ? s_ladderElo[ 0 ] : 0.0f;
-	for (Int r = 0; r < s_ladderRows; ++r)
+	const Int shown = rowsThatFit( s_ladderRows, h, top - y + hpx( 34.0f ), pitch );
+	for (Int r = 0; r < shown; ++r)
 	{
 		const Int rowTop = top + hpx( 34.0f ) + r * pitch, middle = rowTop + pitch / 2;
 		if (r % 2)
@@ -1139,9 +1172,9 @@ static void drawHubCard( GameWindow *window, WinInstanceData *instData )
 	else if (window == s_cardRecent && s_rejoinShown)
 		drawRejoin( x, y, w, h );
 	else if (window == s_cardRecent && s_ladderShown)
-		drawLadderTop( x, y, w );
+		drawLadderTop( x, y, w, h );
 	else if (window == s_cardRecent)
-		drawRecent( x, y, w );
+		drawRecent( x, y, w, h );
 	else if (window == s_cardMOTD)
 		drawServerBox( x, y, w, h );
 }
@@ -1775,6 +1808,733 @@ static void leaveForLogin( Bool forget )
 	TheShell->pop();
 }
 
+//-------------------------------------------------------------------------------------------------
+// Missions (COOP-MISSIONS.md), on a server whose welcome said coop:1: MISSIONS in the hub's foot opens a box
+// drawn in code over the hub, modal while it is up, in the main menu's campaign language.  The side as tabs
+// (USA, GLA, China, Generals' Challenge), Zero Hour or the original Generals campaign as the main menu's two
+// tabs where that one is installed, a Challenge's generals as portraits, the missions as numbered tiles
+// (won: a lit corner; the next: open; later: dimmed, no click), the difficulty as three tabs, and BACK,
+// SOLO and CO-OP in the foot.  The server's counts (missions{}) say which missions are open.
+//-------------------------------------------------------------------------------------------------
+static GameWindow *buttonMissions = NULL;
+static GameWindow *s_mpWindow = NULL;
+static Bool s_mpSinking = FALSE;				///< closed: the window eats input, unseen, until the next frame
+static UnsignedInt s_mpSinkFrame = 0;
+static Bool s_mpPressed = FALSE;
+static Int s_mpSide = 0;								///< 0 USA, 1 GLA, 2 China, 3 Generals' Challenge
+static Bool s_mpGenerals = FALSE;				///< the original Generals campaign of the side
+static Int s_mpGeneral = -1;						///< the Challenge's general
+static Int s_mpMission = 0;
+static Int s_mpDifficulty = DIFFICULTY_NORMAL;
+static UnsignedInt s_mpSerial = 0;			///< OnlineGetMissionsDone's serial the pick was made against
+/// set while the picker stands over the LAN lobby (OpenLanMissionPicker): no server, so every mission is open
+/// and none is won, no SOLO, and CO-OP hosts a LAN room through it
+static void (*s_mpLanHost)( void ) = NULL;
+
+enum MissionCell { MP_SIDE, MP_CAMPAIGN, MP_GENERAL, MP_MISSION, MP_DIFFICULTY, MP_BACK, MP_SOLO, MP_COOP };
+struct MpCell { IRegion2D at; Int kind, index; };		///< at is on the 1080 board
+static std::vector<MpCell> s_mpCells;
+enum { MP_TEXT_TITLE, MP_TEXT_LABEL1, MP_TEXT_LABEL2, MP_TEXT_SIDES, MP_TEXT_CAMPAIGNS = MP_TEXT_SIDES + 4,
+	MP_TEXT_DIFFICULTY = MP_TEXT_CAMPAIGNS + 2, MP_TEXT_KEYS = MP_TEXT_DIFFICULTY + 3, MP_TEXT_MISSIONS = MP_TEXT_KEYS + 3,
+	MP_TEXT_COUNT = MP_TEXT_MISSIONS + 16 };
+static DisplayString *s_mpTexts[ MP_TEXT_COUNT ];
+
+static const char *const MP_ZERO_HOUR[] = { "USA", "GLA", "China" };
+static const char *const MP_GENERALS[] = { "GEN_USA", "GEN_GLA", "GEN_CHINA" };
+enum { MP_CHALLENGE = 3, MP_BOX_W = UIStyle::BOX_LIST, MP_BOX_H = 600 };
+
+static DisplayString *mpText( Int slot, const UnicodeString &words, GameFont *font )
+{
+	DisplayString *&s = s_mpTexts[ slot ];
+	if (s == NULL)
+		s = TheDisplayStringManager->newDisplayString();
+	if (font && s->getFont() != font)
+		s->setFont( font );
+	if (s->getText().compare( words ) != 0)
+		s->setText( words );
+	return s;
+}
+
+/// the side's original Generals campaign, when Campaign.ini names it and its first map is installed
+static Bool mpGeneralsInstalled( Int side )
+{
+	Campaign *c = side < MP_CHALLENGE ? TheCampaignManager->findCampaign( MP_GENERALS[ side ] ) : NULL;
+	Mission *first = c ? c->getNextMission( NULL ) : NULL;
+	return first && TheFileSystem->doesFileExist( first->m_mapName.str() );
+}
+
+/// a Challenge general the data can play: starting enabled, his campaign there and its first map installed
+static Bool mpGeneralPlayable( Int index )
+{
+	const GeneralPersona *g = TheChallengeGenerals ? TheChallengeGenerals->getChallengeGenerals() : NULL;
+	if (g == NULL || index < 0 || index >= NUM_GENERALS || !g[ index ].isStartingEnabled())
+		return FALSE;
+	Campaign *c = TheCampaignManager->findCampaign( g[ index ].getCampaign() );
+	Mission *first = c ? c->getNextMission( NULL ) : NULL;
+	return first && TheFileSystem->doesFileExist( first->m_mapName.str() )
+		&& ThePlayerTemplateStore->getTemplateNumByName( g[ index ].getPlayerTemplateName() ) >= 0;
+}
+
+static Campaign *mpCampaign( void )
+{
+	if (s_mpSide == MP_CHALLENGE)
+	{
+		const GeneralPersona *g = TheChallengeGenerals ? TheChallengeGenerals->getChallengeGenerals() : NULL;
+		return g && s_mpGeneral >= 0 ? TheCampaignManager->findCampaign( g[ s_mpGeneral ].getCampaign() ) : NULL;
+	}
+	return TheCampaignManager->findCampaign( s_mpGenerals ? MP_GENERALS[ s_mpSide ] : MP_ZERO_HOUR[ s_mpSide ] );
+}
+
+static Int mpMissionCount( Campaign *c )
+{
+	Int n = 0;
+	for (Mission *m = c ? c->getNextMission( NULL ) : NULL; m && n < 16; m = c->getNextMission( m ))
+		++n;
+	return n;
+}
+
+static Mission *mpMissionAt( Campaign *c, Int index )
+{
+	Mission *m = c ? c->getNextMission( NULL ) : NULL;
+	for (Int i = 0; m && i < index; ++i)
+		m = c->getNextMission( m );
+	return m;
+}
+
+/// the missions won in order on the campaign's track, as the server last said
+static Int mpDone( Campaign *c )
+{
+	Int done = 0;
+	if (c && s_mpLanHost == NULL)
+		OnlineGetMissionsDone( c->m_name, done );
+	return done;
+}
+
+/// the pick back on the next mission to play: the first not won, or the last when every one is
+static void mpRepick( void )
+{
+	if (s_mpSide == MP_CHALLENGE && !mpGeneralPlayable( s_mpGeneral ))
+	{
+		s_mpGeneral = -1;
+		for (Int i = 0; i < NUM_GENERALS && s_mpGeneral < 0; ++i)
+			if (mpGeneralPlayable( i ))
+				s_mpGeneral = i;
+	}
+	if (s_mpSide < MP_CHALLENGE && s_mpGenerals && !mpGeneralsInstalled( s_mpSide ))
+		s_mpGenerals = FALSE;
+	Campaign *c = mpCampaign();
+	const Int count = mpMissionCount( c );
+	s_mpMission = max( 0, min( mpDone( c ), count - 1 ) );
+}
+
+static void mpAdd( Int kind, Int index, Int left, Int top, Int right, Int bottom )
+{
+	MpCell cell;
+	cell.kind = kind;
+	cell.index = index;
+	cell.at.lo.x = left;
+	cell.at.lo.y = top;
+	cell.at.hi.x = right;
+	cell.at.hi.y = bottom;
+	s_mpCells.push_back( cell );
+}
+
+static const Int MP_SIDES_TOP = 104, MP_ROW2_TOP = 152, MP_LABEL_TOP = 268, MP_TILES_TOP = 296, MP_TILE_H = 72,
+	MP_DIFF_LABEL_TOP = 392, MP_DIFF_TOP = 420, MP_GAP = 8;
+
+/// the cells on the board, laid out again for every frame's state (a side, a campaign, a general changes the rows)
+static IRegion2D mpLayout( void )
+{
+	const IRegion2D box = UIStyle::boxRect1080( MP_BOX_W, MP_BOX_H, FALSE );
+	const Int left = box.lo.x + UIStyle::BOX_PAD, right = box.hi.x - UIStyle::BOX_PAD, width = right - left;
+	s_mpCells.clear();
+	const Int sideW = ( width - 3 * MP_GAP ) / 4;
+	for (Int i = 0; i < 4; ++i)
+		mpAdd( MP_SIDE, i, left + i * ( sideW + MP_GAP ), box.lo.y + MP_SIDES_TOP, left + i * ( sideW + MP_GAP ) + sideW, box.lo.y + MP_SIDES_TOP + 36 );
+	if (s_mpSide < MP_CHALLENGE && mpGeneralsInstalled( s_mpSide ))
+	{
+		for (Int i = 0; i < 2; ++i)
+			mpAdd( MP_CAMPAIGN, i, left + i * ( 180 + MP_GAP ), box.lo.y + MP_ROW2_TOP, left + i * ( 180 + MP_GAP ) + 180, box.lo.y + MP_ROW2_TOP + 32 );
+	}
+	else if (s_mpSide == MP_CHALLENGE)
+	{
+		std::vector<Int> playable;
+		for (Int i = 0; i < NUM_GENERALS; ++i)
+			if (mpGeneralPlayable( i ))
+				playable.push_back( i );
+		const Int n = (Int)playable.size();
+		const Int tile = n ? min( 96, ( width - ( n - 1 ) * MP_GAP ) / n ) : 96;
+		for (Int i = 0; i < n; ++i)
+			mpAdd( MP_GENERAL, playable[ i ], left + i * ( tile + MP_GAP ), box.lo.y + MP_ROW2_TOP, left + i * ( tile + MP_GAP ) + tile, box.lo.y + MP_ROW2_TOP + tile );
+	}
+	const Int count = mpMissionCount( mpCampaign() );
+	const Int tileW = count ? min( 110, ( width - ( count - 1 ) * MP_GAP ) / count ) : 110;
+	for (Int i = 0; i < count; ++i)
+		mpAdd( MP_MISSION, i, left + i * ( tileW + MP_GAP ), box.lo.y + MP_TILES_TOP, left + i * ( tileW + MP_GAP ) + tileW, box.lo.y + MP_TILES_TOP + MP_TILE_H );
+	for (Int i = 0; i < 3; ++i)
+		mpAdd( MP_DIFFICULTY, i, left + i * ( 200 + MP_GAP ), box.lo.y + MP_DIFF_TOP, left + i * ( 200 + MP_GAP ) + 200, box.lo.y + MP_DIFF_TOP + 48 );
+	static const Int onlineKeys[] = { MP_COOP, MP_SOLO, MP_BACK }, lanKeys[] = { MP_COOP, MP_BACK };
+	const Int *keys = s_mpLanHost ? lanKeys : onlineKeys;
+	const Int keyCount = s_mpLanHost ? (Int)ARRAY_SIZE( lanKeys ) : (Int)ARRAY_SIZE( onlineKeys );
+	for (Int i = 0; i < keyCount; ++i)
+	{
+		const IRegion2D k = UIStyle::boxKeyRect1080( box, i );
+		mpAdd( keys[ i ], 0, k.lo.x, k.lo.y, k.hi.x, k.hi.y );
+	}
+	return box;
+}
+
+static IRegion2D mpScreen( const IRegion2D &at )
+{
+	return UIStyle::boardRect( at.lo.x, at.lo.y, at.hi.x, at.hi.y );
+}
+
+static Bool mpInside( const IRegion2D &r, Int x, Int y )
+{
+	return x >= r.lo.x && x < r.hi.x && y >= r.lo.y && y < r.hi.y;
+}
+
+static void mpDrawWords( DisplayString *s, Int x, Int middle, Color color, Bool centre = FALSE, Int right = 0 )
+{
+	Int w, h;
+	s->getSize( &w, &h );
+	s->draw( centre ? ( x + right - w ) / 2 : x, middle - h / 2, color, UIStyle::SHADOW );
+}
+
+static void drawMissionPicker( GameWindow *window, WinInstanceData *instData )
+{
+	if (s_mpSinking)
+	{
+		if (TheGameClient == NULL || TheGameClient->getFrame() != s_mpSinkFrame)
+		{
+			// the window goes, and the hub has the mouse and the keys again
+			GameWindow *going = s_mpWindow;
+			s_mpWindow = NULL;
+			s_mpSinking = FALSE;
+			going->winHide( TRUE );
+			TheWindowManager->winDestroy( going );
+		}
+		return;
+	}
+	// the server's answer moved: the pick goes to the mission it opens
+	Int unused = 0;
+	const UnsignedInt serial = OnlineGetMissionsDone( AsciiString::TheEmptyString, unused );
+	if (serial != s_mpSerial)
+	{
+		s_mpSerial = serial;
+		mpRepick();
+	}
+	const IRegion2D box = mpScreen( mpLayout() );
+	const ICoord2D mouse = TheMouse->getMouseStatus()->pos;
+	GameFont *label = UIStyle::menuFont( UIStyle::MENU_TEXT_LABEL, TRUE );
+	UIStyle::boxShell( box, mpText( MP_TEXT_TITLE, TheGameText->fetch( "GUI:OnlineHubMissions" ), NULL ), FALSE );
+	UIStyle::boxFootRule( box );
+
+	Campaign *campaign = mpCampaign();
+	const Int done = mpDone( campaign );
+	const GeneralPersona *generals = TheChallengeGenerals ? TheChallengeGenerals->getChallengeGenerals() : NULL;
+	static const char *const sideKeys[] = { "GUI:USA", "GUI:GLA", "GUI:CHINA_Caps", "GUI:Generals_Challenge" };
+	static const char *const campaignKeys[] = { "GUI:CampaignZeroHour", "GUI:CampaignGenerals" };
+	static const char *const difficultyKeys[] = { "GUI:EasyCaps", "GUI:MediumDifficultyCaps", "GUI:HardCaps" };
+	static const char *const footKeys[] = { "GUI:Back", "GUI:OnlineMissionSolo", "GUI:OnlineMissionCoop" };
+	for (size_t each = 0; each < s_mpCells.size(); ++each)
+	{
+		const MpCell &cell = s_mpCells[ each ];
+		const IRegion2D r = mpScreen( cell.at );
+		const Bool hovered = mpInside( r, mouse.x, mouse.y ) && !TouchUI_enabled();
+		switch (cell.kind)
+		{
+			case MP_SIDE:
+				UIStyle::menuTab( r, mpText( MP_TEXT_SIDES + cell.index, UIStyle::capitals( TheGameText->fetch( sideKeys[ cell.index ] ) ), NULL ),
+					cell.index == s_mpSide, hovered );
+				break;
+			case MP_CAMPAIGN:
+				UIStyle::menuTab( r, mpText( MP_TEXT_CAMPAIGNS + cell.index, UIStyle::capitals( TheGameText->fetch( campaignKeys[ cell.index ] ) ), NULL ),
+					( cell.index == 1 ) == s_mpGenerals, hovered );
+				break;
+			case MP_DIFFICULTY:
+				UIStyle::menuTab( r, mpText( MP_TEXT_DIFFICULTY + cell.index, UIStyle::capitals( TheGameText->fetch( difficultyKeys[ cell.index ] ) ), NULL ),
+					cell.index == s_mpDifficulty, hovered );
+				break;
+			case MP_GENERAL:
+			{
+				TheDisplay->drawFillRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, GameMakeColor( 0, 0, 0, 150 ) );
+				if (generals)
+					UIStyle::coverImage( generals[ cell.index ].getBioPortraitSmall(), r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y );
+				if (cell.index == s_mpGeneral)
+					UIStyle::litEdge( r, UIStyle::ACTIVE );
+				else
+					TheDisplay->drawOpenRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, 1.0f, hovered ? UIStyle::EDGE : UIStyle::FRAME );
+				break;
+			}
+			case MP_MISSION:
+			{
+				// the main menu's tile: its number, the picked one green with a lit foot; a won one has a lit
+				// corner, a locked one is dimmed
+				const Bool picked = cell.index == s_mpMission, locked = s_mpLanHost == NULL && cell.index > done, won = cell.index < done;
+				TheDisplay->drawFillRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, GameMakeColor( 0, 0, 0, locked ? 90 : 150 ) );
+				if (picked)
+				{
+					TheDisplay->drawFillRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, UIStyle::withAlpha( UIStyle::ACTIVE, 14 ) );
+					TheDisplay->drawOpenRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, 1.0f, GameMakeColor( 90, 120, 40, 255 ) );
+					const Int bar = max( 2, UIStyle::px( 3.0f ) );
+					UIStyle::litLine( r.lo.x, r.hi.y - bar, r.hi.x - r.lo.x, bar, UIStyle::ACTIVE );
+				}
+				else
+					TheDisplay->drawOpenRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, 1.0f,
+						hovered && !locked ? UIStyle::EDGE : UIStyle::FRAME );
+				if (won)
+				{
+					const Int corner = max( 4, UIStyle::px( 10.0f ) );
+					TheDisplay->drawFillRect( r.hi.x - corner - 2, r.lo.y + 2, corner, corner, UIStyle::ACTIVE );
+				}
+				UnicodeString number;
+				number.format( u"%d", cell.index + 1 );
+				DisplayString *s = mpText( MP_TEXT_MISSIONS + min( cell.index, 15 ), number, UIStyle::menuFont( UIStyle::MENU_TEXT_TITLE ) );
+				mpDrawWords( s, r.lo.x, ( r.lo.y + r.hi.y ) / 2, picked ? UIStyle::ACTIVE : locked ? UIStyle::withAlpha( UIStyle::MUTED, 110 ) : UIStyle::INK,
+					TRUE, r.hi.x );
+				break;
+			}
+			default:
+			{
+				const Int key = cell.kind - MP_BACK;
+				const Bool enabled = cell.kind == MP_BACK || campaign != NULL;
+				const Bool pressed = hovered && TheMouse->getMouseStatus()->leftState == MBS_Down;
+				UIStyle::menuKey( r, mpText( MP_TEXT_KEYS + key, UIStyle::capitals( TheGameText->fetch( footKeys[ key ] ) ), NULL ),
+					!enabled ? UIStyle::KEY_DISABLED : pressed ? UIStyle::KEY_PRESSED : hovered ? UIStyle::KEY_HOVER : UIStyle::KEY_NORMAL,
+					cell.kind == MP_COOP );
+				break;
+			}
+		}
+	}
+	// the row labels: MISSION, or the Challenge's general by name; DIFFICULTY
+	const IRegion2D board = UIStyle::boxRect1080( MP_BOX_W, MP_BOX_H, FALSE );
+	UnicodeString missionWords = UIStyle::capitals( TheGameText->fetch( "GUI:MainMenuMission" ) );
+	if (s_mpSide == MP_CHALLENGE && generals && s_mpGeneral >= 0)
+		missionWords = UIStyle::capitals( TheGameText->fetch( generals[ s_mpGeneral ].getBioName() ) );
+	IRegion2D at;
+	at.lo.x = board.lo.x + UIStyle::BOX_PAD;
+	at.lo.y = board.lo.y + MP_LABEL_TOP;
+	at.hi.x = board.hi.x - UIStyle::BOX_PAD;
+	at.hi.y = at.lo.y + 20;
+	IRegion2D on = mpScreen( at );
+	mpDrawWords( mpText( MP_TEXT_LABEL1, missionWords, label ), on.lo.x, ( on.lo.y + on.hi.y ) / 2, UIStyle::MUTED );
+	at.lo.y = board.lo.y + MP_DIFF_LABEL_TOP;
+	at.hi.y = at.lo.y + 20;
+	on = mpScreen( at );
+	mpDrawWords( mpText( MP_TEXT_LABEL2, UIStyle::capitals( TheGameText->fetch( "GUI:MainMenuDifficulty" ) ), label ), on.lo.x,
+		( on.lo.y + on.hi.y ) / 2, UIStyle::MUTED );
+}
+
+static void closeMissionPicker( void )
+{
+	if (s_mpWindow == NULL || s_mpSinking)
+		return;
+	s_mpSinking = TRUE;
+	s_mpSinkFrame = TheGameClient ? TheGameClient->getFrame() : 0;
+	s_mpPressed = FALSE;
+	s_mpCells.clear();
+	for (Int k = 0; k < MP_TEXT_COUNT; ++k)
+	{
+		if (s_mpTexts[ k ])
+			TheDisplayStringManager->freeDisplayString( s_mpTexts[ k ] );
+		s_mpTexts[ k ] = NULL;
+	}
+	TheWindowManager->winSetFocus( s_mpLanHost ? NULL : parentWOLWelcome );
+}
+
+/// SOLO: the mission alone, started as the main menu starts one (a Challenge as its screen does); the hub
+/// stays under it, so the score screen's way out lands here again.  Its win goes up as mission.done.
+static void startSoloMission( void )
+{
+	Campaign *campaign = mpCampaign();
+	Mission *mission = mpMissionAt( campaign, s_mpMission );
+	if (mission == NULL)
+		return;
+	const GameDifficulty diff = (GameDifficulty)s_mpDifficulty;
+	TheCampaignManager->setCampaignAndMission( campaign->m_name, mission->m_name );
+	TheCampaignManager->setGameDifficulty( diff );
+	TheScriptEngine->setGlobalDifficulty( diff );
+	if (TheGameLogic->isInGame())
+		TheGameLogic->clearGameData( FALSE );		// the shell map
+	TheWritableGlobalData->m_pendingFile = TheCampaignManager->getCurrentMap();
+	if (campaign->isChallengeCampaign() && TheChallengeGenerals && TheChallengeGameInfo)
+	{
+		const GeneralPersona *generals = TheChallengeGenerals->getChallengeGenerals();
+		const Int templateNum = ThePlayerTemplateStore->getTemplateNumByName( generals[ s_mpGeneral ].getPlayerTemplateName() );
+		TheChallengeGenerals->setCurrentPlayerTemplateNum( templateNum );
+		TheChallengeGenerals->setCurrentDifficulty( diff );
+		TheChallengeGameInfo->init();
+		TheChallengeGameInfo->clearSlotList();
+		TheChallengeGameInfo->reset();
+		TheChallengeGameInfo->enterGame();
+		TheChallengeGameInfo->setMap( TheCampaignManager->getCurrentMap() );
+		GameSlot slot;
+		slot.setState( SLOT_PLAYER, ThePlayerTemplateStore->getNthPlayerTemplate( templateNum )->getDisplayName() );
+		slot.setPlayerTemplate( templateNum );
+		TheChallengeGameInfo->setSlot( 0, slot );
+	}
+	OnlineSetMissionLive( TRUE );
+	GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_NEW_GAME );
+	msg->appendIntegerArgument( GAME_SINGLE_PLAYER );
+	msg->appendIntegerArgument( diff );
+	msg->appendIntegerArgument( TheCampaignManager->getRankPoints() );
+	GameEngine_appendNewGameRates( msg, TheGlobalData->m_missionGameSpeedPercent );
+	InitRandom( 0 );
+	buttonPushed = TRUE;		// the next init, after the score screen, wakes the hub
+	DEBUG_LOG(("ONLINE MISSION SOLO campaign=%s mission=%d map=%s difficulty=%d\n", campaign->m_name.str(), s_mpMission,
+		TheCampaignManager->getCurrentMap().str(), s_mpDifficulty));
+}
+
+static Bool s_coopAwaited = FALSE;		///< a co-op room asked for, its game.joined or refusal not in yet
+
+/* TheCoopPick's room, asked for from the hub as the host popup's Create Game asks: no password, no observers,
+	 unrated, no ladder, the mission's label for a name.  It goes in no list and through no lobby; the
+	 answer (CREATESTAGINGROOM) puts the room over the hub. */
+static void hostCoopRoom( void )
+{
+	if (s_coopAwaited || !s_controlsLive || TheGameSpyInfo == NULL || TheGameSpyGame == NULL)
+		return;		// the room list not in yet: Browse games is greyed for the same reason
+	TheHostGameMode = HOST_MODE_COOP;
+	const UnicodeString name = CoopMissionLabel( TheCoopPick.kind, TheCoopPick.campaign, TheCoopPick.mission,
+		TheCoopPick.difficulty, TheCoopPick.general );
+	TheGameSpyInfo->setCurrentGroupRoom( 0 );
+	PeerRequest req;
+	req.peerRequestType = PeerRequest::PEERREQUEST_CREATESTAGINGROOM;
+	req.text = name.str();
+	TheGameSpyGame->setGameName( name );
+	TheGameSpyGame->setAllowObservers( FALSE );
+	TheGameSpyGame->setOldFactionsOnly( FALSE );
+	TheGameSpyGame->setUseStats( FALSE );
+	req.stagingRoomCreation.allowObservers = FALSE;
+	req.stagingRoomCreation.useStats = FALSE;
+	req.stagingRoomCreation.exeCRC = TheGlobalData->m_exeCRC;
+	req.stagingRoomCreation.iniCRC = TheGlobalData->m_iniCRC;
+	req.stagingRoomCreation.gameVersion = TheGameSpyInfo->getInternalIP();
+	req.stagingRoomCreation.restrictGameList = TheGameSpyConfig->restrictGamesToLobby();
+	req.ladderIP = "localhost";
+	req.stagingRoomCreation.ladPort = 0;
+	TheGameSpyGame->setLadderIP( req.ladderIP.c_str() );
+	TheGameSpyGame->setLadderPort( 0 );
+	req.hostPingStr = TheGameSpyInfo->getPingString().str();
+	TheGameSpyPeerMessageQueue->addRequest( req );
+	s_coopAwaited = TRUE;
+	enableControls( FALSE );
+	DEBUG_LOG(("ONLINE MISSION COOP campaign=%s mission=%d difficulty=%d general=%d\n", TheCoopPick.campaign.str(),
+		TheCoopPick.mission, TheCoopPick.difficulty, TheCoopPick.general));
+}
+
+/// CO-OP: the picker's pick, hosted from here
+static void hostCoopMission( void )
+{
+	Campaign *campaign = mpCampaign();
+	if (campaign == NULL || mpMissionAt( campaign, s_mpMission ) == NULL)
+		return;
+	TheCoopPick.kind = campaign->isChallengeCampaign() ? 2 : 1;
+	TheCoopPick.campaign = campaign->m_name;
+	TheCoopPick.mission = s_mpMission;
+	TheCoopPick.difficulty = s_mpDifficulty;
+	TheCoopPick.general = campaign->isChallengeCampaign() ? s_mpGeneral : -1;
+	TheCoopContinue.until = 0;		// a pick of its own, not the last mission's sequel
+	if (s_mpLanHost)
+		s_mpLanHost();
+	else
+		hostCoopRoom();
+}
+
+/* NEXT MISSION's hold: the shell's still over the hub, from its init until the next room's co-op screen takes
+	 over, so the score screen goes to that screen without the hub between.  ponytail: a partner whose host
+	 never comes sees the hub after COOP_HOLD_MS; a "waiting for host" line if that wait wants words. */
+enum { COOP_HOLD_MS = 15000 };
+static UnsignedInt s_coopHoldSince = 0;
+
+static void drawCoopHold( GameWindow *window, WinInstanceData *instData )
+{
+	UIStyle::shell();
+}
+
+static void holdForCoop( Bool on )
+{
+	if (on == ( s_coopHold != NULL ))
+		return;
+	if (on)
+	{
+		// top level, raised every update (WOLWelcomeMenuUpdate): the hub's page and cards make windows after init
+		s_coopHold = TheWindowManager->winCreate( NULL, WIN_STATUS_ENABLED | WIN_STATUS_ABOVE, 0, 0,
+			TheDisplay->getWidth(), TheDisplay->getHeight(), GameWinDefaultSystem );
+		s_coopHold->winSetDrawFunc( drawCoopHold );
+		s_coopHold->winBringToTop();
+		s_coopHoldSince = Clock_Milliseconds();
+	}
+	else
+	{
+		TheWindowManager->winDestroy( s_coopHold );
+		s_coopHold = NULL;
+	}
+	DEBUG_LOG(("ONLINE COOP hold %s\n", on ? "on" : "off"));
+}
+
+/// the host's next-mission invite the partner is asked about in the middle of the screen; from 0: none asked
+static Int s_coopAskFrom = 0;
+static Int s_coopAskGame = 0;
+
+static void coopContinueYes( void )
+{
+	DEBUG_LOG(("ONLINE MISSION COOP next: yes to game %d\n", s_coopAskGame));
+	FriendsCornerJoin( s_coopAskFrom, s_coopAskGame );
+	TheCoopContinue.hostNick.clear();		// taken once; the room accepts while until lasts
+	s_coopAskFrom = s_coopAskGame = 0;
+}
+
+static void coopContinueNo( void )
+{
+	DEBUG_LOG(("ONLINE MISSION COOP next: no to game %d\n", s_coopAskGame));
+	OnlineAnswerInvite( s_coopAskFrom, s_coopAskGame, FALSE );		// the host is told (error{code:declined})
+	TheCoopContinue.until = 0;
+	TheCoopContinue.hostNick.clear();
+	s_coopAskFrom = s_coopAskGame = 0;
+}
+
+/* NEXT MISSION after a co-op win (TheCoopContinue), once the hub can host: the host hosts the next mission,
+	 its room then asking the partner; the partner is asked about that host's co-op invite in a centred box. */
+static void continueCoop( void )
+{
+	if (!CoopContinueLive() || !s_controlsLive || s_coopAwaited || s_coopAskFrom != 0)
+		return;
+	// the server's gate reads the site: wait for its mission{} on our win, or the room is refused as locked
+	if (!OnlineMissionStored( TheCoopPick.campaign, TheCoopPick.mission ))
+		return;
+	if (TheCoopContinue.host)
+	{
+		if (!TheCoopContinue.invited)
+			hostCoopRoom();		// the room's init asks the partner (WOLGameSetupMenu)
+		return;
+	}
+	std::vector<OnlineInvite> invites;
+	OnlineGetInvites( invites );
+	for (size_t each = 0; each < invites.size(); ++each)
+	{
+		const OnlineInvite &invite = invites[ each ];
+		if (IsCoopContinueInvite( invite.mode, invite.nick ))
+		{
+			DEBUG_LOG(("ONLINE MISSION COOP next: asking about %s's invite to game %d\n", invite.nick.str(), invite.game));
+			s_coopAskFrom = invite.from;
+			s_coopAskGame = invite.game;
+			holdForCoop( FALSE );		// raised every update, it would cover the box
+			GSMessageBoxYesNo( UIStyle::capitals( TheGameText->fetch( "GUI:OnlineMissionCoop" ) ),
+				TheGameText->fetch( "GUI:CoopContinueAsk" ), coopContinueYes, coopContinueNo );
+			return;
+		}
+	}
+}
+
+/// the answer to a co-op room asked for from here, or the join of one: the room over the hub
+static void takeCoopRoom( const PeerResponse &resp )
+{
+	const Bool hosted = resp.peerResponseType == PeerResponse::PEERRESPONSE_CREATESTAGINGROOM;
+	const Bool ok = hosted ? resp.createStagingRoom.result == PEERJoinSuccess : resp.joinStagingRoom.ok == PEERTrue;
+	s_coopAwaited = FALSE;
+	enableControls( TRUE );
+	DEBUG_LOG(("ONLINE MISSION COOP room %s ok=%d\n", hosted ? "hosted" : "joined", (Int)ok));
+	if (!ok)
+	{
+		if (hosted)
+			TheCoopContinue.until = 0;		// a mission not reached (the corner says so) or maintenance
+		else
+			TheGameSpyInfo->leaveStagingRoom();
+		OnlineShowMaintenanceRefusal();
+		return;
+	}
+	if (hosted)
+	{
+		TheGameSpyInfo->markAsStagingRoomHost();
+		TheGameSpyInfo->setGameOptions();
+	}
+	buttonPushed = TRUE;
+	TheCoopRoomComing = TRUE;
+	TheShell->push( "Menus/GameSpyGameOptionsMenu.wnd" );
+}
+
+static void mpRelease( Int x, Int y )
+{
+	mpLayout();
+	for (size_t each = 0; each < s_mpCells.size(); ++each)
+	{
+		const MpCell cell = s_mpCells[ each ];
+		if (!mpInside( mpScreen( cell.at ), x, y ))
+			continue;
+		switch (cell.kind)
+		{
+			case MP_SIDE:
+				s_mpSide = cell.index;
+				s_mpGenerals = FALSE;
+				mpRepick();
+				break;
+			case MP_CAMPAIGN:
+				s_mpGenerals = cell.index == 1;
+				mpRepick();
+				break;
+			case MP_GENERAL:
+				s_mpGeneral = cell.index;
+				mpRepick();
+				break;
+			case MP_MISSION:
+				if (s_mpLanHost || cell.index <= mpDone( mpCampaign() ))
+					s_mpMission = cell.index;
+				break;
+			case MP_DIFFICULTY:
+			{
+				s_mpDifficulty = cell.index;
+				OptionPreferences pref;
+				pref.setCampaignDifficulty( s_mpDifficulty );
+				pref.write();
+				break;
+			}
+			case MP_BACK:
+				closeMissionPicker();
+				break;
+			case MP_SOLO:
+				if (mpCampaign())
+				{
+					closeMissionPicker();
+					startSoloMission();
+				}
+				break;
+			case MP_COOP:
+				if (mpCampaign())
+				{
+					closeMissionPicker();
+					hostCoopMission();
+				}
+				break;
+		}
+		return;
+	}
+}
+
+static WindowMsgHandledType missionPickerInput( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
+{
+	if (s_mpSinking)
+		return MSG_HANDLED;
+	const Int x = (Int)( mData1 & 0xFFFF ), y = (Int)( ( mData1 >> 16 ) & 0xFFFF );
+	switch (msg)
+	{
+		case GWM_CHAR:
+			if (BitTest( mData2, KEY_STATE_UP ))
+			{
+				if (mData1 == KEY_ESC)
+					closeMissionPicker();
+				else if (mData1 == KEY_ENTER || mData1 == KEY_KPENTER)
+				{
+					closeMissionPicker();
+					hostCoopMission();
+				}
+			}
+			break;
+		case GWM_LEFT_DOWN:
+			s_mpPressed = TRUE;
+			break;
+		case GWM_LEFT_UP:
+			if (s_mpPressed)
+				mpRelease( x, y );
+			s_mpPressed = FALSE;
+			break;
+	}
+	return MSG_HANDLED;		// nothing under the box sees the mouse or the keys while it is up
+}
+
+static WindowMsgHandledType missionPickerSystem( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
+{
+	if (msg == GWM_INPUT_FOCUS)
+	{
+		if (mData1 == TRUE)
+			*(Bool *)mData2 = TRUE;
+		return MSG_HANDLED;
+	}
+	return GameWinDefaultSystem( window, msg, mData1, mData2 );
+}
+
+static void openMissionPickerWindow( void )
+{
+	OptionPreferences pref;
+	s_mpDifficulty = max( 0, min( 2, pref.getCampaignDifficulty() ) );
+	Int unused = 0;
+	s_mpSerial = OnlineGetMissionsDone( AsciiString::TheEmptyString, unused );
+	mpRepick();
+	s_mpPressed = FALSE;
+	s_mpWindow = TheWindowManager->winCreate( NULL, WIN_STATUS_ENABLED | WIN_STATUS_ABOVE, 0, 0,
+		TheDisplay->getWidth(), TheDisplay->getHeight(), missionPickerSystem );
+	static const char *const NAME = "WOLWelcomeMenu.wnd:MissionPicker";
+	s_mpWindow->winGetInstanceData()->m_decoratedNameString = NAME;
+	s_mpWindow->winSetWindowId( NAMEKEY( AsciiString( NAME ) ) );
+	s_mpWindow->winSetDrawFunc( drawMissionPicker );
+	s_mpWindow->winSetInputFunc( missionPickerInput );
+	TheWindowManager->winSetModal( s_mpWindow );
+	TheWindowManager->winSetFocus( s_mpWindow );
+	DEBUG_LOG(("%s MISSIONS picker open side=%d next=%d\n", s_mpLanHost ? "LAN" : "ONLINE", s_mpSide, s_mpMission));
+}
+
+static void openMissionPicker( void )
+{
+	if (s_mpWindow || !OnlineCoopAvailable())
+		return;
+	s_mpLanHost = NULL;
+	OnlineRequestMissions();
+	openMissionPickerWindow();
+}
+
+void OpenLanMissionPicker( void (*host)( void ) )
+{
+	if (s_mpWindow || host == NULL)
+		return;
+	s_mpLanHost = host;
+	openMissionPickerWindow();
+}
+
+/* -online scripting: -onlinemap "mission:<solo|coop>:<side>:<mission>:<difficulty>[:<general>]" makes the
+	 picker's pick and presses SOLO or CO-OP, side 0 USA, 1 GLA, 2 China, 3 Challenge (then the general). */
+static void scriptedMission( const AsciiString &script )
+{
+	char how[ 8 ] = { 0 };
+	Int side = 0, mission = 0, difficulty = DIFFICULTY_NORMAL, general = 0;
+	const Int read = sscanf( script.str(), "mission:%7[a-z]:%d:%d:%d:%d", how, &side, &mission, &difficulty, &general );
+	if (read < 4 || !OnlineCoopAvailable())
+	{
+		DEBUG_LOG(("ONLINE MISSION script refused '%s' fields=%d coop=%d\n", script.str(), read, (Int)OnlineCoopAvailable()));
+		return;
+	}
+	openMissionPicker();
+	s_mpSide = max( 0, min( (Int)MP_CHALLENGE, side ) );
+	s_mpGenerals = FALSE;
+	s_mpGeneral = s_mpSide == MP_CHALLENGE ? max( 0, min( NUM_GENERALS - 1, general ) ) : -1;
+	s_mpMission = mission;
+	s_mpDifficulty = max( 0, min( 2, difficulty ) );
+	if (strcmp( how, "coop" ) == 0)
+		hostCoopMission();
+	else
+		startSoloMission();
+	closeMissionPicker();
+}
+
+/// MISSIONS in the foot, left of MY CARD as MY CARD stands left of SIGN OUT; only on a server with co-op
+static void placeMissionsKey( void )
+{
+	GameWindow *myInfo = hubWindow( "ButtonMyInfo" ), *signOut = hubWindow( "ButtonSignOut" );
+	if (buttonMissions == NULL || myInfo == NULL || signOut == NULL)
+		return;
+	const Bool on = OnlineIsEnabled() && OnlineCoopAvailable() && signedIn();
+	if (buttonMissions->winIsHidden() == on)
+		buttonMissions->winHide( !on );
+	if (!on)
+		return;
+	Int mx, my, mw, mh, sx, sy;
+	myInfo->winGetScreenPosition( &mx, &my );
+	myInfo->winGetSize( &mw, &mh );
+	signOut->winGetScreenPosition( &sx, &sy );
+	const Int gap = sx - ( mx + mw );
+	placeTeamKey( buttonMissions, mx - gap - mw, my, mw, mh );
+}
+
 static Bool raiseMessageBoxes = FALSE;
 //-------------------------------------------------------------------------------------------------
 /** Initialize the WOL Welcome Menu */
@@ -1785,6 +2545,8 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 	buttonPushed = FALSE;
 	isShuttingDown = FALSE;
 	s_joiningRoom = FALSE;
+	s_coopAwaited = FALSE;
+	DEBUG_LOG(("ONLINE HUB open coopNext=%d host=%d\n", (Int)CoopContinueLive(), (Int)TheCoopContinue.host));
 
 	parentWOLWelcome = hubWindow( "WOLWelcomeMenuParent", &parentWOLWelcomeID );
 	buttonBack = hubWindow( "ButtonBack", &buttonBackID );
@@ -1828,6 +2590,9 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 		GadgetButtonSetText( buttonRejoin, UIStyle::capitals( buttonRejoin->winGetText() ) );
 	// Team vs AI's Team key and LEAVE, hidden until a server with it and a party show them (updateTeam)
 	makeTeamKeys();
+	// Missions, on a server with co-op (placeMissionsKey); a mission the hub started alone is over once it is back
+	buttonMissions = makeTeamKey( "WOLWelcomeMenu.wnd:ButtonMissions", UIStyle::capitals( TheGameText->fetch( "GUI:OnlineHubMissions" ) ) );
+	OnlineSetMissionLive( FALSE );
 	// the recent matches are drawn on their card: a chip and a coloured change are more than a
 	// one-column listbox's text
 	if (GameWindow *recent = hubWindow( "ListboxRecent" ))
@@ -1842,6 +2607,8 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 		listboxInfo->winSetEnabledBorderColor( 0, none );
 		listboxInfo->winSetHiliteColor( 0, none );
 		listboxInfo->winSetHiliteBorderColor( 0, none );
+		if (TouchUI_enabled())
+			GadgetListBoxSetMinRowHeight( listboxInfo, 0 );		// the message of the day is prose
 	}
 	// Play vs AI and Sign out belong to the -online service
 	if (buttonPlayAI)
@@ -1881,6 +2648,7 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 			// each mode's last five: the cards' LAST 5 and, merged, the recent matches
 			OnlineRequestHistory( 0, ONLINE_HISTORY_QM, FORM_RESULTS );
 			OnlineRequestHistory( 0, ONLINE_HISTORY_AI, FORM_RESULTS );
+			OnlineRequestMissions();		// nothing on a server without co-op
 			// the open games for the Custom games card: games.watch, answered as the lobby's list (PEER_CLEAR
 			// first, then a game a line, then each change); the lobby asks again over it
 			s_openGames.clear();
@@ -1908,6 +2676,8 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 
 	// Show Menu
 	layout->hide( FALSE );
+	s_coopAskFrom = s_coopAskGame = 0;		// a box the last hub left unanswered went with it
+	holdForCoop( CoopContinueLive() );
 
 	// Set Keyboard to Main Parent
 	TheWindowManager->winSetFocus( parentWOLWelcome );
@@ -1925,7 +2695,8 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 	}
 
 	raiseMessageBoxes = TRUE;
-	TheTransitionHandler->setGroup("WOLWelcomeMenuFade");
+	if (s_coopHold == NULL)		// the fade draws the hub over every window, the hold's too
+		TheTransitionHandler->setGroup("WOLWelcomeMenuFade");
 
 	// the score screen's Play again lands here
 	if (s_playOnEntry)
@@ -1946,6 +2717,8 @@ void WOLWelcomeMenuShutdown( WindowLayout *layout, void *userData )
 	buttonRejoin = NULL;
 	comboBoxTeamSize = NULL;		// the master's and the panel's; the next init finds them again
 	buttonLeaveParty = NULL;
+	buttonMissions = NULL;
+	closeMissionPicker();
 
 	if (TheFirewallHelper != NULL) {
 		delete TheFirewallHelper;
@@ -1965,7 +2738,8 @@ void WOLWelcomeMenuShutdown( WindowLayout *layout, void *userData )
 	}  //end if
 
 	TheShell->reverseAnimatewindow();
-	TheTransitionHandler->reverse("WOLWelcomeMenuFade");
+	if (s_coopHold == NULL)		// under the hold the hub never faded in, and it leaves unseen
+		TheTransitionHandler->reverse("WOLWelcomeMenuFade");
 
 
 	RaiseGSMessageBox();
@@ -1980,6 +2754,9 @@ void WOLWelcomeMenuUpdate( WindowLayout * layout, void *userData)
 	// We'll only be successful if we've requested to 
 	if(isShuttingDown && TheShell->isAnimFinished() && TheTransitionHandler->isFinished())
 		shutdownComplete(layout);
+
+	if (s_coopHold)
+		s_coopHold->winBringToTop();
 
 	if (raiseMessageBoxes)
 	{
@@ -2086,6 +2863,11 @@ void WOLWelcomeMenuUpdate( WindowLayout * layout, void *userData)
 					TheShell->pop();
 				}
 				break;
+			case PeerResponse::PEERRESPONSE_CREATESTAGINGROOM:
+			case PeerResponse::PEERRESPONSE_JOINSTAGINGROOM:
+				sawImportantMessage = TRUE;
+				takeCoopRoom( resp );		// only a co-op room is hosted or joined from the hub
+				break;
 			default:
 				takeOpenGame( resp );		// games.watch's list, for the Custom games card
 				break;
@@ -2105,10 +2887,14 @@ void WOLWelcomeMenuUpdate( WindowLayout * layout, void *userData)
 			if (!buttonPushed)
 				updateTeam( s_cards[ CARD_AI ].window );
 			applyControls();
+			placeMissionsKey();
 			refreshCards();
 			refreshRecent();
 			refreshRejoin();
 			refreshOpenGames();
+			if (s_coopHold && ( !CoopContinueLive() || Clock_Milliseconds() - s_coopHoldSince > COOP_HOLD_MS ))
+				holdForCoop( FALSE );
+			continueCoop();
 			// one lit key: PLAY, or REJOIN while a match still running is offered
 			if (s_playLit == s_rejoinShown)
 			{
@@ -2121,7 +2907,9 @@ void WOLWelcomeMenuUpdate( WindowLayout * layout, void *userData)
 		// -online scripting: once per process, the click a player would make next.  -quickmatch opens Quick
 		// Match; -onlinehost, -onlinejoin and -onlinesay go to the lobby, which carries them on.
 		static Bool s_onlineAutoDone = FALSE;
-		if (OnlineIsEnabled() && !s_onlineAutoDone && !buttonPushed && TheGameSpyInfo->gotGroupRoomList())
+		const Bool missionScript = TheGlobalData->m_onlineMap.startsWithNoCase( "mission:" );
+		if (OnlineIsEnabled() && !s_onlineAutoDone && !buttonPushed && TheGameSpyInfo->gotGroupRoomList()
+			&& (s_controlsLive || !missionScript))
 		{
 			s_onlineAutoDone = TRUE;
 			if (TheGlobalData->m_quickMatchOnStart)
@@ -2129,6 +2917,8 @@ void WOLWelcomeMenuUpdate( WindowLayout * layout, void *userData)
 				DEBUG_LOG(("ONLINE WELCOME to=quickmatch\n"));
 				hubLeave( UIStyle::ONLINE_TAB_QUICK_MATCH );
 			}
+			else if (missionScript)
+				scriptedMission( TheGlobalData->m_onlineMap );
 			else if (TheGlobalData->m_onlineHostGame.isNotEmpty() || TheGlobalData->m_onlineJoinGame.isNotEmpty()
 				|| TheGlobalData->m_onlineSay.isNotEmpty())
 			{
@@ -2280,6 +3070,10 @@ WindowMsgHandledType WOLWelcomeMenuSystem( GameWindow *window, UnsignedInt msg,
 				else if (controlID == buttonPlayAIID)
 				{
 					pressPlay();
+				}
+				else if (buttonMissions != NULL && control == buttonMissions)
+				{
+					openMissionPicker();
 				}
 				else if (buttonLeaveParty != NULL && control == buttonLeaveParty)
 				{

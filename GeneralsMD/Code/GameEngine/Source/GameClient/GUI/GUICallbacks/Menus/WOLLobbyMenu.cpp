@@ -54,12 +54,14 @@
 #include "GameClient/GadgetSlider.h"
 #include "GameClient/GadgetTextEntry.h"
 #include "GameClient/GameText.h"
+#include "GameClient/GUICallbacks.h"
 #include "GameClient/MessageBox.h"
 #include "GameClient/Mouse.h"
 #include "GameClient/Display.h"
 #include "GameClient/DisplayString.h"
 #include "GameClient/DisplayStringManager.h"
 #include "GameClient/MapUtil.h"
+#include "GameClient/TouchUI.h"
 #include "GameClient/UIStyle.h"
 #include "GameNetwork/GameSpyOverlay.h"
 #include "GameNetwork/Online/OnlineQueues.h"
@@ -149,6 +151,8 @@ static NameKeyType textEntryChatID = NAMEKEY_INVALID;
 static NameKeyType listboxLobbyPlayersID = NAMEKEY_INVALID;
 static NameKeyType listboxLobbyChatID = NAMEKEY_INVALID;
 static NameKeyType comboLobbyGroupRoomsID = NAMEKEY_INVALID;
+static NameKeyType buttonPlayerMoreID = NAMEKEY_INVALID;
+static GameWindow *buttonPlayerMore = NULL;
 //static NameKeyType // sliderChatAdjustID = NAMEKEY_INVALID;
 
 // Window Pointers ------------------------------------------------------------------------
@@ -303,7 +307,8 @@ static void onlineLobbyScript( void )
 		DEBUG_LOG(("ONLINE SAY where=lobby text=%s\n", TheGlobalData->m_onlineSay.str()));
 	}
 
-	if (!s_hosted && TheGlobalData->m_onlineHostGame.isNotEmpty()
+	// a "mission:" -onlinemap is the hub's to pick, and the hub hosts its room
+	if (!s_hosted && TheGlobalData->m_onlineHostGame.isNotEmpty() && !TheGlobalData->m_onlineMap.startsWithNoCase( "mission:" )
 		&& (!saying || (s_said && Clock_Milliseconds() - s_saidAt >= 3000)))
 	{
 		s_hosted = TRUE;
@@ -327,6 +332,10 @@ static void onlineLobbyScript( void )
 				hostRoom( HOST_MODE_APOCALYPSE );
 			else if (TheGlobalData->m_onlineMap.compareNoCase( "aod" ) == 0)
 				hostRoom( HOST_MODE_AOD );
+			else if (TheGlobalData->m_onlineMap.compareNoCase( "koth" ) == 0)
+				hostRoom( HOST_MODE_KOTH );
+			else if (TheGlobalData->m_onlineMap.compareNoCase( "deathmatch" ) == 0)
+				hostRoom( HOST_MODE_DEATHMATCH );
 			else
 				hostRoom( HOST_MODE_CLASSIC );
 			popup =TheWindowManager->winGetWindowFromId( NULL, NAMEKEY( "PopupHostGame.wnd:ParentHostPopUp" ) );
@@ -596,10 +605,16 @@ static Int playerBadgeGap( void )
 {
 	return UIStyle::tallPx( 6.0f );
 }
+/// the badge icons a row draws: an admin's ADMIN pill alone, since the column is narrow and the pill plus
+/// icons left a 720p nick two letters; everyone else's every icon
+static Int playerBadgeMost( const AsciiString &nick )
+{
+	return UIStyle::isAdminNick( nick ) ? 0 : 4;
+}
 /// the width the badges take after a nick, the gap included; 0 for none
 static Int playerBadgesRoom( const AsciiString &nick )
 {
-	const Int width = UIStyle::badgesWidth( nick, playerBadgeSize() );
+	const Int width = UIStyle::badgesWidth( nick, playerBadgeSize(), playerBadgeMost( nick ) );
 	return width > 0 ? width + playerBadgeGap() : 0;
 }
 
@@ -616,7 +631,7 @@ static Int insertPlayerInListbox(const PlayerInfo& info, Color color)
 	OnlinePlayerInfo card;
 	const Bool known = OnlineIsEnabled() && OnlineGetPlayerInfo(info.m_name, card);
 	// the nick leaves its column room for the badges drawPlayerRow puts after it
-	const Int badges = playerBadgesRoom( info.m_name );
+	const Int badges = playerBadgesRoom( info.m_name ) + UIStyle::platformRoom( OnlinePlatformOf( info.m_name ), playerBadgeSize() );
 	Int index = GadgetListBoxAddEntryText(list, UIStyle::fitName(uStr, list->winGetFont(), max( 1, GadgetListBoxGetColumnWidth(list, PLAYER_NICK) - pad - badges )),
 		color, -1, PLAYER_NICK);
 	GadgetListBoxAddEntryText(list, uStr, color, index, PLAYER_KEY);
@@ -663,7 +678,7 @@ static void drawPlayerBadges( GameWindow *list, Int row, const IRegion2D &rect, 
 		words->setFont( list->winGetFont() );
 	const Int x = left + UIStyle::tallPx( LOBBY_PAD ) + words->getWidth() + playerBadgeGap();
 	TheDisplay->setClipRegion( &box );
-	UIStyle::drawBadges( nick, x, ( rect.lo.y + rect.hi.y ) / 2, playerBadgeSize() );
+	UIStyle::drawBadges( nick, x, ( rect.lo.y + rect.hi.y ) / 2, playerBadgeSize(), playerBadgeMost( nick ) );
 	IRegion2D inside = clip;
 	TheDisplay->setClipRegion( &inside );
 }
@@ -671,8 +686,18 @@ static void drawPlayerBadges( GameWindow *list, Int row, const IRegion2D &rect, 
 /// a player's row: nick, tier and rating, the light at the middle of its column
 static void drawPlayerRow( GameWindow *list, Int row, const IRegion2D &rect, const IRegion2D &clip )
 {
-	LobbyDrawCell( list, row, PLAYER_NICK, rect, clip, LOBBY_ALIGN_LEFT );
-	drawPlayerBadges( list, row, rect, clip );
+	// his platform's mark where the nick starts, the nick and its badges after it (insertPlayerInListbox left the room)
+	IRegion2D named = rect;
+	const char platform = OnlinePlatformOf( nickInRow( list, row ) );
+	if (platform)
+	{
+		Int left, width;
+		LobbyColumnSpan( list, rect.lo.x, PLAYER_NICK, left, width );
+		named.lo.x += UIStyle::drawPlatform( platform, left + UIStyle::tallPx( LOBBY_PAD ), ( rect.lo.y + rect.hi.y ) / 2,
+			playerBadgeSize(), UIStyle::INK );
+	}
+	LobbyDrawCell( list, row, PLAYER_NICK, named, clip, LOBBY_ALIGN_LEFT );
+	drawPlayerBadges( list, row, named, clip );
 	LobbyDrawCell( list, row, PLAYER_TIER, rect, clip, LOBBY_ALIGN_LEFT );
 	LobbyDrawCell( list, row, PLAYER_RATING, rect, clip, LOBBY_ALIGN_RIGHT );
 	LobbyDrawCell( list, row, PLAYER_LIGHT, rect, clip, LOBBY_ALIGN_CENTER );
@@ -942,7 +967,8 @@ static void drawGadgetParent( GameWindow *window, WinInstanceData *instData )
 		s_gadgetParentDraw( window, instData );
 	UIStyle::onlineHeader( TheGameText->fetch( "GUI:OnlineTabCustom" ) );
 	drawRoomTabs();
-	if (!s_tryingToHostOrJoin)
+	// a phone's foot has "..." where the hint stood, and a tap on a game and JOIN need no hint
+	if (!s_tryingToHostOrJoin && !TouchUI_enabled())
 		LobbyDrawWords( 12, TheGameText->fetch( s_joinLit ? "GUI:LobbyHintJoin" : "GUI:LobbyHintHost" ), UIStyle::MENU_TEXT_HINT, FALSE,
 			UIStyle::boardX( 384.0f ), UIStyle::boardY( 1002.0f ), UIStyle::MUTED );
 }
@@ -1014,6 +1040,7 @@ static void drawPanelPicked( GameWindow *window, WinInstanceData *instData )
 			continue;
 		LobbySeat &seat = game.seat[ game.seatCount++ ];
 		seat.portrait = NULL;
+		seat.platform = LobbySlotPlatform( slot );
 		seat.known = FALSE;
 		seat.color = UIStyle::MUTED;
 		if (slot->isHuman())
@@ -1055,9 +1082,11 @@ static GameWindow *lobbyWindow( const char *name )
 /// the players under the picked game, or the whole column while nothing is picked
 static void placeSideColumn( Bool picked )
 {
+	// 32 over the keys, online_layout.py; on a phone 20 over the main key's 878 (WOLCustomLobbyTouch.wnd)
+	const Int foot = TouchUI_enabled() ? 858 : 944;
 	s_playersTop = picked ? 558 : UIStyle::MENU_CONTENT_TOP;
-	LobbyPlaceOnBoard( lobbyWindow( "PanelPlayers" ), 1334, s_playersTop, 1860, 946 );
-	LobbyPlaceOnBoard( listboxLobbyPlayers, 1334, s_playersTop + 60, 1860, 944 );		// 32 over the keys, online_layout.py
+	LobbyPlaceOnBoard( lobbyWindow( "PanelPlayers" ), 1334, s_playersTop, 1860, foot + 2 );
+	LobbyPlaceOnBoard( listboxLobbyPlayers, 1334, s_playersTop + 60, 1860, foot );
 	if (GameWindow *box = lobbyWindow( "PanelPicked" ))
 		box->winHide( !picked );
 }
@@ -1225,6 +1254,14 @@ void WOLLobbyMenuInit( WindowLayout *layout, void *userData )
 	listboxLobbyChatID = TheNameKeyGenerator->nameToKey(AsciiString("WOLCustomLobby.wnd:ListboxChat"));
 	listboxLobbyChat = TheWindowManager->winGetWindowFromId(parent, listboxLobbyChatID);
 	TheGameSpyInfo->registerTextWindow(listboxLobbyChat);
+	// a phone: the chat's lines keep the font's height (not a list's 56 dp rows), and "..." (only in
+	// WOLCustomLobbyTouch.wnd) opens the picked player's choices as a long press does
+	buttonPlayerMoreID = TheNameKeyGenerator->nameToKey(AsciiString("WOLCustomLobby.wnd:ButtonPlayerMore"));
+	buttonPlayerMore = TheWindowManager->winGetWindowFromId(parent, buttonPlayerMoreID);
+	if (TouchUI_enabled() && listboxLobbyChat)
+		GadgetListBoxSetMinRowHeight(listboxLobbyChat, 0);
+	if (buttonPlayerMore)
+		LobbyMenuKey(buttonPlayerMore, FALSE);
 
 	comboLobbyGroupRoomsID = TheNameKeyGenerator->nameToKey(AsciiString("WOLCustomLobby.wnd:ComboBoxGroupRooms"));
 	comboLobbyGroupRooms = TheWindowManager->winGetWindowFromId(parent, comboLobbyGroupRoomsID);
@@ -2158,6 +2195,10 @@ WindowMsgHandledType WOLLobbyMenuSystem( GameWindow *window, UnsignedInt msg,
 				{
 					leaveLobby( UIStyle::ONLINE_TAB_HOME );
 				} //if ( controlID == buttonBack )
+				else if ( buttonPlayerMore != NULL && control == buttonPlayerMore )
+				{
+					WOLOpenRowMenu( listboxLobbyPlayers );
+				}
 				else if ( controlID == buttonRefreshID )
 				{
 					// Added 2/17/03 added the game refresh button
@@ -2169,7 +2210,7 @@ WindowMsgHandledType WOLLobbyMenuSystem( GameWindow *window, UnsignedInt msg,
 					if (s_tryingToHostOrJoin)
 						break;
 					// which of the three modes the room is for; the answer opens the host popup (hostRoom)
-					AskGameMode( hostRoom, FALSE );
+					AskGameMode( hostRoom, FALSE, FALSE, TRUE );
 				}
 				else if ( controlID == buttonJoinID )
 				{
@@ -2394,6 +2435,7 @@ WindowMsgHandledType WOLLobbyMenuSystem( GameWindow *window, UnsignedInt msg,
 					rcData->m_nick = aName;
 					rcData->m_itemType = (isBuddy)?ITEM_BUDDY:ITEM_NONBUDDY;
 					rcMenu->winSetUserData((void *)rcData);
+					WOLTouchRightClickSheet(rcMenu);
 					TheWindowManager->winSetLoneWindow(rcMenu);
 				}
 				else if( controlID == GetGameListBoxID() ) 
@@ -2433,6 +2475,7 @@ WindowMsgHandledType WOLLobbyMenuSystem( GameWindow *window, UnsignedInt msg,
 								rcMenu->winSetPosition(rc->mouseX, rc->mouseY);
 								
 								rcMenu->winSetUserData((void *)(intptr_t)selectedID);
+								WOLTouchRightClickSheet(rcMenu);
 								TheWindowManager->winSetLoneWindow(rcMenu);
 							}
 						}

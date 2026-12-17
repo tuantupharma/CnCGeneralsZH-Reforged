@@ -42,7 +42,6 @@
 #include "Common/LadderPreferences.h"
 #include "Common/MultiplayerSettings.h"
 #include "Common/PlayerTemplate.h"
-#include "Common/RandomMapGenerator.h"
 #include "GameClient/AnimateWindowManager.h"
 #include "GameClient/Display.h"
 #include "GameClient/DisplayString.h"
@@ -59,6 +58,7 @@
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/GadgetComboBox.h"
 #include "GameClient/GadgetPushButton.h"
+#include "GameClient/TouchUI.h"
 #include "GameClient/UIStyle.h"
 #include "GameClient/GadgetListBox.h"
 #include "GameClient/GadgetTextEntry.h"
@@ -172,13 +172,9 @@ static Bool s_revealShown = FALSE;			///< an opponent was announced and game.sta
 static UnsignedInt s_revealSerial = 0;
 static UnsignedInt s_revealStarted = 0;	///< when the reveal was shown
 static UnsignedInt s_revealEnds = 0;		///< when the server's game.start is due
-static OnlineMatchReveal s_reveal;			///< the last reveal shown, kept past game.start for the map check
-// the -online map check before a Quick Match starts, qmMapCheckTick
-static Bool s_mapCheckPending = FALSE;
-static UnsignedInt s_mapCheckUntil = 0;
-static Int s_mapCheckSeed = 0;
-static std::map<AsciiString, std::pair<Int, UnsignedInt> > s_peerMapCRC;	///< by lowercase nick: seed and CRC it sent
-static const UnsignedInt QM_MAP_CHECK_MS = 20000;
+static OnlineMatchReveal s_reveal;			///< the last reveal shown
+static const MapMetaData *s_revealMap = NULL;	///< the pool map the reveal's mapIdx names, NULL for none or not installed
+static const Image *s_revealMapImage = NULL;		///< its preview, found once a reveal
 
 static void onlineSearchStopped( void )
 {
@@ -193,6 +189,25 @@ static void forgetReveal( void )
 	s_reveal.speed = RETAIL_GAME_SPEED_PERCENT;
 	s_reveal.speedAsk = s_reveal.speedWait = 0;
 	s_reveal.speedFinal = FALSE;
+	s_reveal.mapIdx = -1;
+	s_revealMap = NULL;
+	s_revealMapImage = NULL;
+}
+
+/// the pool map at the server's mapIdx: it counts the whole pool, installed here or not (GSConfig)
+static const MapMetaData *poolMap( Int mapIdx )
+{
+	std::list<AsciiString> pool = TheGameSpyConfig->getQMMaps();
+	for (std::list<AsciiString>::const_iterator it = pool.begin(); mapIdx >= 0 && it != pool.end(); ++it)
+	{
+		if (mapIdx-- == 0)
+		{
+			AsciiString name = *it;
+			name.toLower();
+			return TheMapCache->findMap( name );
+		}
+	}
+	return NULL;
 }
 
 /// the server's abandon lock: Search stays disabled and the button row counts it down
@@ -290,8 +305,10 @@ static void onlineQuickMatchTick( void )
 		s_revealStarted = now;
 		s_revealEnds = now + (UnsignedInt)max( 0, reveal.revealMs );
 		s_reveal = reveal;
-		DEBUG_LOG(("ONLINE REVEAL shown opponents=%d speed=%d ask=%d wait=%d final=%d\n", (Int)reveal.opponents.size(),
-			reveal.speed, reveal.speedAsk, reveal.speedWait, (Int)reveal.speedFinal));
+		s_revealMap = poolMap( reveal.mapIdx );
+		s_revealMapImage = s_revealMap ? getMapPreviewImage( s_revealMap->m_fileName ) : NULL;
+		DEBUG_LOG(("ONLINE REVEAL shown opponents=%d speed=%d ask=%d wait=%d final=%d map=%d\n", (Int)reveal.opponents.size(),
+			reveal.speed, reveal.speedAsk, reveal.speedWait, (Int)reveal.speedFinal, reveal.mapIdx));
 		// only qm.matched and qm.speed move the serial: an unsettled ask on a new serial is a new match's
 		if (reveal.speedFinal)
 			closeSpeedAsk();		// the server settled it, a timeout of its own
@@ -305,7 +322,7 @@ static void onlineQuickMatchTick( void )
 		}
 	}
 	// game.start in the same pump as qm.speed, or the reveal called off: no ask is left to answer
-	if (!live || s_mapCheckPending)
+	if (!live)
 		closeSpeedAsk();
 	speedAskTick();
 }
@@ -340,12 +357,12 @@ enum QMPageState { QM_PAGE_PICK, QM_PAGE_SEARCH, QM_PAGE_FOUND, QM_PAGE_NONE };
 
 static QMPageState qmPageState( void )
 {
-	if (s_revealShown || s_mapCheckPending)
+	if (s_revealShown)
 		return QM_PAGE_FOUND;
 	return s_searchSince ? QM_PAGE_SEARCH : QM_PAGE_PICK;
 }
 
-/// the master's boxes; the side box while picking is PanelMaps, which holds the ladder now
+/// the master's boxes; the side box while picking is PanelMaps, the maps box (QM_PANEL_LADDER, drawMapsPanel)
 enum QMPanel { QM_PANEL_ARMY, QM_PANEL_COLOR, QM_PANEL_LADDER, QM_PANEL_SEARCH, QM_PANEL_PICKS, QM_PANEL_COUNT };
 static const char *const QM_PANEL_NAME[QM_PANEL_COUNT] = { "WOLQuickMatchMenu.wnd:PanelArmy",
 	"WOLQuickMatchMenu.wnd:PanelColor", "WOLQuickMatchMenu.wnd:PanelMaps", "WOLQuickMatchMenu.wnd:PanelSearch",
@@ -374,6 +391,39 @@ static void showPageState( void )
 	buttonWiden->winHide( state != QM_PAGE_SEARCH );
 	if (comboBoxGameSpeed)
 		comboBoxGameSpeed->winHide( state != QM_PAGE_PICK );		// a pick, locked with the others from Search on
+	// the maps box's list, All and None, in the side box while picking (drawMapsPanel)
+	const NameKeyType mapGadgets[] = { listboxMapSelectID, buttonSelectAllMapsID, buttonSelectNoMapsID };
+	for (size_t i = 0; i < sizeof(mapGadgets) / sizeof(mapGadgets[0]); ++i)
+	{
+		GameWindow *win = TheWindowManager->winGetWindowFromId( parentWOLQuickMatch, mapGadgets[i] );
+		if (win)
+			win->winHide( state != QM_PAGE_PICK );
+	}
+}
+
+/// the maps the list has ticked, which qm.join sends as accepted; every other pool map is a veto
+static Int qmTickedMaps( Int *listed = NULL )
+{
+	const Int rows = listboxMapSelect ? GadgetListBoxGetNumEntries( listboxMapSelect ) : 0;
+	Int ticked = 0;
+	for (Int row = 0; row < rows; ++row)
+	{
+		if (GadgetListBoxGetItemData( listboxMapSelect, row, 0 ))
+			++ticked;
+	}
+	if (listed)
+		*listed = rows;
+	return ticked;
+}
+
+/// the maps ticked of the maps listed, "21 / 23"
+static UnicodeString mapsCount( void )
+{
+	Int listed = 0;
+	const Int ticked = qmTickedMaps( &listed );
+	UnicodeString text;
+	text.format( u"%d / %d", ticked, listed );
+	return text;
 }
 
 /** A draw callback's words.  The n-th get of a pass hands out the n-th string and fits it again only
@@ -557,6 +607,7 @@ static const Int QM_WINDOW_WIDEST_LOW = 30;
 static const Int QM_WINDOW_WIDEST_HIGH = 70;
 
 /// the army cards: Random across the top, then a row per side, the side and its three generals
+static const Real TOUCH_KEYS_TOP = 916.0f, TOUCH_KEYS_BOTTOM = 1028.0f;		///< the touch master's foot keys at 1080
 enum { QM_ARMY_COLUMNS = 4, QM_ARMY_ROWS = 3, QM_ARMY_CARDS = 1 + QM_ARMY_COLUMNS * QM_ARMY_ROWS, QM_NO_ARMY = -2 };
 static const struct { const char *side; const char *general; } QM_ARMY[QM_ARMY_COLUMNS * QM_ARMY_ROWS] = {
 	{ "America", NULL }, { "AmericaSuperWeaponGeneral", "GUI:OnlineGeneralSuper" },
@@ -752,27 +803,50 @@ static Bool armyCardRect( GameWindow *panel, Int card, IRegion2D &r )
 	Int x, y, width, height;
 	panel->winGetScreenPosition( &x, &y );
 	panel->winGetSize( &width, &height );
+	// touch: Random 112 high (48 dp), the cards 112 high and 8 apart, so the three rows still end in the
+	// touch master's shorter box (540)
+	const Bool touch = TouchUI_enabled();
 	if (card == 0)
 	{
 		r.lo.x = x + qpx( 24 );
 		r.lo.y = y + qpx( 62 );
 		r.hi.x = x + width - qpx( 24 );
-		r.hi.y = y + qpx( 114 );
+		r.hi.y = y + qpx( touch ? 174 : 114 );
 		return TRUE;
 	}
 	const Int column = (card - 1) % QM_ARMY_COLUMNS, row = (card - 1) / QM_ARMY_COLUMNS;
 	r.lo.x = x + qpx( 24.0f + column * 286.0f );
-	r.lo.y = y + qpx( 130.0f + row * 136.0f );
+	r.lo.y = y + qpx( touch ? 182.0f + row * 120.0f : 130.0f + row * 136.0f );
 	r.hi.x = r.lo.x + qpx( 270 );
-	r.hi.y = r.lo.y + qpx( 120 );
+	r.hi.y = r.lo.y + qpx( touch ? 112 : 120 );
 	return TRUE;
 }
 
-/// a colour box, in the colour combo's order: Random, then the Quick Match colours, 64 by 84 and 80 apart
+/// qm.join's colour is a MultiplayerColor under this, EA's eight and the five Reforged added; the server
+/// turns any other into Random (online/server.js QM_COLORS), and the colour box holds one row of them
+static const Int QM_COLORS = 13;
+
+/// a colour box, in the colour combo's order: Random, then the Quick Match colours, 64 by 84 and 80 apart;
+/// touch: two rows of seven squares, 8 apart and 16 in, from 54 with 12 between the rows, each as wide as
+/// the panel gives (the touch master's box is 871 wide, so 113: 48 dp as TouchUI_dp rounds it; online_layout.py
+/// T_QM_COLOUR)
+static const Int QM_TOUCH_SWATCH_COLUMNS = (QM_COLORS + 2) / 2;
 static void colorBoxRect( GameWindow *panel, Int box, IRegion2D &r )
 {
 	Int x, y;
 	panel->winGetScreenPosition( &x, &y );
+	if (TouchUI_enabled())
+	{
+		Int width, height;
+		panel->winGetSize( &width, &height );
+		const Int gap = qpx( 8 );
+		const Int size = (width - 2 * qpx( 16 ) - (QM_TOUCH_SWATCH_COLUMNS - 1) * gap) / QM_TOUCH_SWATCH_COLUMNS;
+		r.lo.x = x + qpx( 16 ) + (box % QM_TOUCH_SWATCH_COLUMNS) * (size + gap);
+		r.lo.y = y + qpx( 54 ) + (box / QM_TOUCH_SWATCH_COLUMNS) * (size + qpx( 12 ));
+		r.hi.x = r.lo.x + size;
+		r.hi.y = r.lo.y + size;
+		return;
+	}
 	r.lo.x = x + qpx( 24.0f + box * 80.0f );
 	r.lo.y = y + qpx( 66 );
 	r.hi.x = r.lo.x + qpx( 64 );
@@ -907,9 +981,10 @@ static void drawColorPanel( GameWindow *window, WinInstanceData * )
 	const Int picked = pickedColorPos();
 	DisplayString *heading = words.get( s_face[QM_FACE_SECTION], capsWord( word( "GUI:Color" ) ), qpx( 200 ) );
 	const Int headMiddle = y + qpx( 29 );
-	const Int headWidth = putAt( heading, x + qpx( 24 ), headMiddle, UIStyle::ACTIVE );
-	putAt( words.get( bodyFont(), colorName( colorAt( picked ) ), qpx( 400 ) ), x + qpx( 40 ) + headWidth, headMiddle, UIStyle::INK );
-	UIStyle::litLine( x + qpx( 24 ), y + qpx( 46 ), width - qpx( 48 ), 1, UIStyle::FRAME );
+	const Int pad = qpx( TouchUI_enabled() ? 16 : 24 );		// touch: the squares' inset (colorBoxRect)
+	const Int headWidth = putAt( heading, x + pad, headMiddle, UIStyle::ACTIVE );
+	putAt( words.get( bodyFont(), colorName( colorAt( picked ) ), qpx( 400 ) ), x + pad + qpx( 16 ) + headWidth, headMiddle, UIStyle::INK );
+	UIStyle::litLine( x + pad, y + qpx( 46 ), width - 2 * pad, 1, UIStyle::FRAME );
 	const Int boxes = comboBoxColor ? GadgetComboBoxGetLength( comboBoxColor ) : 0;
 	const Int ring = qpx( 6 );
 	for (Int box = 0; box < boxes; ++box)
@@ -934,7 +1009,7 @@ static Int pickRow( QMWords &words, const UnicodeString &label, const UnicodeStr
 	return putAt( words.get( bodyFont(), value, half ), right, middle, valueColor, 2 );
 }
 
-/** The picks, the same box on the pick page and while searching (locked): the army's portrait 300 square
+/** The picks, the side box while searching (locked; the pick page has the maps box there): the army's portrait 300 square
 	* with the colour along its foot, the army and its side, the ladder rating as the box's figure with the
 	* tier's rank portrait, then Place, W–L, In queue, Maps, Colour and Speed (the master's combo while picking,
 	* its value while searching). */
@@ -1008,7 +1083,7 @@ static void drawPicksBox( GameWindow *window, QMPanel panel, Bool locked )
 		value.format( u"%d", s_poolSize >= 0 ? s_poolSize : queue );
 	pickRow( words, word( "GUI:OnlineHubInQueue" ), value, left, right, rowTop );
 	rowTop += row;
-	pickRow( words, word( "GUI:OnlineMapsLabel" ), word( "GUI:OnlineMapsGenerated" ), left, right, rowTop );
+	pickRow( words, word( "GUI:OnlineMapsLabel" ), mapsCount(), left, right, rowTop );
 	rowTop += row;
 	const Int nameWidth = pickRow( words, word( "GUI:Color" ), colorName( color ), left, right, rowTop );
 	const Int swatch = qpx( 22 );
@@ -1022,10 +1097,38 @@ static void drawPicksBox( GameWindow *window, QMPanel panel, Bool locked )
 		pickRow( words, word( "GUI:OnlineSpeedLabel" ), UnicodeString::TheEmptyString, left, right, rowTop );
 }
 
-/// picking, the side box
-static void drawLadderPanel( GameWindow *window, WinInstanceData * )
+/** Picking, the side box: the maps box of mockup 04.  The head with the ticked count at its right, the
+	* ladder rating with the tier's rank portrait, the master's ListBoxMapSelect with EA's ticks (an unticked
+	* map is a veto), the Speed row around the master's ComboBoxGameSpeed, then the master's All and None. */
+static void drawMapsPanel( GameWindow *window, WinInstanceData * )
 {
-	drawPicksBox( window, QM_PANEL_LADDER, FALSE );
+	Int x, y, width, height;
+	QMWords &words = panelBox( window, QM_PANEL_LADDER, x, y, width, height );
+	const Int left = x + qpx( 24 ), right = x + width - qpx( 24 );
+	const Int headMiddle = y + qpx( 29 );
+	putAt( words.get( s_face[QM_FACE_SECTION], capsWord( word( "GUI:OnlineMapsLabel" ) ), qpx( 300 ) ), left, headMiddle, UIStyle::ACTIVE );
+	putAt( words.get( bodyFont(), mapsCount(), qpx( 200 ) ), right, headMiddle, UIStyle::INK, 2 );
+	UIStyle::litLine( left, y + qpx( 46 ), right - left, 1, UIStyle::FRAME );
+
+	// the ladder rating in the band over the list (ListBoxMapSelect's top is 152 under the box's)
+	const QMPlayer &me = playerAt( 0, TheGameSpyInfo->getLocalName(), pickedTemplate(), NULL );
+	const Int rowTop = y + qpx( 74 );
+	const Int valueWidth = pickRow( words, word( "GUI:Ladder" ), me.rating, left, right, rowTop );
+	const Int rank = qpx( 40 );
+	if (me.portrait)
+		TheDisplay->drawImage( me.portrait, right - valueWidth - qpx( 12 ) - rank, rowTop + qpx( 6 ),
+			right - valueWidth - qpx( 12 ), rowTop + qpx( 6 ) + rank );
+
+	// the Speed row around the master's combo, the value's place (the desktop's at 836 to 868, the touch
+	// master's higher, over All and None)
+	Int speedTop = y + qpx( 826 - 182 );
+	if (comboBoxGameSpeed)
+	{
+		Int comboX, comboY;
+		comboBoxGameSpeed->winGetScreenPosition( &comboX, &comboY );
+		speedTop = comboY - qpx( 10 );
+	}
+	pickRow( words, word( "GUI:OnlineSpeedLabel" ), UnicodeString::TheEmptyString, left, right, speedTop );
 }
 
 /// searching: the clock, the players searching here, and the window of win chances on a 0 to 100 scale
@@ -1174,14 +1277,15 @@ struct QMSeat
 {
 	UnicodeString label;
 	UnicodeString nick;
+	char platform;						///< NetPlatform.h's letter from the nick's card, 0 for none
+	AsciiString account;			///< the nick as the server knows it, for his card's badges; empty before the reveal
 	Int army;									///< a PlayerTemplate, PLAYERTEMPLATE_RANDOM until it resolves
 	Int color;								///< a MultiplayerColor, -1 until the server gives one
 	const QMPlayer *player;
 };
 
-/** The two seats, the player's first.  Until game.start the reveal names the opponent with his picks, and
-	* the own seat has the army qm.join sent; once game.start seated everyone (the map check), the slots hold
-	* each army as drawn and each colour as given. */
+/** The two seats, the player's first: the reveal names the opponent with his picks, and the own seat has
+	* the army qm.join sent.  game.start launches the match at once, so the page never shows the seats it gave. */
 static void gatherSeats( QMSeat seat[QM_SEATS] )
 {
 	AsciiString nick[QM_SEATS];
@@ -1194,25 +1298,6 @@ static void gatherSeats( QMSeat seat[QM_SEATS] )
 	seat[1].color = row ? row->color : -1;
 	if (row)
 		nick[1] = row->nick;
-	if (s_mapCheckPending && TheGameSpyGame)
-	{
-		const Int local = TheGameSpyGame->getLocalSlotNum();
-		Bool opponent = FALSE;
-		for (Int slotNum = 0; slotNum < MAX_SLOTS; ++slotNum)
-		{
-			GameSpyGameSlot *slot = TheGameSpyGame->getGameSpySlot( slotNum );
-			if (slot == NULL || !slot->isHuman() || (slotNum != local && opponent))
-				continue;
-			const Int at = slotNum == local ? 0 : 1;
-			if (at == 1)
-			{
-				opponent = TRUE;
-				nick[1].translate( slot->getName() );
-			}
-			seat[at].army = slot->getPlayerTemplate();
-			seat[at].color = slot->getColor();
-		}
-	}
 	seat[0].label = word( "GUI:QMYou" );
 	seat[1].label = word( "GUI:OnlineOpponentLabel" );
 	for (Int each = 0; each < QM_SEATS; ++each)
@@ -1221,6 +1306,8 @@ static void gatherSeats( QMSeat seat[QM_SEATS] )
 			seat[each].nick = word( "GUI:QMAnOpponent" );
 		else
 			seat[each].nick.translate( nick[each] );
+		seat[each].platform = OnlinePlatformOf( nick[each] );
+		seat[each].account = nick[each];
 		seat[each].player = &playerAt( each, nick[each], seat[each].army, each == 1 ? row : NULL );
 	}
 }
@@ -1256,7 +1343,15 @@ static void drawSeat( QMWords &words, const QMSeat &seat, Int x, Int y, Int widt
 	GameFont *body = bodyFont();
 	const Int textX = left + qpx( 224 ), textWidth = right - textX;
 	putAt( words.get( s_face[QM_FACE_SECTION], capsWord( seat.label ), textWidth ), textX, y + qpx( 39 ), UIStyle::MUTED );
-	putAt( words.get( s_face[QM_FACE_NICK], seat.nick, textWidth, 0, TRUE ), textX, y + qpx( 70 ), you ? UIStyle::GOLD : UIStyle::INK );
+	// the platform's mark before the nick, as tall as its capitals; the nick is cut to leave it room
+	const Int mark = UIStyle::drawPlatform( seat.platform, textX, y + qpx( 70 ), qpx( 26 ), you ? UIStyle::GOLD : UIStyle::INK );
+	// his site badges after it (the ADMIN pill first), the nick cut to leave them room too
+	const Int badgeGap = qpx( 12 );
+	const Int badges = UIStyle::badgesWidth( seat.account, qpx( 26 ) );
+	const Int nickRoom = textWidth - mark - ( badges > 0 ? badges + badgeGap : 0 );
+	const Int nickWidth = putAt( words.get( s_face[QM_FACE_NICK], seat.nick, nickRoom, 0, TRUE ), textX + mark, y + qpx( 70 ), you ? UIStyle::GOLD : UIStyle::INK );
+	if (badges > 0)
+		UIStyle::drawBadges( seat.account, textX + mark + nickWidth + badgeGap, y + qpx( 70 ), qpx( 26 ) );
 	putAt( words.get( body, armyName( seat.army, TRUE ), textWidth ), textX, y + qpx( 103 ), UIStyle::MUTED );
 	const Int rank = qpx( 48 );
 	Int tierX = textX;
@@ -1278,7 +1373,7 @@ static void drawSeat( QMWords &words, const QMSeat &seat, Int x, Int y, Int widt
 }
 
 /// the opponent found: two cards facing with VS and the win chance between them, the map under them,
-/// and the button row as the countdown to game.start, then as the map check
+/// and the button row as the countdown to game.start
 static void drawFound( QMWords &words )
 {
 	QMSeat seat[QM_SEATS];
@@ -1308,9 +1403,8 @@ static void drawFound( QMWords &words )
 		putAt( words.get( bodyFont(), UIStyle::percentText( 100 - own ) ), barLeft + barWidth, cardTop + qpx( 226 ), UIStyle::MUTED, 2 );
 	}
 
-	/* The match box across the content.  The map, generated from the seed at game.start, stays unseen until
-		 the match: the load screen shows neither it nor a start spot (setStartShrouded), so the box gives a "?"
-		 well and no name.  The match's facts at its right. */
+	/* The match box across the content: the map the server drew from the maps neither player vetoed, its
+		 preview and name ("?" and a dash for one not installed here), and the match's facts at its right. */
 	const Int mapX = UIStyle::boardX( 60 ), mapY = UIStyle::boardY( 578 ), mapWidth = qpx( 1800 ), mapHeight = qpx( 368 );
 	IRegion2D matchBox;
 	matchBox.lo.x = mapX;
@@ -1319,17 +1413,24 @@ static void drawFound( QMWords &words )
 	matchBox.hi.y = mapY + mapHeight;
 	UIStyle::onlineBox( matchBox );
 	const Int picture = mapHeight - qpx( 48 ), pictureX = mapX + qpx( 24 ), pictureY = mapY + qpx( 24 );
-	well( words, pictureX, pictureY, picture, picture );
+	if (s_revealMapImage)
+	{
+		UIStyle::coverImage( s_revealMapImage, pictureX, pictureY, picture, picture );
+		TheDisplay->drawOpenRect( pictureX, pictureY, picture, picture, 1.0f, UIStyle::FRAME );
+	}
+	else
+		well( words, pictureX, pictureY, picture, picture );
 	const Int textX = pictureX + picture + qpx( 32 ), textWidth = UIStyle::boardX( 1236 ) - textX;
 	UIStyle::onlineSection( words.get( s_face[QM_FACE_SECTION], capsWord( word( "GUI:OnlineMapLabel" ) ), textWidth ), textX,
 		textX + textWidth, mapY + qpx( 24 ) );
-	putAt( words.get( s_face[QM_FACE_NICK], word( "GUI:QMNewMap" ), textWidth ), textX, mapY + qpx( 82 ), UIStyle::INK );
+	putAt( words.get( s_face[QM_FACE_NICK], s_revealMap ? s_revealMap->m_displayName : UnicodeString( QM_NONE ), textWidth ),
+		textX, mapY + qpx( 82 ), UIStyle::INK );
 
 	/* The speed: the match's as a fact; while the slower pick is asked, the faster one's waiting line (the
 		 asked one has the box); once qm.speed settles an ask, whether the faster pick was taken. */
 	const Int proposed = s_reveal.speedAsk ? s_reveal.speedAsk : s_reveal.speedWait;
-	const Bool asking = proposed && !s_reveal.speedFinal && !s_mapCheckPending;
-	const Int speed = s_mapCheckPending && TheGameSpyGame ? TheGameSpyGame->getGameSpeedPercent() : s_reveal.speed;
+	const Bool asking = proposed && !s_reveal.speedFinal;
+	const Int speed = s_reveal.speed;
 	UnicodeString speedLine;
 	if (asking && s_reveal.speedWait)
 	{
@@ -1366,18 +1467,16 @@ static void drawFound( QMWords &words )
 	}
 
 	// the key row as one wide outline filling with EDGE as the load screen's bar fills
-	const Int barX = UIStyle::boardX( (Real)UIStyle::ONLINE_LEFT ), barY = UIStyle::boardY( (Real)UIStyle::MENU_KEYS_TOP );
+	// touch: the touch master's foot keys, 916 to 1028 (online_layout.py T_KEY_TOP, T_FOOT)
+	const Bool touch = TouchUI_enabled();
+	const Int barX = UIStyle::boardX( (Real)UIStyle::ONLINE_LEFT );
+	const Int barY = UIStyle::boardY( touch ? TOUCH_KEYS_TOP : (Real)UIStyle::MENU_KEYS_TOP );
 	const Int barWidth = UIStyle::boardX( (Real)UIStyle::ONLINE_RIGHT ) - barX;
-	const Int barHeight = UIStyle::boardY( (Real)UIStyle::MENU_KEYS_BOTTOM ) - barY;
+	const Int barHeight = UIStyle::boardY( touch ? TOUCH_KEYS_BOTTOM : (Real)UIStyle::MENU_KEYS_BOTTOM ) - barY;
 	const UnsignedInt now = Clock_Milliseconds();
 	Real done;
 	UnicodeString label;
-	if (s_mapCheckPending)
-	{
-		done = 1.0f - (Int)(s_mapCheckUntil - now) / (Real)QM_MAP_CHECK_MS;
-		label = UIStyle::capitals( word( "GUI:QMCheckingMap" ) );
-	}
-	else if (asking)
+	if (asking)
 	{
 		// the ask's own clock, from qm.matched; the reveal's countdown starts once qm.speed settles it
 		done = (Int)(now - s_revealStarted) / (Real)ONLINE_SPEED_ASK_MS;
@@ -1449,11 +1548,11 @@ static Int MAX_DISCONNECTS[MAX_DISCONNECTS_COUNT] = {MAX_DISCONNECTS_ANY, MAX_DI
 
 void UpdateStartButton(void)
 {
-	// -online hides the map list, its match being on a generated map whatever was ticked, and waits out
-	// the abandon lock; ladder or none (comboBoxLadder is NULL without ladders)
+	// -online waits out the abandon lock and needs a ticked map, or the server has none to draw; ladder or
+	// none (comboBoxLadder is NULL without ladders)
 	if (buttonStart && OnlineIsEnabled())
 	{
-		buttonStart->winEnable( !qmSearchHeld() );
+		buttonStart->winEnable( !qmSearchHeld() && qmTickedMaps() > 0 );
 		return;
 	}
 	if (!comboBoxLadder || !buttonStart || !listboxMapSelect)
@@ -1483,10 +1582,6 @@ void UpdateStartButton(void)
 }
 
 // -----------------------------------------------------------------------------
-
-/// qm.join's colour is a MultiplayerColor under this, EA's eight and the five Reforged added; the server
-/// turns any other into Random (online/server.js QM_COLORS), and the colour box holds one row of them
-static const Int QM_COLORS = 13;
 
 static void populateQMColorComboBox(QuickMatchPreferences& pref)
 {
@@ -1518,9 +1613,8 @@ static void populateQMColorComboBox(QuickMatchPreferences& pref)
 
 static void populateQMSideComboBox(Int favSide, const LadderInfo *li = NULL)
 {
-	// Quick Match offers the armies a plain Random draws from: playable, not a locked general, not
-	// RandomExcluded (Turkiye), which the server also turns back into Random.  A saved pick that is
-	// not listed selects Random.
+	// Quick Match offers the armies a plain Random draws from: playable, not a locked general.  A
+	// saved pick that is not listed selects Random.
 	std::vector<Int> templates;
 	GetRandomDraw(PLAYERTEMPLATE_RANDOM, FALSE, templates);
 
@@ -2059,7 +2153,7 @@ void WOLQuickMatchMenuInit( WindowLayout *layout, void *userData )
 	GameWindow *room = TheWindowManager->winGetWindowFromId( parentWOLQuickMatch, NAMEKEY( "WOLQuickMatchMenu.wnd:SubParent" ) );
 	if (room)
 		room->winSetDrawFunc( drawQMPage );
-	static const GameWinDrawFunc PANEL_DRAW[QM_PANEL_COUNT] = { drawArmyPanel, drawColorPanel, drawLadderPanel,
+	static const GameWinDrawFunc PANEL_DRAW[QM_PANEL_COUNT] = { drawArmyPanel, drawColorPanel, drawMapsPanel,
 		drawSearchPanel, drawPicksPanel };
 	for (Int each = 0; each < QM_PANEL_COUNT; ++each)
 	{
@@ -2075,15 +2169,8 @@ void WOLQuickMatchMenuInit( WindowLayout *layout, void *userData )
 			s_panels[each]->winSetInputFunc( qmPickInput );
 		}
 	}
-	// a ranked match is on a map generated from its seed, so the master's map list and its All and None go
-	static const char *const noMaps[] = { "WOLQuickMatchMenu.wnd:ListBoxMapSelect", "WOLQuickMatchMenu.wnd:ButtonSelectAllMaps",
-		"WOLQuickMatchMenu.wnd:ButtonSelectNoMaps" };
-	for (size_t i = 0; i < sizeof(noMaps) / sizeof(noMaps[0]); ++i)
-	{
-		GameWindow *win = TheWindowManager->winGetWindowFromId( parentWOLQuickMatch, NAMEKEY( noMaps[i] ) );
-		if (win)
-			win->winHide( TRUE );
-	}
+	if (listboxMapSelect)
+		UIStyle::setMenuListBox( listboxMapSelect );		// the maps box's list (drawMapsPanel)
 	s_randomImage = TheMappedImageCollection->findImageByName( "GameinfoRANDOM" );
 
 	// QM is not going yet, so disable the Widen Search button
@@ -2206,8 +2293,6 @@ void WOLQuickMatchMenuInit( WindowLayout *layout, void *userData )
 	UpdateStartButton();
 	onlineSearchStopped();
 	forgetReveal();
-	s_mapCheckPending = FALSE;
-	s_peerMapCRC.clear();
 	s_pageShown = QM_PAGE_NONE;
 	showPageState();
 	TheTransitionHandler->setGroup("WOLQuickMatchMenuFade");
@@ -2335,138 +2420,15 @@ static const char* getMessageString(Int t)
 }
 #endif // PERF_TEST
 
-/* -online: every peer builds the match's map from the seed, and nothing in the match compares the result,
-	so a machine whose copy came out different would split the game at its first CRC check. Before the game
-	starts each peer sends the others "MC/<seed> <map CRC>", a player UTM the server passes on unread, and
-	starts only once every seat has answered with its own CRC. A seat that never answers (a build without
-	this check) calls the match off when the wait runs out instead of leaving us loading against it.
-	The state is with the search's above, and the found page shows the wait on its button row. */
-
-static AsciiString qmSlotNick( Int slotNum )
-{
-	AsciiString nick;
-	nick.translate( TheGameSpyGame->getGameSpySlot( slotNum )->getName() );
-	return nick;
-}
-
-/// kept whenever it comes: a peer can be matched, and send, a moment before we are
-static void qmPeerMapArrived( const std::string &nick, const std::string &options )
-{
-	Int seed = 0;
-	UnsignedInt crc = 0;
-	if (sscanf( options.c_str(), "%d %X", &seed, &crc ) != 2)
-		return;
-	AsciiString key = nick.c_str();
-	key.toLower();
-	s_peerMapCRC[key] = std::make_pair( seed, crc );
-}
-
 static void qmLaunchMatched( void )
 {
+	closeSpeedAsk();		// qm.speed settled it before game.start; a box left over goes with the page
 	SendStatsToOtherPlayers(TheGameSpyGame);
 	TheGameSpyGame->startGame(0);
 	GameWindow *buttonBuddies = TheWindowManager->winGetWindowFromId(NULL, buttonBuddiesID);
 	if (buttonBuddies)
 		buttonBuddies->winEnable(FALSE);
 	GameSpyCloseOverlay(GSOVERLAY_BUDDY);
-}
-
-static void qmBeginMapCheck( Int seed )
-{
-	s_mapCheckPending = TRUE;
-	s_mapCheckSeed = seed;
-	s_mapCheckUntil = Clock_Milliseconds() + QM_MAP_CHECK_MS;
-
-	AsciiString options;
-	options.format( "%d %X", seed, TheGameSpyGame->getMapCRC() );
-	PeerRequest req;
-	req.peerRequestType = PeerRequest::PEERREQUEST_UTMPLAYER;
-	req.UTM.isStagingRoom = TRUE;
-	req.id = "MC/";
-	req.options = options.str();
-	const Int localSlot = TheGameSpyGame->getLocalSlotNum();
-	for (Int i = 0; i < MAX_SLOTS; ++i)
-	{
-		if (i == localSlot || !TheGameSpyGame->getGameSpySlot( i )->isHuman())
-			continue;
-		req.nick = qmSlotNick( i ).str();
-		TheGameSpyPeerMessageQueue->addRequest( req );
-	}
-	DEBUG_LOG(("ONLINE MAP CHECK sent seed=%d crc=%X\n", seed, TheGameSpyGame->getMapCRC()));
-}
-
-/** Calls the match off and frees the screen for another search. The server hears it as a leave inside its
-	grace, a no contest: unheard, the player stayed in the match until the next search, past the grace, and
-	the silent seat's lone win made them the abandoning loser. label is shown with slotNum's name. With label
-	NULL the server's own qm.status is why, and its case in the update loop says so and sets the buttons. */
-static void qmAbortMatch( const char *label, Int slotNum, const char *reason )
-{
-	s_mapCheckPending = FALSE;
-	s_peerMapCRC.clear();
-	OnlineCallOffQuickMatch( reason );
-	if (label)
-	{
-		UnicodeString text;
-		text.format( TheGameText->fetch( label ), TheGameSpyGame->getGameSpySlot( slotNum )->getName().str() );
-		GSMessageBoxOk( TheGameText->fetch( "GUI:OnlineTabQuickMatch" ), text );
-	}
-	TheGameSpyGame->reset();
-	if (!label)
-		return;
-	buttonWiden->winEnable( FALSE );
-	enableOptionsGadgets( TRUE );
-}
-
-/// TRUE once the game started, which may take the screen away
-static Bool qmMapCheckTick( void )
-{
-	if (!s_mapCheckPending)
-		return FALSE;
-	const UnsignedInt ours = TheGameSpyGame->getMapCRC();
-	const Int localSlot = TheGameSpyGame->getLocalSlotNum();
-	/* Our map did not build (no CRC, see QM_MATCHED).  Left to the exchange, two seats that both failed
-		 would agree on 0 and launch into launchGame's "could not transfer map" box with the server never told,
-		 and the other seat waited the whole check.  Our 0 already went out in qmBeginMapCheck. */
-	if (ours == 0)
-	{
-		DEBUG_LOG(("ONLINE MAP CHECK our map did not build, match called off\n"));
-		qmAbortMatch( "GUI:QMMapNotBuilt", localSlot, "nomap" );
-		return FALSE;
-	}
-	Int silent = -1;
-	for (Int i = 0; i < MAX_SLOTS; ++i)
-	{
-		if (i == localSlot || !TheGameSpyGame->getGameSpySlot( i )->isHuman())
-			continue;
-		AsciiString key = qmSlotNick( i );
-		key.toLower();
-		std::map<AsciiString, std::pair<Int, UnsignedInt> >::const_iterator it = s_peerMapCRC.find( key );
-		if (it == s_peerMapCRC.end() || it->second.first != s_mapCheckSeed)
-		{
-			if (silent < 0)
-				silent = i;
-			continue;
-		}
-		if (it->second.second != ours)
-		{
-			DEBUG_LOG(("ONLINE MAP CHECK mismatch slot=%d ours=%X theirs=%X, match called off\n", i, ours, it->second.second));
-			qmAbortMatch( "GUI:QMMapDiffers", i, "mapdiffers" );
-			return FALSE;
-		}
-	}
-	if (silent >= 0)
-	{
-		if ((Int)(Clock_Milliseconds() - s_mapCheckUntil) < 0)
-			return FALSE;
-		DEBUG_LOG(("ONLINE MAP CHECK slot=%d never answered, match called off\n", silent));
-		qmAbortMatch( "GUI:QMMapNoAnswer", silent, "mapnoanswer" );
-		return FALSE;
-	}
-	s_mapCheckPending = FALSE;
-	s_peerMapCRC.clear();
-	DEBUG_LOG(("ONLINE MAP CHECK every seat has crc=%X\n", ours));
-	qmLaunchMatched();
-	return TRUE;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -2573,8 +2535,6 @@ void WOLQuickMatchMenuUpdate( WindowLayout * layout, void *userData)
 
 		if (OnlineIsEnabled())
 			onlineQuickMatchTick();
-		if (qmMapCheckTick())
-			return; // the game started, and the screen may be going away
 
 #ifdef PERF_TEST
 		UnsignedInt start = Clock_Milliseconds();
@@ -2596,8 +2556,6 @@ void WOLQuickMatchMenuUpdate( WindowLayout * layout, void *userData)
 			{
 			case PeerResponse::PEERRESPONSE_PLAYERUTM:
 				{
-					if (!strcasecmp(resp.command.c_str(), "MC"))
-						qmPeerMapArrived(resp.nick, resp.commandOptions);
 					if (!strcasecmp(resp.command.c_str(), "STATS"))
 					{
 						DEBUG_LOG(("Saw STATS from %s, data was '%s'\n", resp.nick.c_str(), resp.commandOptions.c_str()));
@@ -2769,16 +2727,8 @@ void WOLQuickMatchMenuUpdate( WindowLayout * layout, void *userData)
 			case PeerResponse::PEERRESPONSE_QUICKMATCHSTATUS:
 				{
 					sawImportantMessage = TRUE;
-					// an opponent announced, or a match in its map check, that this status may take back
-					const Bool matchHeld = s_revealShown || s_mapCheckPending;
-					// Any other word from the queue while the map check waits (searching again, left, locked,
-					// refused) means the server no longer holds us in that match: drop the check before the
-					// tick launches it against a seat the server let go, and let the case below say why.
-					if (s_mapCheckPending && resp.qmStatus.status != QM_MATCHED)
-					{
-						DEBUG_LOG(("ONLINE MAP CHECK dropped by qm status %d\n", (Int)resp.qmStatus.status));
-						qmAbortMatch( NULL, 0, "qmstatus" );
-					}
+					// an opponent announced, that this status may take back
+					const Bool matchHeld = s_revealShown;
 					switch( resp.qmStatus.status )
 					{
 					case QM_IDLE:
@@ -2797,13 +2747,12 @@ void WOLQuickMatchMenuUpdate( WindowLayout * layout, void *userData)
 						{
 							if (matchHeld)
 							{
-								// searching again after a reveal or in the map check: the opponent left before the
-								// match started
+								// searching again after a reveal: the opponent left before the match started
 								s_revealShown = FALSE;
 								forgetReveal();
 								GSMessageBoxOk(TheGameText->fetch("GUI:OnlineTabQuickMatch"), TheGameText->fetch("GUI:QMOpponentLeft"));
 							}
-							// the server holds us in the queue again after a match the map check called off; a
+							// the server holds us in the queue again after a reveal the opponent left; a
 							// searching status still in flight when Stop went out does not bring the search back
 							if (!s_searchSince && !s_stopPending)
 								s_searchSince = max( 1u, Clock_Milliseconds() );
@@ -2872,22 +2821,15 @@ void WOLQuickMatchMenuUpdate( WindowLayout * layout, void *userData)
 							std::list<AsciiString> maps = TheGameSpyConfig->getQMMaps();
 							if (OnlineIsEnabled())
 							{
-								/* -online is ranked: every peer generates the same map from the match seed and the seat
-									 count, and the server's mapIdx goes unused.  The map starts black and the load screen
-									 shows neither it nor a start spot, so nobody knows where anybody is. */
-								TheGameSpyGame->setStartShrouded(TRUE);
-								AsciiString generated;
-								stageRandomMap(RandomMapGenerator::quickMatchSettings(resp.qmStatus.seed, numPlayers), generated);
-								generated.toLower();
-								TheMapCache->updateCache();
-								/* No fallback map: a machine that played another map would split the match.  A map
-									 that did not build stays set by name with no CRC; the map check sends that 0 to the
-									 other seats, whose check then calls the match off, and calls it off here at once
-									 (qmMapCheckTick), so the server hears qm.abort from both. */
-								TheGameSpyGame->setMap(generated);
-								if (TheMapCache->findMap(generated) == NULL)
-									DEBUG_LOG(("ONLINE MATCHED no generated map: seed=%d players=%d map=%s, leaving the match\n",
-										resp.qmStatus.seed, numPlayers, generated.str()));
+								// -online: mapIdx counts the service's whole pool, installed here or not
+								for (std::list<AsciiString>::const_iterator it = maps.begin(); it != maps.end(); ++it)
+								{
+									if (resp.qmStatus.mapIdx-- == 0)
+									{
+										TheGameSpyGame->setMap(*it);
+										break;
+									}
+								}
 								maps.clear();
 							}
 							for (std::list<AsciiString>::const_iterator it = maps.begin(); it != maps.end(); ++it)
@@ -2933,28 +2875,11 @@ void WOLQuickMatchMenuUpdate( WindowLayout * layout, void *userData)
 								}
 							}
 
-							if (OnlineIsEnabled())
-							{
-								// the options string's MC= and MS=, off the map every peer staged
-								AsciiString lowerMap = TheGameSpyGame->getMap();
-								lowerMap.toLower();
-								const MapMetaData *md = TheMapCache->findMap(lowerMap);
-								if (md)
-								{
-									TheGameSpyGame->setMapCRC(md->m_CRC);
-									TheGameSpyGame->setMapSize(md->m_filesize);
-								}
-							}
-
 							DEBUG_LOG(("Starting a QM game: options=[%s]\n", GameInfoToAsciiString(TheGameSpyGame).str()));
 							if (OnlineIsEnabled())
 								DEBUG_LOG(("ONLINE MATCHED seed=%d players=%d map=%s speed=%d\n", resp.qmStatus.seed, numPlayers,
 									TheGameSpyGame->getMap().str(), TheGameSpyGame->getGameSpeedPercent()));
-							// -online starts once every seat has said it built the same map; qmMapCheckTick launches
-							if (OnlineIsEnabled())
-								qmBeginMapCheck(resp.qmStatus.seed);
-							else
-								qmLaunchMatched();
+							qmLaunchMatched();
 						}
 						break;
 					case QM_INCHANNEL:
@@ -3177,8 +3102,8 @@ WindowMsgHandledType WOLQuickMatchMenuSystem( GameWindow *window, UnsignedInt ms
 
 		case GBM_SELECTED:
 			{
-				// the found page holds a match the server paired: through the reveal and the map check
-				// (QM_MAP_CHECK_MS at most) a tab, like the hidden Back, would walk out on the other seats
+				// the found page holds a match the server paired: through the reveal a tab, like the hidden
+				// Back, would walk out on the other seats
 				if (buttonPushed || qmPageState() == QM_PAGE_FOUND)
 					break;
 				GameWindow *control = (GameWindow *)mData1;
@@ -3213,13 +3138,23 @@ WindowMsgHandledType WOLQuickMatchMenuSystem( GameWindow *window, UnsignedInt ms
 					Int numMaps = GadgetListBoxGetNumEntries(listboxMapSelect);
 					if (OnlineIsEnabled())
 					{
-						/* the service's qm.join maps index its whole pool, the welcome's <QMMaps>.  The match is
-							 played on a map generated from its seed and the pool map goes unused, so nothing is
-							 vetoed: a veto would only keep the server from pairing two players over a map neither
-							 of them plays. */
+						// the service's qm.join maps index its whole pool, the welcome's <QMMaps>; a pool map
+						// this machine does not list (not installed, too few seats) is a veto
 						std::list<AsciiString> pool = TheGameSpyConfig->getQMMaps();
 						for (std::list<AsciiString>::const_iterator it = pool.begin(); it != pool.end(); ++it)
-							req.qmMaps.push_back(TRUE);
+						{
+							Bool ticked = FALSE;
+							for ( Int i=0; i<numMaps; ++i )
+							{
+								const MapMetaData *md = (const MapMetaData *)GadgetListBoxGetItemData(listboxMapSelect, i, 1);
+								if (md && md->m_fileName.compareNoCase(*it) == 0)
+								{
+									ticked = GadgetListBoxGetItemData(listboxMapSelect, i, 0) != NULL;
+									break;
+								}
+							}
+							req.qmMaps.push_back(ticked);
+						}
 					}
 					else
 					{
@@ -3292,7 +3227,7 @@ WindowMsgHandledType WOLQuickMatchMenuSystem( GameWindow *window, UnsignedInt ms
 					{
 						// Resolve Random now, or else we will get the same pick every darn time.  A forced-random
 						// ladder draws too; either way from the listed armies, which are the ladder's valid
-						// factions that Quick Match offers, so neither can land on Turkiye.
+						// factions that Quick Match offers.
 						std::vector<Int> sides;
 						for( Int entry = 0; entry < GadgetComboBoxGetLength(comboBoxSide); ++entry )
 						{
@@ -3391,6 +3326,7 @@ WindowMsgHandledType WOLQuickMatchMenuSystem( GameWindow *window, UnsignedInt ms
 						GadgetListBoxSetItemData(listboxMapSelect, (void *)1, i);
 						GadgetListBoxAddEntryText(listboxMapSelect, GadgetListBoxGetText(listboxMapSelect, i, 1), GameSpyColor[GSCOLOR_MAP_SELECTED], i, 1);
 					}
+					UpdateStartButton();
 				} //if ( controlID == buttonSelectAllMapsID )
 				else if ( controlID == buttonSelectNoMapsID )
 				{
@@ -3401,6 +3337,7 @@ WindowMsgHandledType WOLQuickMatchMenuSystem( GameWindow *window, UnsignedInt ms
 						GadgetListBoxSetItemData(listboxMapSelect, (void *)0, i);
 						GadgetListBoxAddEntryText(listboxMapSelect, GadgetListBoxGetText(listboxMapSelect, i, 1), GameSpyColor[GSCOLOR_MAP_UNSELECTED], i, 1);
 					}
+					UpdateStartButton();
 				} //if ( controlID == buttonSelectNoMapsID )
 				break;
 			}// case GBM_SELECTED:

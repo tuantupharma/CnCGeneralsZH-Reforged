@@ -39,6 +39,7 @@
 #include "Common/GameState.h"
 #include "GameClient/GameText.h"
 #include "Common/MultiplayerSettings.h"
+#include "Common/Player.h"
 #include "Common/PlayerTemplate.h"
 #include "Common/RandomMapGenerator.h"
 #include "Common/CustomMatchPreferences.h"
@@ -72,10 +73,17 @@
 #include "GameNetwork/GameSpyOverlay.h"
 #include "GameNetwork/Online/OnlineQueues.h"
 #include "GameClient/UIStyle.h"
+#include "GameClient/Display.h"
+#include "GameClient/CampaignManager.h"
+#include "GameClient/Image.h"
+#include "GameClient/DisplayString.h"
+#include "GameClient/DisplayStringManager.h"
 #include "Lib/WideCharFns.h"
 #include "GameNetwork/NAT.h"
 #include "GameNetwork/GUIUtil.h"
 #include "GameLogic/AodDirector.h"
+#include "GameLogic/DeathmatchDirector.h"
+#include "GameLogic/GameLogic.h"
 #include "GameNetwork/GameSpy/GSConfig.h"
 #include "GameNetwork/Transport.h"
 
@@ -237,10 +245,11 @@ static NameKeyType comboBoxSuperweaponsID = NAMEKEY_INVALID;
 static NameKeyType comboBoxStartingCashID = NAMEKEY_INVALID;
 static NameKeyType comboBoxPeaceTimeID = NAMEKEY_INVALID;
 static NameKeyType checkBoxLimitArmiesID = NAMEKEY_INVALID;
-static NameKeyType checkBoxUnitLimitID = NAMEKEY_INVALID;
+static NameKeyType comboBoxUnitLimitID = NAMEKEY_INVALID;
 static NameKeyType checkBoxProRulesID = NAMEKEY_INVALID;
 static NameKeyType checkBoxDayNightID = NAMEKEY_INVALID;
 static NameKeyType checkBoxSupplyRegrowID = NAMEKEY_INVALID;
+static NameKeyType checkBoxExtremeAIID = NAMEKEY_INVALID;
 static NameKeyType comboBoxIncomeSharingID = NAMEKEY_INVALID;
 static NameKeyType comboBoxTechRespawnID = NAMEKEY_INVALID;
 static NameKeyType comboBoxSupplyPileLimitID = NAMEKEY_INVALID;
@@ -250,7 +259,60 @@ static NameKeyType comboBoxGameSpeedID = NAMEKEY_INVALID;
 static GameWindow *parentWOLGameSetup = NULL;
 static GameWindow *buttonBack = NULL;
 static GameWindow *buttonStart = NULL;
+extern GameWindow *listboxGameSetupChat;
+static Bool initDone = false;
 static Bool s_startHeld = FALSE;		///< Start pressed under maintenance: waits on the server's game.start or its refusal
+static LobbyChangeLog s_wolChangeLog;
+static Int s_wolStartCountdownSec = 0;
+static UnsignedInt s_wolStartCountdownNextMs = 0;
+
+static void wolEmitChangeLog( const GameInfo *game )
+{
+	if (!game || !TheGameSpyInfo || !listboxGameSetupChat)
+		return;
+	std::vector<UnicodeString> lines;
+	s_wolChangeLog.diffAndUpdate( game, lines );
+	if (game->getCoopKind() > 0)
+		return;		// a co-op room's seats and rules are the mission's; a joiner read 30 "Slot N changed to Closed"
+	for (size_t i = 0; i < lines.size(); ++i)
+		TheGameSpyInfo->addText( lines[i], GameSpyColor[GSCOLOR_DEFAULT], listboxGameSetupChat );
+}
+
+static void wolBroadcastStartTimer( Int seconds )
+{
+	if (!TheGameSpyPeerMessageQueue)
+		return;
+	PeerRequest req;
+	req.peerRequestType = PeerRequest::PEERREQUEST_UTMROOM;
+	req.UTM.isStagingRoom = TRUE;
+	req.id = "STC/";
+	char buf[16];
+	snprintf( buf, sizeof(buf), "%d", seconds );
+	req.options = buf;
+	TheGameSpyPeerMessageQueue->addRequest( req );
+}
+
+static void wolCancelStartCountdown( void )
+{
+	const Bool wasActive = (s_wolStartCountdownSec > 0) || LobbyStartModalIsOpen();
+	s_wolStartCountdownSec = 0;
+	s_wolStartCountdownNextMs = 0;
+	LobbyStartModalHide();
+	if (!wasActive)
+		return;
+	wolBroadcastStartTimer( 0 );
+	if (TheGameSpyInfo && TheGameText)
+	{
+		UnicodeString who;
+		who.translate( TheGameSpyInfo->getLocalName() );
+		UnicodeString msg;
+		if (!who.isEmpty())
+			msg.format( TheGameText->fetch( "GUI:LobbyStartCancelled" ), who.str() );
+		else
+			msg = TheGameText->fetch( "GUI:LobbyStartCancelledGeneric" );
+		TheGameSpyInfo->addText( msg, GameSpyColor[GSCOLOR_DEFAULT], listboxGameSetupChat );
+	}
+}
 static GameWindow *buttonSelectMap = NULL;
 static GameWindow *buttonEmote = NULL;
 static GameWindow *textEntryChat = NULL;
@@ -261,10 +323,11 @@ static GameWindow *comboBoxSuperweapons = NULL;
 static GameWindow *comboBoxStartingCash = NULL;
 static GameWindow *comboBoxPeaceTime = NULL;
 static GameWindow *checkBoxLimitArmies = NULL;
-static GameWindow *checkBoxUnitLimit = NULL;
+static GameWindow *comboBoxUnitLimit = NULL;
 static GameWindow *checkBoxProRules = NULL;
 static GameWindow *checkBoxDayNight = NULL;
 static GameWindow *checkBoxSupplyRegrow = NULL;
+static GameWindow *checkBoxExtremeAI = NULL;
 static GameWindow *comboBoxIncomeSharing = NULL;
 static GameWindow *comboBoxTechRespawn = NULL;
 static GameWindow *comboBoxSupplyPileLimit = NULL;
@@ -395,16 +458,17 @@ static void savePlayerInfo( void )
 				pref.setPreferredColor(slot->getColor());
 				pref.setPreferredFaction(slot->getPlayerTemplate());
 				// a Direct Strike room's island and its switched-off rules are not the host's next Classic room
-				if (TheGameSpyGame->amIHost() && !IsDirectStrikeMap(TheGameSpyGame->getMap()) && !IsApocalypseMap(TheGameSpyGame->getMap()) && !IsAodMap(TheGameSpyGame->getMap()))
+				if (TheGameSpyGame->amIHost() && !IsDirectStrikeMap(TheGameSpyGame->getMap()) && !IsApocalypseMap(TheGameSpyGame->getMap()) && !IsAodMap(TheGameSpyGame->getMap()) && !IsKothMap(TheGameSpyGame->getMap()))
 				{
 					pref.setPreferredMap(TheGameSpyGame->getMap());
           pref.setSuperweaponRestriction( TheGameSpyGame->getSuperweaponRestriction() );
           pref.setStartingCash( TheGameSpyGame->getStartingCash() );
           pref.setInt( "PeaceTime", TheGameSpyGame->getPeaceTime() );
-          pref.setInt( "UnitLimit", TheGameSpyGame->getUnitLimit() ? 1 : 0 );
+          pref.setInt( "UnitLimit", TheGameSpyGame->getUnitLimit() );
           pref.setInt( "ProRules", TheGameSpyGame->getProRules() ? 1 : 0 );
           pref.setInt( "DayNight", TheGameSpyGame->getDayNight() ? 1 : 0 );
           pref.setInt( "SupplyRegrow", TheGameSpyGame->getSupplyRegrow() ? 1 : 0 );
+          pref.setInt( "ExtremeAI", TheGameSpyGame->getExtremeAI() ? 1 : 0 );
           pref.setInt( "AodLevel", TheGameSpyGame->getAodLevel() );
           pref.setInt( "IncomeSharing", TheGameSpyGame->getIncomeSharing() );
           pref.setInt( "TechRespawn", TheGameSpyGame->getTechRespawn() );
@@ -659,6 +723,7 @@ static void handleColorSelection(int index)
 
 		if (TheGameSpyInfo->amIHost())
 		{
+			CaptainSyncTeam(myGame, index);
 			// send around a new slotlist
 			TheGameSpyInfo->setGameOptions();
 			WOLDisplaySlotList();
@@ -721,6 +786,7 @@ static void handlePlayerTemplateSelection(int index)
 
 		if (TheGameSpyInfo->amIHost())
 		{
+			CaptainSyncTeam(myGame, index);
 			// send around a new slotlist
 			myGame->resetAccepted();
 			TheGameSpyInfo->setGameOptions();
@@ -787,6 +853,7 @@ static void handleStartPositionSelection(Int player, int startPos)
 
 		if (myGame->amIHost())
 		{
+			CaptainSyncTeam(myGame, player);
 			// send around a new slotlist
 			myGame->resetAccepted();
 			TheGameSpyInfo->setGameOptions();
@@ -837,6 +904,7 @@ static void handleTeamSelection(int index)
 
 		if (TheGameSpyInfo->amIHost())
 		{
+			CaptainSyncAllTeams(myGame);
 			// send around a new slotlist
 			myGame->resetAccepted();
 			TheGameSpyInfo->setGameOptions();
@@ -1053,15 +1121,74 @@ static void handleSupplyRegrowSelection()
   }
 }
 
+static void handleExtremeAISelection()
+{
+  GameInfo *myGame = TheGameSpyInfo->getCurrentStagingRoom();
+
+  if (myGame == NULL || checkBoxExtremeAI == NULL || myGame->getExtremeAI() == GadgetCheckBoxIsChecked( checkBoxExtremeAI ))
+    return;
+
+  myGame->setExtremeAI( GadgetCheckBoxIsChecked( checkBoxExtremeAI ) );
+  myGame->resetAccepted();
+
+  if (myGame->amIHost())
+  {
+    TheGameSpyInfo->setGameOptions();
+    WOLDisplaySlotList();// Update the accepted button UI
+  }
+}
+
+/// One Flag on for a room already up: `-onlineoptions captain`, standing in for the Create Game pick.  There
+/// is no box in the room; a host who picked the mode has it set at the room's init
+static void setOneFlag(Bool oneFlag)
+{
+  GameInfo *myGame = TheGameSpyInfo->getCurrentStagingRoom();
+
+  if (myGame == NULL || myGame->getCaptain() == oneFlag)
+    return;
+
+  // on, every team takes its first seat's army, colour and start
+  myGame->setCaptain( oneFlag );
+  CaptainSyncAllTeams( myGame );
+  myGame->resetAccepted();
+
+  if (myGame->amIHost())
+  {
+    TheGameSpyInfo->setGameOptions();
+    WOLDisplaySlotList();// Update the accepted button UI
+  }
+}
+
+/// Nomad on: the -onlineoptions harness standing in for the Create Game pick; there is no box in the room
+static void setNomad(Bool nomad)
+{
+  GameInfo *myGame = TheGameSpyInfo->getCurrentStagingRoom();
+
+  if (myGame == NULL || myGame->getSmallMap() == nomad)
+    return;
+
+  // on, the room's next update stages a Tiny map for the seats (FitSmallMapRoom) and sends it
+  myGame->setSmallMap( nomad );
+  myGame->resetAccepted();
+
+  if (myGame->amIHost())
+  {
+    TheGameSpyInfo->setGameOptions();
+    WOLDisplaySlotList();// Update the accepted button UI
+  }
+}
+
 static void handleUnitLimitSelection()
 {
   GameInfo *myGame = TheGameSpyInfo->getCurrentStagingRoom();
 
-  // setting the box from the host's options clicks it too; only a real change is worth a new options string
-  if (myGame == NULL || checkBoxUnitLimit == NULL || myGame->getUnitLimit() == GadgetCheckBoxIsChecked( checkBoxUnitLimit ))
+  if (myGame == NULL || comboBoxUnitLimit == NULL)
+    return;
+  const Int limit = UnitLimitFromComboBox( comboBoxUnitLimit );
+  if (myGame->getUnitLimit() == limit)
     return;
 
-  myGame->setUnitLimit( GadgetCheckBoxIsChecked( checkBoxUnitLimit ) );
+  myGame->setUnitLimit( limit );
   myGame->resetAccepted();
 
   if (myGame->amIHost())
@@ -1116,28 +1243,40 @@ static Bool s_apocalypse = FALSE;
 /* And an Art of Defense one (IsAodMap): the classic room on a generated AOD map, no map choice, six seats,
 	 humans only (FitAodRoom), the map made again for the humans seated. */
 static Bool s_aod = FALSE;
+/* And a King of the Hill one (IsKothMap): the classic room on a generated hill map, no map choice, any seats,
+	 the map made again for the seats taken (FitKothRoom).  Deathmatch has no flag: the room's DM= target says it. */
+static Bool s_koth = FALSE;
+/* And a co-op mission's (COOP-MISSIONS.md): the host's pick (TheHostGameMode, TheCoopPick), which a joiner reads
+	 off the host's options (GameInfo::getCoopKind); two seats on the mission's map, no rules, no armies. */
+static Bool s_coop = FALSE;
 
-/// The room's name over it, and the mode after it in a Direct Strike or Apocalypse room.
+/// The room's name over it, and the mode after it in a Direct Strike or Apocalypse room, the mission in a co-op one.
 static void setRoomTitle( void )
 {
 	GameWindow *title = TheWindowManager->winGetWindowFromId( parentWOLGameSetup, NAMEKEY("GameSpyGameOptionsMenu.wnd:StaticTextGameName") );
 	if (title == NULL || TheGameSpyGame == NULL)
 		return;
 	UnicodeString text = TheGameSpyGame->getGameName();
-	if (s_directStrike || s_apocalypse || s_aod)
+	GameSpyStagingRoom *room = TheGameSpyInfo ? TheGameSpyInfo->getCurrentStagingRoom() : NULL;
+	if (s_coop && room)		// the room's name is the mission's label already
+		text = CoopMissionLabel(room->getCoopKind(), room->getCoopCampaign(), room->getCoopMission(),
+			room->getCoopDifficulty(), room->getCoopGeneral());
+	else if (s_directStrike || s_apocalypse || s_aod || s_koth || TheGameSpyGame->getDeathmatchTarget() > 0)
 	{
 		text.concat(u" - ");
 		text.concat(s_directStrike ? ModeNameWithVersion("GUI:DirectStrikeLower", "GUI:DirectStrikeVersion")
 			: s_apocalypse ? ModeNameWithVersion("GUI:ApocalypseLower", "GUI:ApocalypseVersion")
-			: ModeNameWithVersion("GUI:RandomMapAod", "GUI:AodVersion"));
+			: s_aod ? ModeNameWithVersion("GUI:RandomMapAod", "GUI:AodVersion")
+			: s_koth ? ModeNameWithVersion("GUI:RandomMapKoth", "GUI:KothVersion")
+			: ModeNameWithVersion("GUI:GameModeDeathmatch", "GUI:DeathmatchVersion"));
 	}
 	GadgetStaticTextSetText(title, text);
 }
 
-/// The army box as the room's mode offers it: Direct Strike leaves Turkiye and the observer out.
+/// The army box as the room's mode offers it: Direct Strike leaves the observer out.
 static void populateArmyBox( Int i, GameInfo *game, Bool allowObservers )
 {
-	PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, game, allowObservers && !s_directStrike, s_directStrike);
+	PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, game, allowObservers && !s_directStrike);
 }
 
 /// The host's generated map made again for the seats taken, sent the way the map picker's Accept sends one.
@@ -1167,8 +1306,17 @@ static Bool fitRandomMapToRoom(GameSpyStagingRoom *game)
 		changed = FitRandomMapToRoom(game) || changed;
 		changed = FitAodRoom(game) || changed;		// a new map cleared the start spots; lane n is start n's
 	}
+	else if (s_koth)
+	{
+		changed = FitKothRoom(game);
+		changed = FitRandomMapToRoom(game) || changed;
+	}
 	else
-		changed = FitRandomMapToRoom(game);
+	{
+		changed = FitSmallMapRoom(game);
+		changed = FitDeathmatchRoom(game) || changed;
+		changed = FitRandomMapToRoom(game) || changed;
+	}
 	if (!changed)
 		return FALSE;
 	game->resetAccepted();
@@ -1177,6 +1325,39 @@ static Bool fitRandomMapToRoom(GameSpyStagingRoom *game)
 	WOLDisplayGameOptions();
 	WOLPositionStartSpots();
 	return TRUE;
+}
+
+static void wolLaunchNow( GameSpyStagingRoom *myGame )
+{
+	if (!myGame)
+		return;
+	PeerRequest req;
+	req.peerRequestType = PeerRequest::PEERREQUEST_STARTGAME;
+	TheGameSpyPeerMessageQueue->addRequest(req);
+
+	// under maintenance the server may refuse the match: the host launches on its game.start, which comes
+	// back as PEERRESPONSE_GAMESTART as a guest's does, and not on the click
+	if (OnlineIsHostStartWaiting())
+	{
+		s_startHeld = TRUE;
+		if (buttonStart)
+			buttonStart->winEnable(FALSE);
+		return;
+	}
+
+	SendStatsToOtherPlayers(myGame);
+
+	// we've started, there's no going back
+	// i.e. disable the back button.
+	if (buttonBack)
+		buttonBack->winEnable(FALSE);
+	GameWindow *buttonBuddy = TheWindowManager->winGetWindowFromId(NULL, NAMEKEY("GameSpyGameOptionsMenu.wnd:ButtonCommunicator"));
+	if (buttonBuddy)
+		buttonBuddy->winEnable(FALSE);
+	GameSpyCloseOverlay(GSOVERLAY_BUDDY);
+
+	*TheGameSpyGame = *myGame;
+	TheGameSpyGame->startGame(0);
 }
 
 static void StartPressed(void)
@@ -1235,13 +1416,33 @@ static void StartPressed(void)
 		{
 			if (myGame->getSlot(i)->isHuman())
 				humanCount++;
-			playerCount++;
+			// a Captain team takes one start on the map, its first seat's
+			if (!myGame->getCaptain() || !myGame->isCaptainMate(i))
+				playerCount++;
 		}
 	}
 
+	// Captain mode: humans only, every one on a team of two or more, two teams at least
+	const char *captainRefusal = myGame->getCaptain() ? myGame->captainStartRefusal() : NULL;
+	if (captainRefusal != NULL)
+	{
+		if (myGame->amIHost())
+			TheGameSpyInfo->addText(TheGameText->fetch(captainRefusal), GameSpyColor[GSCOLOR_DEFAULT], listboxGameSetupChat);
+		return;
+	}
+	// Small Map: humans only, the stock computer cannot play it
+	const char *smallMapRefusal = myGame->getSmallMap() ? myGame->smallMapStartRefusal() : NULL;
+	if (smallMapRefusal != NULL)
+	{
+		if (myGame->amIHost())
+			TheGameSpyInfo->addText(TheGameText->fetch(smallMapRefusal), GameSpyColor[GSCOLOR_DEFAULT], listboxGameSetupChat);
+		return;
+	}
+
 	// Check for too many players
+	// a co-op mission seats its two commanders on its one country, however many starts its map has
 	const MapMetaData *md = TheMapCache->findMap( myGame->getMap() );
-	if (!md || md->m_numPlayers < playerCount)
+	if (!s_coop && (!md || md->m_numPlayers < playerCount))
 	{
 		if (myGame->amIHost())
 		{
@@ -1315,32 +1516,13 @@ static void StartPressed(void)
 
 	if(isReady)
 	{
-		PeerRequest req;
-		req.peerRequestType = PeerRequest::PEERREQUEST_STARTGAME;
-		TheGameSpyPeerMessageQueue->addRequest(req);
-
-		// under maintenance the server may refuse the match: the host launches on its game.start, which comes
-		// back as PEERRESPONSE_GAMESTART as a guest's does, and not on the click
-		if (OnlineIsHostStartWaiting())
-		{
-			s_startHeld = TRUE;
-			if (buttonStart)
-				buttonStart->winEnable(FALSE);
-			return;
-		}
-
-		SendStatsToOtherPlayers(myGame);
-
-		// we've started, there's no going back
-		// i.e. disable the back button.
-		buttonBack->winEnable(FALSE);
-		GameWindow *buttonBuddy = TheWindowManager->winGetWindowFromId(NULL, NAMEKEY("GameSpyGameOptionsMenu.wnd:ButtonCommunicator"));
-		if (buttonBuddy)
-			buttonBuddy->winEnable(FALSE);
-		GameSpyCloseOverlay(GSOVERLAY_BUDDY);
-
-		*TheGameSpyGame = *myGame;
-		TheGameSpyGame->startGame(0);
+		Int seconds = TheMultiplayerSettings ? TheMultiplayerSettings->getStartCountdownTimerSeconds() : 5;
+		if (seconds <= 0)
+			seconds = 5;
+		s_wolStartCountdownSec = seconds;
+		s_wolStartCountdownNextMs = Clock_Milliseconds() + 1000;
+		wolBroadcastStartTimer( seconds );
+		LobbyStartModalShow( seconds, wolCancelStartCountdown );
 	}
 	else if (allHaveMap)
 	{
@@ -1384,6 +1566,8 @@ void WOLDisplayGameOptions( void )
 		// nor for an Art of Defense one
 		GadgetStaticTextSetText(textEntryMapDisplay, ModeNameWithVersion("GUI:RandomMapAod", "GUI:AodVersion"));
 	}
+	else if (IsKothMap(theGame->getMap()))
+		GadgetStaticTextSetText(textEntryMapDisplay, ModeNameWithVersion("GUI:RandomMapKoth", "GUI:KothVersion"));
 	else if (md && localSlot && localSlot->hasMap())
 	{
 		GadgetStaticTextSetText(textEntryMapDisplay, md->m_displayName);
@@ -1417,7 +1601,7 @@ void WOLDisplayGameOptions( void )
     // Repopulate the lists of available armies, since the old list is now wrong
     for (Int i = 0; i < MAX_SLOTS; i++)
     {
-      PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, theGame, theGame->getAllowObservers() && !s_directStrike, s_directStrike );
+      PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, theGame, theGame->getAllowObservers() && !s_directStrike );
 
       // Make sure selections are up to date on all machines
       handlePlayerTemplateSelection(i) ;
@@ -1455,14 +1639,16 @@ void WOLDisplayGameOptions( void )
   // this out of the same recursion the two above are guarding against
   if ( comboBoxPeaceTime )
     UpdatePeaceTimeComboBox( comboBoxPeaceTime, theGame, peaceTimeIsTheHostsToPick() );
-  if ( checkBoxUnitLimit )
-    UpdateUnitLimitCheckBox( checkBoxUnitLimit, theGame, superweaponIsTheHostsToPick() );
+  if ( comboBoxUnitLimit )
+    UpdateUnitLimitComboBox( comboBoxUnitLimit, theGame, superweaponIsTheHostsToPick() );
   if ( checkBoxProRules )
     UpdateProRulesCheckBox( checkBoxProRules, theGame, superweaponIsTheHostsToPick() );
   if ( checkBoxDayNight )
     UpdateDayNightCheckBox( checkBoxDayNight, theGame, superweaponIsTheHostsToPick() );
   if ( checkBoxSupplyRegrow )
     UpdateSupplyRegrowCheckBox( checkBoxSupplyRegrow, theGame, superweaponIsTheHostsToPick() );
+  if ( checkBoxExtremeAI )
+    UpdateExtremeAICheckBox( checkBoxExtremeAI, theGame, superweaponIsTheHostsToPick() );
   if ( comboBoxIncomeSharing )
     UpdateIncomeSharingComboBox( comboBoxIncomeSharing, theGame, superweaponIsTheHostsToPick() );
   if ( comboBoxTechRespawn )
@@ -1471,6 +1657,8 @@ void WOLDisplayGameOptions( void )
     UpdateSupplyPileLimitComboBox( comboBoxSupplyPileLimit, theGame, superweaponIsTheHostsToPick() );
   if ( comboBoxGameSpeed )
     UpdateGameSpeedComboBox( comboBoxGameSpeed, theGame, superweaponIsTheHostsToPick() );
+  if (initDone)
+    wolEmitChangeLog( theGame );
 }
 
 
@@ -1508,6 +1696,19 @@ void WOLDisplaySlotList( void )
 		s_aod = TRUE;
 		setRoomTitle();
 		DEBUG_LOG(("ONLINE AOD joiner room map=%s\n", game->getMap().str()));
+	}
+	if (!s_koth && !game->amIHost() && IsKothMap(game->getMap()))
+	{
+		s_koth = TRUE;
+		setRoomTitle();
+		DEBUG_LOG(("ONLINE KOTH joiner room map=%s target=%d minutes=%d\n", game->getMap().str(), game->getKothTarget(), game->getKothMinutes()));
+	}
+	if (!s_coop && !game->amIHost() && game->getCoopKind() > 0)
+	{
+		s_coop = TRUE;
+		setRoomTitle();
+		DEBUG_LOG(("ONLINE COOP joiner room map=%s campaign=%s mission=%d\n", game->getMap().str(),
+			game->getCoopCampaign().str(), game->getCoopMission()));
 	}
 
 	UpdateSlotList( game, comboBoxPlayer, comboBoxColor,
@@ -1601,10 +1802,11 @@ void InitWOLGameGadgets( void )
   comboBoxStartingCashID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:ComboBoxStartingCash"));
   comboBoxPeaceTimeID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:ComboBoxPeaceTime"));
   checkBoxLimitArmiesID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:CheckBoxLimitArmies"));
-  checkBoxUnitLimitID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:CheckBoxUnitLimit"));
+  comboBoxUnitLimitID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:ComboBoxUnitLimit"));
   checkBoxProRulesID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:CheckBoxProRules"));
   checkBoxDayNightID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:CheckBoxDayNight"));
   checkBoxSupplyRegrowID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:CheckBoxSupplyRegrow"));
+  checkBoxExtremeAIID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:CheckBoxExtremeAI"));
   comboBoxIncomeSharingID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:ComboBoxIncomeSharing"));
   comboBoxTechRespawnID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:ComboBoxTechRespawn"));
   comboBoxSupplyPileLimitID = TheNameKeyGenerator->nameToKey(AsciiString("GameSpyGameOptionsMenu.wnd:ComboBoxSupplyPileLimit"));
@@ -1640,10 +1842,10 @@ void InitWOLGameGadgets( void )
   if ( comboBoxPeaceTime )
     PopulatePeaceTimeComboBox( comboBoxPeaceTime, TheGameSpyGame, peaceTimeIsTheHostsToPick() );
   // the fork's own control, on the same terms as the superweapon rule: the host's, and never in a stats game
-  checkBoxUnitLimit = TheWindowManager->winGetWindowFromId( parentWOLGameSetup, checkBoxUnitLimitID );
-  DEBUG_ASSERTCRASH(checkBoxUnitLimit, ("Could not find the GameSpyGameOptionsMenu.wnd:CheckBoxUnitLimit" ));
-  if ( checkBoxUnitLimit )
-    UpdateUnitLimitCheckBox( checkBoxUnitLimit, TheGameSpyGame, superweaponIsTheHostsToPick() );
+  comboBoxUnitLimit = TheWindowManager->winGetWindowFromId( parentWOLGameSetup, comboBoxUnitLimitID );
+  DEBUG_ASSERTCRASH(comboBoxUnitLimit, ("Could not find the GameSpyGameOptionsMenu.wnd:ComboBoxUnitLimit" ));
+  if ( comboBoxUnitLimit )
+    PopulateUnitLimitComboBox( comboBoxUnitLimit, TheGameSpyGame, superweaponIsTheHostsToPick() );
   checkBoxProRules = TheWindowManager->winGetWindowFromId( parentWOLGameSetup, checkBoxProRulesID );
   DEBUG_ASSERTCRASH(checkBoxProRules, ("Could not find the GameSpyGameOptionsMenu.wnd:CheckBoxProRules" ));
   if ( checkBoxProRules )
@@ -1656,6 +1858,10 @@ void InitWOLGameGadgets( void )
   DEBUG_ASSERTCRASH(checkBoxSupplyRegrow, ("Could not find the GameSpyGameOptionsMenu.wnd:CheckBoxSupplyRegrow" ));
   if ( checkBoxSupplyRegrow )
     UpdateSupplyRegrowCheckBox( checkBoxSupplyRegrow, TheGameSpyGame, superweaponIsTheHostsToPick() );
+  checkBoxExtremeAI = TheWindowManager->winGetWindowFromId( parentWOLGameSetup, checkBoxExtremeAIID );
+  DEBUG_ASSERTCRASH(checkBoxExtremeAI, ("Could not find the GameSpyGameOptionsMenu.wnd:CheckBoxExtremeAI" ));
+  if ( checkBoxExtremeAI )
+    UpdateExtremeAICheckBox( checkBoxExtremeAI, TheGameSpyGame, superweaponIsTheHostsToPick() );
   comboBoxIncomeSharing = TheWindowManager->winGetWindowFromId( parentWOLGameSetup, comboBoxIncomeSharingID );
   DEBUG_ASSERTCRASH(comboBoxIncomeSharing, ("Could not find the GameSpyGameOptionsMenu.wnd:ComboBoxIncomeSharing" ));
   if ( comboBoxIncomeSharing )
@@ -1758,7 +1964,7 @@ void InitWOLGameGadgets( void )
 		comboBoxPlayerTemplateID[i] = TheNameKeyGenerator->nameToKey( tmpString );
 		comboBoxPlayerTemplate[i] = TheWindowManager->winGetWindowFromId( parentWOLGameSetup, comboBoxPlayerTemplateID[i] );
 		DEBUG_ASSERTCRASH(comboBoxPlayerTemplate[i] || !hasRow, ("Could not find the comboBoxPlayerTemplate[%d]",i ));
-		PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, theGameInfo, theGameInfo->getAllowObservers() && !s_directStrike, s_directStrike );
+		PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, theGameInfo, theGameInfo->getAllowObservers() && !s_directStrike );
 
 		// add tooltips to the player template combobox and listbox
 		if (comboBoxPlayerTemplate[i])
@@ -1839,10 +2045,11 @@ void DeinitWOLGameGadgets( void )
   comboBoxSuperweapons = NULL;
   comboBoxStartingCash = NULL;
   comboBoxPeaceTime = NULL;
-  checkBoxUnitLimit = NULL;
+  comboBoxUnitLimit = NULL;
   checkBoxProRules = NULL;
   checkBoxDayNight = NULL;
   checkBoxSupplyRegrow = NULL;
+  checkBoxExtremeAI = NULL;
   comboBoxIncomeSharing = NULL;
   comboBoxTechRespawn = NULL;
   comboBoxSupplyPileLimit = NULL;
@@ -1864,7 +2071,6 @@ void DeinitWOLGameGadgets( void )
 	}
 }
 
-static Bool initDone = false;
 UnsignedInt lastSlotlistTime = 0;
 UnsignedInt enterTime = 0;
 Bool initialAcceptEnable = FALSE;
@@ -1884,6 +2090,278 @@ static AsciiString onlineScriptMap( const AsciiString &otherwise )
 	}
 	DEBUG_LOG(("ONLINE MAP name=%s\n", name.str()));
 	return name;
+}
+
+/* NEXT MISSION in the co-op room the hub made for it (TheCoopContinue): the partner accepts once seated, the
+	 host starts once the partner has, each once; then the sequel is over and the room is an ordinary one. */
+static void continueCoopRoom( void )
+{
+	if (!s_coop || !CoopContinueLive())
+		return;
+	GameSpyStagingRoom *game = TheGameSpyInfo->getCurrentStagingRoom();
+	if (!game || !game->isInGame() || game->isGameInProgress())
+		return;
+	if (!TheGameSpyInfo->amIHost())
+	{
+		const Int local = game->getLocalSlotNum();
+		GameSlot *slot = local >= 0 ? game->getSlot( local ) : NULL;
+		if (slot && !slot->isAccepted() && buttonStart && buttonStart->winGetEnabled())
+		{
+			DEBUG_LOG(("ONLINE COOP next: partner accepts slot=%d\n", local));
+			TheCoopContinue.until = 0;
+			TheWindowManager->winSendSystemMsg( parentWOLGameSetup, GBM_SELECTED, (WindowMsgData)buttonStart, buttonStartID );
+		}
+		return;
+	}
+	const GameSlot *partner = game->getConstSlot( 1 );
+	if (partner == NULL || !partner->isHuman() || !partner->isAccepted())
+		return;
+	DEBUG_LOG(("ONLINE COOP next: host starts\n"));
+	TheCoopContinue.until = 0;
+	StartPressed();
+}
+
+//-------------------------------------------------------------------------------------------------
+/* The co-op room's own screen.  The owner, 2026-12-05: a co-op mission does not use the custom map room.
+	 The staging room still runs under it (its seats, the host's options, accept, start, the launch); this
+	 box covers it whole in the menu language and draws the mission, its map, the two seats and the keys
+	 START (the host's, live once the partner has accepted) or ACCEPT, INVITE (the friends box, whose
+	 INVITE asks into this room) and BACK, each pressing the staging room's own key. */
+//-------------------------------------------------------------------------------------------------
+enum CoopKey { COOP_KEY_GO, COOP_KEY_INVITE, COOP_KEY_LEAVE, COOP_KEY_COUNT };
+enum { COOP_TEXT_TITLE, COOP_TEXT_SEATS, COOP_TEXT_KEYS = COOP_TEXT_SEATS + COOP_SEATS,
+	COOP_TEXT_COUNT = COOP_TEXT_KEYS + COOP_KEY_COUNT };
+enum { COOP_BOX_H = 520, COOP_MAP = 320, COOP_SEAT_H = 96, COOP_GAP = 16 };
+static GameWindow *s_coopWindow = NULL;
+static Bool s_coopComing = FALSE;		///< TheCoopRoomComing, taken at init
+static DisplayString *s_coopTexts[ COOP_TEXT_COUNT ];
+static Bool s_coopPressed = FALSE;
+
+static DisplayString *coopText( Int slot, const UnicodeString &words, GameFont *font )
+{
+	DisplayString *&s = s_coopTexts[ slot ];
+	if (s == NULL)
+		s = TheDisplayStringManager->newDisplayString();
+	if (font && s->getFont() != font)
+		s->setFont( font );
+	if (s->getText().compare( words ) != 0)
+		s->setText( words );
+	return s;
+}
+
+static IRegion2D coopBox1080( void )
+{
+	return UIStyle::boxRect1080( UIStyle::BOX_LIST, COOP_BOX_H, FALSE );
+}
+
+static IRegion2D coopMap1080( const IRegion2D &box )
+{
+	IRegion2D r;
+	r.lo.x = box.lo.x + UIStyle::BOX_PAD;
+	r.lo.y = box.lo.y + UIStyle::BOX_HEAD + COOP_GAP;
+	r.hi.x = r.lo.x + COOP_MAP;
+	r.hi.y = r.lo.y + COOP_MAP;
+	return r;
+}
+
+static IRegion2D coopSeat1080( const IRegion2D &box, Int seat )
+{
+	const IRegion2D map = coopMap1080( box );
+	IRegion2D r;
+	r.lo.x = map.hi.x + UIStyle::BOX_PAD;
+	r.lo.y = map.lo.y + seat * ( COOP_SEAT_H + COOP_GAP );
+	r.hi.x = box.hi.x - UIStyle::BOX_PAD;
+	r.hi.y = r.lo.y + COOP_SEAT_H;
+	return r;
+}
+
+static IRegion2D coopScreen( const IRegion2D &at )
+{
+	return UIStyle::boardRect( at.lo.x, at.lo.y, at.hi.x, at.hi.y );
+}
+
+/// START waits for the partner's accept; ACCEPT is live while the staging room's own Accept is and ours is not given
+static Bool coopKeyEnabled( Int key, GameSpyStagingRoom *game )
+{
+	if (key != COOP_KEY_GO)
+		return TRUE;
+	if (buttonStart == NULL || !buttonStart->winGetEnabled())
+		return FALSE;
+	if (TheGameSpyInfo->amIHost())
+	{
+		const GameSlot *partner = game->getConstSlot( 1 );
+		return partner && partner->isHuman() && partner->isAccepted();
+	}
+	const Int local = game->getLocalSlotNum();
+	const GameSlot *mine = local >= 0 ? game->getConstSlot( local ) : NULL;
+	return mine && !mine->isAccepted();
+}
+
+static void coopPress( Int key )
+{
+	GameSpyStagingRoom *game = TheGameSpyInfo ? TheGameSpyInfo->getCurrentStagingRoom() : NULL;
+	if (game == NULL || parentWOLGameSetup == NULL || !coopKeyEnabled( key, game ))
+		return;
+	DEBUG_LOG(("ONLINE COOP room key=%d host=%d\n", key, (Int)TheGameSpyInfo->amIHost()));
+	if (key == COOP_KEY_INVITE)
+		GameSpyToggleOverlay( GSOVERLAY_BUDDY );
+	else if (key == COOP_KEY_GO)
+		TheWindowManager->winSendSystemMsg( parentWOLGameSetup, GBM_SELECTED, (WindowMsgData)buttonStart, buttonStartID );
+	else if (buttonBack)
+		TheWindowManager->winSendSystemMsg( parentWOLGameSetup, GBM_SELECTED, (WindowMsgData)buttonBack, buttonBackID );
+}
+
+static void drawCoopLobby( GameWindow *window, WinInstanceData *instData )
+{
+	GameSpyStagingRoom *game = TheGameSpyInfo ? TheGameSpyInfo->getCurrentStagingRoom() : NULL;
+	if (game == NULL)
+		return;
+	UIStyle::shell();		// opaque: nothing of the staging room under it shows
+	if (game->getCoopKind() <= 0)
+		return;		// a joiner before the host's options: the backdrop alone
+	const IRegion2D board = coopBox1080();
+	const IRegion2D box = coopScreen( board );
+	UIStyle::boxShell( box, coopText( COOP_TEXT_TITLE, CoopMissionLabel( game->getCoopKind(), game->getCoopCampaign(),
+		game->getCoopMission(), game->getCoopDifficulty(), game->getCoopGeneral() ), NULL ), FALSE );
+	UIStyle::boxFootRule( box );
+
+	// the side's mission picture, as its load screen shows: never the map, a mission is not picked by its map
+	const IRegion2D map = coopScreen( coopMap1080( board ) );
+	TheDisplay->drawFillRect( map.lo.x, map.lo.y, map.hi.x - map.lo.x, map.hi.y - map.lo.y, GameMakeColor( 0, 0, 0, 150 ) );
+	const Campaign *campaign = TheCampaignManager->findCampaign( game->getCoopCampaign() );
+	AsciiString picture;
+	picture.format( "MissionLoad_%s", campaign ? campaign->getSide().str() : "" );
+	UIStyle::coverImage( TheMappedImageCollection->findImageByName( picture ), map.lo.x, map.lo.y, map.hi.x - map.lo.x, map.hi.y - map.lo.y );
+	TheDisplay->drawOpenRect( map.lo.x, map.lo.y, map.hi.x - map.lo.x, map.hi.y - map.lo.y, 1.0f, UIStyle::FRAME );
+
+	// the two seats: name and badges, a lit square once accepted; an empty seat is a dimmed card
+	GameFont *nameFont = UIStyle::menuFont( UIStyle::MENU_TEXT_KEY, TRUE );
+	const Int local = game->getLocalSlotNum();
+	for (Int seat = 0; seat < COOP_SEATS; ++seat)
+	{
+		const IRegion2D r = coopScreen( coopSeat1080( board, seat ) );
+		const GameSlot *slot = game->getConstSlot( seat );
+		const Bool seated = slot && slot->isHuman();
+		TheDisplay->drawFillRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, GameMakeColor( 0, 0, 0, seated ? 150 : 90 ) );
+		if (seat == local)
+			UIStyle::litEdge( r, UIStyle::GOLD );
+		else
+			TheDisplay->drawOpenRect( r.lo.x, r.lo.y, r.hi.x - r.lo.x, r.hi.y - r.lo.y, 1.0f, UIStyle::FRAME );
+		if (!seated)
+			continue;
+		const Int middle = ( r.lo.y + r.hi.y ) / 2;
+		const Int inset = UIStyle::px( 20.0f );
+		DisplayString *name = coopText( COOP_TEXT_SEATS + seat, slot->getName(), nameFont );
+		Int w, h;
+		name->getSize( &w, &h );
+		name->draw( r.lo.x + inset, middle - h / 2, seat == local ? UIStyle::GOLD : UIStyle::INK, UIStyle::SHADOW );
+		AsciiString nick;
+		nick.translate( slot->getName() );
+		UIStyle::drawBadges( nick, r.lo.x + inset + w + UIStyle::px( 8.0f ), middle, h );
+		const Int mark = UIStyle::px( 24.0f );
+		IRegion2D tick;
+		tick.lo.x = r.hi.x - inset - mark;
+		tick.lo.y = middle - mark / 2;
+		tick.hi.x = r.hi.x - inset;
+		tick.hi.y = middle + mark / 2;
+		if (slot->isAccepted())
+		{
+			TheDisplay->drawFillRect( tick.lo.x, tick.lo.y, mark, mark, UIStyle::withAlpha( UIStyle::ACTIVE, 60 ) );
+			UIStyle::litEdge( tick, UIStyle::ACTIVE );
+		}
+		else
+			TheDisplay->drawOpenRect( tick.lo.x, tick.lo.y, mark, mark, 1.0f, UIStyle::FRAME );
+	}
+
+	// the keys: START or ACCEPT (Enter's), INVITE, BACK
+	const ICoord2D mouse = TheMouse->getMouseStatus()->pos;
+	const char *const words[ COOP_KEY_COUNT ] = { TheGameSpyInfo->amIHost() ? "GUI:Start" : "GUI:Accept", "GUI:FriendInvite", "GUI:Back" };
+	for (Int key = 0; key < COOP_KEY_COUNT; ++key)
+	{
+		const IRegion2D r = coopScreen( UIStyle::boxKeyRect1080( board, key ) );
+		const Bool hovered = mouse.x >= r.lo.x && mouse.x < r.hi.x && mouse.y >= r.lo.y && mouse.y < r.hi.y;
+		const Bool pressed = hovered && TheMouse->getMouseStatus()->leftState == MBS_Down;
+		UIStyle::menuKey( r, coopText( COOP_TEXT_KEYS + key, UIStyle::capitals( TheGameText->fetch( words[ key ] ) ), NULL ),
+			!coopKeyEnabled( key, game ) ? UIStyle::KEY_DISABLED : pressed ? UIStyle::KEY_PRESSED : hovered ? UIStyle::KEY_HOVER
+			: UIStyle::KEY_NORMAL, key == COOP_KEY_GO );
+	}
+}
+
+static WindowMsgHandledType coopLobbyInput( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
+{
+	const Int x = (Int)( mData1 & 0xFFFF ), y = (Int)( ( mData1 >> 16 ) & 0xFFFF );
+	switch (msg)
+	{
+		case GWM_CHAR:
+			if (BitTest( mData2, KEY_STATE_UP ))
+			{
+				if (mData1 == KEY_ESC)
+					coopPress( COOP_KEY_LEAVE );
+				else if (mData1 == KEY_ENTER || mData1 == KEY_KPENTER)
+					coopPress( COOP_KEY_GO );
+			}
+			break;
+		case GWM_LEFT_DOWN:
+			s_coopPressed = TRUE;
+			break;
+		case GWM_LEFT_UP:
+			if (s_coopPressed)
+			{
+				const IRegion2D board = coopBox1080();
+				for (Int key = 0; key < COOP_KEY_COUNT; ++key)
+				{
+					const IRegion2D r = coopScreen( UIStyle::boxKeyRect1080( board, key ) );
+					if (x >= r.lo.x && x < r.hi.x && y >= r.lo.y && y < r.hi.y)
+						coopPress( key );
+				}
+			}
+			s_coopPressed = FALSE;
+			break;
+	}
+	return MSG_HANDLED;		// nothing of the staging room under it sees the mouse or the keys
+}
+
+static WindowMsgHandledType coopLobbySystem( GameWindow *window, UnsignedInt msg, WindowMsgData mData1, WindowMsgData mData2 )
+{
+	if (msg == GWM_INPUT_FOCUS)
+	{
+		if (mData1 == TRUE)
+			*(Bool *)mData2 = TRUE;
+		return MSG_HANDLED;
+	}
+	return GameWinDefaultSystem( window, msg, mData1, mData2 );
+}
+
+/// the screen over a co-op room, made once the room knows it is one (the host at init, a joiner at the host's options)
+static void openCoopLobby( void )
+{
+	if (s_coopWindow || ( !s_coop && !s_coopComing ) || parentWOLGameSetup == NULL)
+		return;
+	s_coopPressed = FALSE;
+	s_coopWindow = TheWindowManager->winCreate( parentWOLGameSetup, WIN_STATUS_ENABLED, 0, 0,
+		TheDisplay->getWidth(), TheDisplay->getHeight(), coopLobbySystem );
+	static const char *const NAME = "GameSpyGameOptionsMenu.wnd:CoopLobby";
+	s_coopWindow->winGetInstanceData()->m_decoratedNameString = NAME;
+	s_coopWindow->winSetWindowId( NAMEKEY( AsciiString( NAME ) ) );
+	s_coopWindow->winSetDrawFunc( drawCoopLobby );
+	s_coopWindow->winSetInputFunc( coopLobbyInput );
+	s_coopWindow->winBringToTop();
+	TheWindowManager->winSetFocus( s_coopWindow );
+	DEBUG_LOG(("ONLINE COOP room screen open host=%d\n", (Int)TheGameSpyInfo->amIHost()));
+}
+
+/// the layout's own windows go with it; the strings are ours
+static void closeCoopLobby( void )
+{
+	s_coopWindow = NULL;
+	s_coopComing = FALSE;
+	s_coopPressed = FALSE;
+	for (Int k = 0; k < COOP_TEXT_COUNT; ++k)
+	{
+		if (s_coopTexts[ k ])
+			TheDisplayStringManager->freeDisplayString( s_coopTexts[ k ] );
+		s_coopTexts[ k ] = NULL;
+	}
 }
 
 /* -online scripting in the staging room: -onlinesay says its line once; a -onlinejoin joiner accepts
@@ -1915,9 +2393,27 @@ static void onlineStagingScript( void )
 		DEBUG_LOG(("ONLINE SAY where=staging text=%s\n", TheGlobalData->m_onlineSay.str()));
 	}
 
+	/* -onlineoptions team<n>, any seat: picks its own team once through its row's team box, before it accepts,
+		 so a Captain room's start check finds every seat teamed */
+	static Bool s_teamPicked = FALSE;
+	const char *teamWanted = strstr( TheGlobalData->m_onlineOptions.str(), "team" );
+	const Int local = game->getLocalSlotNum();
+	if (!s_teamPicked && teamWanted != NULL && local >= 0 && comboBoxTeam[ local ] != NULL)
+	{
+		s_teamPicked = TRUE;
+		const Int team = atoi( teamWanted + 4 );
+		for (Int i = 0; i < GadgetComboBoxGetLength( comboBoxTeam[ local ] ); ++i)
+			if ((Int)(intptr_t)GadgetComboBoxGetItemData( comboBoxTeam[ local ], i ) == team)
+			{
+				GadgetComboBoxSetSelectedPos( comboBoxTeam[ local ], i, TRUE );
+				handleTeamSelection( local );
+			}
+		DEBUG_LOG(("ONLINE OPTION team slot=%d team=%d\n", local, game->getSlot( local )->getTeamNumber()));
+		return;
+	}
+
 	if (!TheGameSpyInfo->amIHost())
 	{
-		const Int local = game->getLocalSlotNum();
 		GameSlot *slot = local >= 0 ? game->getSlot( local ) : NULL;
 		if (TheGlobalData->m_onlineJoinGame.isNotEmpty() && slot && !slot->isAccepted()
 			&& buttonStart && buttonStart->winGetEnabled())
@@ -1940,8 +2436,19 @@ static void onlineStagingScript( void )
 		if (s_optionStep == 0)
 		{
 			const struct { const char *name; GameWindow *box; } boxes[] = {
-				{ "prorules", checkBoxProRules }, { "unitlimit", checkBoxUnitLimit },
+				{ "prorules", checkBoxProRules },
 				{ "daynight", checkBoxDayNight } };
+			// One Flag and Nomad are modes, not boxes: the host's harness turns them on as a Create Game pick would have
+			if (strstr( wanted, "captain" ))
+			{
+				setOneFlag( TRUE );
+				DEBUG_LOG(("ONLINE OPTION captain live=1 on=%d\n", (Int)game->getCaptain()));
+			}
+			if (strstr( wanted, "smallmap" ))
+			{
+				setNomad( TRUE );
+				DEBUG_LOG(("ONLINE OPTION smallmap live=1 on=%d\n", (Int)game->getSmallMap()));
+			}
 			for (Int i = 0; i < (Int)ARRAY_SIZE(boxes); ++i)
 			{
 				GameWindow *box = boxes[i].box;
@@ -1954,6 +2461,19 @@ static void onlineStagingScript( void )
 					TheWindowManager->winSendSystemMsg( parentWOLGameSetup, GBM_SELECTED, (WindowMsgData)box, box->winGetWindowId() );
 				}
 				DEBUG_LOG(("ONLINE OPTION %s live=%d on=%d\n", boxes[i].name, (Int)live, (Int)GadgetCheckBoxIsChecked( box )));
+			}
+			if (const char *ul = strstr( wanted, "unitlimit" ))
+			{
+				const Int parsed = atoi( ul + 9 );
+				const Int target = parsed > 0 ? parsed : UNIT_LIMIT_AUTO;
+				const Bool live = comboBoxUnitLimit && comboBoxUnitLimit->winGetEnabled() && !comboBoxUnitLimit->winIsHidden();
+				for (Int i = 0; live && i < GadgetComboBoxGetLength( comboBoxUnitLimit ); ++i)
+					if ((Int)(intptr_t)GadgetComboBoxGetItemData( comboBoxUnitLimit, i ) == target)
+					{
+						GadgetComboBoxSetSelectedPos( comboBoxUnitLimit, i, TRUE );
+						handleUnitLimitSelection();
+					}
+				DEBUG_LOG(("ONLINE OPTION unitlimit live=%d on=%d\n", (Int)live, game->getUnitLimit()));
 			}
 			// speed<percent>, speed200 say: the game speed box's entry for that percent, as a pick would
 			if (const char *speed = strstr( wanted, "speed" ))
@@ -2023,6 +2543,10 @@ static void onlineStagingScript( void )
 void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 {
 	s_startHeld = FALSE;
+	s_wolChangeLog.reset();
+	s_wolStartCountdownSec = 0;
+	s_wolStartCountdownNextMs = 0;
+	LobbyStartModalHide();
 	if (TheGameSpyGame && TheGameSpyGame->isGameInProgress())
 	{
 		TheGameSpyGame->setGameInProgress(FALSE);
@@ -2048,7 +2572,8 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 		// after the game.  So, we pop the menu and go back to the lobby.  Whee!
 		DEBUG_LOG(("WOLGameSetupMenuInit() - game was in progress, so pop immediate back to lobby\n"));
 		TheShell->popImmediate();
-		if (TheGameSpyPeerMessageQueue && TheGameSpyPeerMessageQueue->isConnected())
+		// a co-op room's way back is the hub under it, which takes NEXT MISSION from there
+		if (!s_coop && TheGameSpyPeerMessageQueue && TheGameSpyPeerMessageQueue->isConnected())
 		{
 			DEBUG_LOG(("We're still connected, so pushing back on the lobby\n"));
 			TheShell->push("Menus/WOLCustomLobby.wnd", TRUE);
@@ -2074,6 +2599,24 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 		: IsApocalypseMap( TheGameSpyInfo->getCurrentStagingRoom()->getMap() );
 	s_aod = TheGameSpyInfo->amIHost() ? TheHostGameMode == HOST_MODE_AOD
 		: IsAodMap( TheGameSpyInfo->getCurrentStagingRoom()->getMap() );
+	s_koth = TheGameSpyInfo->amIHost() ? TheHostGameMode == HOST_MODE_KOTH
+		: IsKothMap( TheGameSpyInfo->getCurrentStagingRoom()->getMap() );
+	// Deathmatch is the room's kill target, set here as the LAN room does; it travels in DM= to the joiners
+	if (TheGameSpyInfo->amIHost())
+	{
+		GameSpyStagingRoom *room = TheGameSpyInfo->getCurrentStagingRoom();
+		room->setDeathmatchTarget( TheHostGameMode == HOST_MODE_DEATHMATCH ? (Int)DEATHMATCH_TARGET_ROOM : 0 );
+		room->setDeathmatchMinutes( DEATHMATCH_MINUTES_ROOM );
+		FitDeathmatchRoom( room );
+	}
+	s_coop = TheGameSpyInfo->amIHost() ? TheHostGameMode == HOST_MODE_COOP && TheCoopPick.kind > 0
+		: TheGameSpyInfo->getCurrentStagingRoom()->getCoopKind() > 0;
+	// One Flag is picked at Create Game and stays the room's: no box in the room turns it off; the options
+	// the room sends from here on carry it (CP=1), and the server hears a classic room
+	if (TheGameSpyInfo->amIHost() && TheHostGameMode == HOST_MODE_ONE_FLAG)
+		TheGameSpyInfo->getCurrentStagingRoom()->setCaptain( TRUE );
+	if (TheGameSpyInfo->amIHost() && TheHostGameMode == HOST_MODE_NOMAD)
+		TheGameSpyInfo->getCurrentStagingRoom()->setSmallMap( TRUE );
 	if (s_directStrike && !TheGameSpyInfo->amIHost())
 		DEBUG_LOG(("ONLINE DIRECTSTRIKE joiner room map=%s\n", TheGameSpyInfo->getCurrentStagingRoom()->getMap().str()));
 	if (s_apocalypse && !TheGameSpyInfo->amIHost())
@@ -2117,6 +2660,28 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 			hostMap = game->getMap();
 			DEBUG_LOG(("ONLINE AOD host room map=%s\n", hostMap.str()));
 		}
+		if (s_koth && SetKothMap(game, TRUE))
+		{
+			hostMap = game->getMap();
+			DEBUG_LOG(("ONLINE KOTH host room map=%s\n", hostMap.str()));
+		}
+		// a co-op room stands on the mission's map, and its options carry the mission to every seat
+		if (s_coop)
+		{
+			const AsciiString missionMap = GameLogic_setUpCoopMission( TheCoopPick.kind, TheCoopPick.campaign, TheCoopPick.mission,
+				TheCoopPick.difficulty, TheCoopPick.general );
+			if (missionMap.isNotEmpty())
+				hostMap = missionMap;
+			game->setCoop( TheCoopPick.kind, TheCoopPick.campaign, TheCoopPick.mission, TheCoopPick.difficulty, TheCoopPick.general );
+			DEBUG_LOG(("ONLINE COOP host room map=%s campaign=%s mission=%d difficulty=%d general=%d\n", hostMap.str(),
+				TheCoopPick.campaign.str(), TheCoopPick.mission, TheCoopPick.difficulty, TheCoopPick.general));
+			// NEXT MISSION: the partner of the one just won asked in at once
+			if (CoopContinueLive() && TheCoopContinue.host && !TheCoopContinue.invited)
+			{
+				TheCoopContinue.invited = TRUE;
+				OnlineInviteCoopMate();
+			}
+		}
 		game->setMap(hostMap);
 
 		// Recorded stats games can never limit superweapons, limit armies, or have inflated starting cash.
@@ -2125,7 +2690,7 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 		game->setStartingCash( isUsingStats? TheMultiplayerSettings->getDefaultStartingMoney() : customPref.getStartingCash() );
 		game->setSuperweaponRestriction( isUsingStats? 0 : customPref.getSuperweaponRestriction() );
 		game->setPeaceTime( isUsingStats? 0 : customPref.getInt( "PeaceTime", 0 ) );
-		game->setUnitLimit( !isUsingStats && customPref.getInt( "UnitLimit", 0 ) != 0 );
+		game->setUnitLimit( isUsingStats ? 0 : customPref.getInt( "UnitLimit", 0 ) );
 		// a recorded stats game is the ranked one, so it plays the tournament list
 		game->setProRules( isUsingStats || customPref.getInt( "ProRules", 1 ) != 0 );
 		/* No room offers Hidden Map since 2026-11-25.  The host forces it off here, where the room is built, because
@@ -2134,6 +2699,7 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 		game->setStartShrouded( FALSE );
 		game->setDayNight( !isUsingStats && customPref.getInt( "DayNight", 0 ) != 0 );
 		game->setSupplyRegrow( isUsingStats || customPref.getInt( "SupplyRegrow", 1 ) != 0 );
+		game->setExtremeAI( !isUsingStats && customPref.getInt( "ExtremeAI", 0 ) != 0 );
 		game->setAodLevel( Aod_clampLevel( customPref.getInt( "AodLevel", AOD_LEVEL_ROOM ) ) );	// written onto an AOD map's string alone
 		game->setIncomeSharing( isUsingStats ? INCOME_SHARING_OFF : customPref.getInt( "IncomeSharing", INCOME_SHARING_OFF ) );
 		game->setTechRespawn( isUsingStats ? 0 : customPref.getInt( "TechRespawn", 0 ) );
@@ -2189,6 +2755,22 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 			FitAodRoom(game);
 			if (buttonSelectMap)
 				buttonSelectMap->winEnable( FALSE );
+		}
+		if (s_koth)
+		{
+			FitKothRoom(game);
+			if (buttonSelectMap)
+				buttonSelectMap->winEnable( FALSE );
+		}
+		FitDeathmatchRoom(game);
+		if (s_coop)
+		{
+			// two seats whatever the mission map's starts said (adjustSlotsForMap above), the rest closed
+			for (Int i = 1; i < MAX_SLOTS; ++i)
+				game->getGameSpySlot(i)->setState( i < COOP_SEATS ? SLOT_OPEN : SLOT_CLOSED );
+			if (buttonSelectMap)
+				buttonSelectMap->winEnable( FALSE );
+			setRoomTitle();
 		}
 
 		WOLDisplaySlotList();
@@ -2261,6 +2843,11 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 	GadgetTextEntrySetText(textEntryChat, UnicodeString::TheEmptyString);	
 
 	initDone = true;
+	if (TheGameSpyInfo && TheGameSpyInfo->getCurrentStagingRoom())
+	{
+		std::vector<UnicodeString> initialSeed;
+		s_wolChangeLog.diffAndUpdate( TheGameSpyInfo->getCurrentStagingRoom(), initialSeed );
+	}
 	TheGameSpyInfo->setGameOptions();
 	//TheShell->registerWithAnimateManager(parentWOLGameSetup, WIN_ANIMATION_SLIDE_TOP, TRUE);
 	WOLPositionStartSpots();
@@ -2272,6 +2859,11 @@ void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 	TheWindowManager->winSetFocus( textEntryChat );
 	raiseMessageBoxes = true;
 	TheTransitionHandler->setGroup("GameSpyGameOptionsMenuFade");
+
+	// a co-op room's screen before the staging room draws even once
+	s_coopComing = TheCoopRoomComing;
+	TheCoopRoomComing = FALSE;
+	openCoopLobby();
 }// void WOLGameSetupMenuInit( WindowLayout *layout, void *userData )
 
 //-------------------------------------------------------------------------------------------------
@@ -2284,6 +2876,10 @@ static void shutdownComplete( WindowLayout *layout )
 
 	// hide the layout
 	layout->hide( TRUE );
+
+	// a co-op room came from the hub, out of the custom lobby, and every way out of it goes back there
+	if (s_coop)
+		nextScreen = NULL;
 
 	// our shutdown is complete
 	TheShell->shutdownComplete( layout, (nextScreen != NULL) );
@@ -2317,6 +2913,11 @@ static void shutdownComplete( WindowLayout *layout )
 //-------------------------------------------------------------------------------------------------
 void WOLGameSetupMenuShutdown( WindowLayout *layout, void *userData )
 {
+	s_wolChangeLog.reset();
+	s_wolStartCountdownSec = 0;
+	s_wolStartCountdownNextMs = 0;
+	LobbyStartModalHide();
+	closeCoopLobby();
 	TheGameSpyInfo->unregisterTextWindow(listboxGameSetupChat);
 	// the room's mode ends with the room, by leaving it, a disconnect or a match; the next host is asked again
 	TheHostGameMode = HOST_MODE_CLASSIC;
@@ -2392,6 +2993,22 @@ void WOLGameSetupMenuUpdate( WindowLayout * layout, void *userData)
 		fitRandomMapToRoom(room);
 		// a team change held while its list was open lands now
 		LobbyRoomUpdate();
+		if (room->amIHost() && s_wolStartCountdownSec > 0 && Clock_Milliseconds() >= s_wolStartCountdownNextMs)
+		{
+			--s_wolStartCountdownSec;
+			if (s_wolStartCountdownSec > 0)
+			{
+				s_wolStartCountdownNextMs = Clock_Milliseconds() + 1000;
+				wolBroadcastStartTimer( s_wolStartCountdownSec );
+				LobbyStartModalShow( s_wolStartCountdownSec, wolCancelStartCountdown );
+			}
+			else
+			{
+				s_wolStartCountdownNextMs = 0;
+				LobbyStartModalHide();
+				wolLaunchNow( room );
+			}
+		}
 	}
 
 	if (TheShell->isAnimFinished() && !buttonPushed && TheGameSpyPeerMessageQueue)
@@ -2522,6 +3139,8 @@ void WOLGameSetupMenuUpdate( WindowLayout * layout, void *userData)
 		}
 
 		onlineStagingScript();
+		openCoopLobby();
+		continueCoopRoom();
 
 		PeerResponse resp;
 
@@ -2554,6 +3173,9 @@ void WOLGameSetupMenuUpdate( WindowLayout * layout, void *userData)
 				break;
 			case PeerResponse::PEERRESPONSE_GAMESTART:
 				{
+					s_wolStartCountdownSec = 0;
+					s_wolStartCountdownNextMs = 0;
+					LobbyStartModalHide();
 					sawImportantMessage = TRUE;
 					GameSpyStagingRoom *myGame = TheGameSpyInfo->getCurrentStagingRoom();
 					if (!myGame || !myGame->isInGame())
@@ -2698,6 +3320,8 @@ void WOLGameSetupMenuUpdate( WindowLayout * layout, void *userData)
 
 			case PeerResponse::PEERRESPONSE_PLAYERLEFT:
 				{
+					if ((s_wolStartCountdownSec > 0 || LobbyStartModalIsOpen()) && TheGameSpyInfo && TheGameSpyInfo->amIHost())
+						wolCancelStartCountdown();
 					sawImportantMessage = TRUE;
 					PlayerInfo p;
 					fillPlayerInfo(&resp, &p);
@@ -2973,6 +3597,40 @@ void WOLGameSetupMenuUpdate( WindowLayout * layout, void *userData)
 							UnicodeString text;
 							text.format(TheGameText->fetch(label), resp.nick.c_str(), options.str());
 							TheGameSpyInfo->addText(text, GameSpyColor[GSCOLOR_DEFAULT], listboxGameSetupChat);
+						}
+					}
+					else if (!strcmp(resp.command.c_str(), "STC"))
+					{
+						GameInfo *game = TheGameSpyInfo->getCurrentStagingRoom();
+						if (game && game->isInGame())
+						{
+							const Int sec = atoi( resp.commandOptions.c_str() );
+							if (sec > 0)
+							{
+								if (game->getSlot(0) && game->getSlot(0)->isPlayer( resp.nick.c_str() ) && !game->amIHost())
+									LobbyStartModalShow( sec, wolCancelStartCountdown );
+							}
+							else
+							{
+								if (TheGameSpyInfo->getLocalName().compareNoCase( resp.nick.c_str() ) != 0)
+								{
+									const Bool wasActive = (s_wolStartCountdownSec > 0) || LobbyStartModalIsOpen();
+									s_wolStartCountdownSec = 0;
+									s_wolStartCountdownNextMs = 0;
+									LobbyStartModalHide();
+									if (wasActive && TheGameText)
+									{
+										UnicodeString who;
+										who.translate( resp.nick.c_str() );
+										UnicodeString text;
+										if (!who.isEmpty())
+											text.format( TheGameText->fetch( "GUI:LobbyStartCancelled" ), who.str() );
+										else
+											text = TheGameText->fetch( "GUI:LobbyStartCancelledGeneric" );
+										TheGameSpyInfo->addText( text, GameSpyColor[GSCOLOR_DEFAULT], listboxGameSetupChat );
+									}
+								}
+							}
 						}
 					}
 					else if (!strcmp(resp.command.c_str(), "HWS"))
@@ -3279,6 +3937,12 @@ void WOLGameSetupMenuUpdate( WindowLayout * layout, void *userData)
 
 								if (change)
 								{
+									// Captain mode: one country a team, so the seat's pick goes to its teammates, and a
+									// seat that changed team takes its new team's
+									if (key == "Team")
+										CaptainSyncAllTeams(game);
+									else if (key == "Color" || key == "PlayerTemplate" || key == "StartPos" || key == "Handicap")
+										CaptainSyncTeam(game, slotNum);
 									if (shouldUnaccept)
 										game->resetAccepted();
 
@@ -3311,6 +3975,9 @@ WindowMsgHandledType WOLGameSetupMenuInput( GameWindow *window, UnsignedInt msg,
 	// the wheel over the seats, a click on their strips or track, the track's thumb dragged
 	if ( ( msg == GWM_WHEEL_UP || msg == GWM_WHEEL_DOWN || msg == GWM_LEFT_DOWN || msg == GWM_LEFT_DRAG || msg == GWM_LEFT_UP )
 		&& LobbyRoomInput( msg, mData1 ) )
+		return MSG_HANDLED;
+	// a touch room's open seat sheet closes on Escape (the phone's Back) before anything else hears it
+	if ( msg == GWM_CHAR && mData1 == KEY_ESC && LobbySeatSheetEscape( BitTest( mData2, KEY_STATE_UP ) ) )
 		return MSG_HANDLED;
 	/*
 	switch( msg )
@@ -3510,6 +4177,10 @@ WindowMsgHandledType WOLGameSetupMenuSystem( GameWindow *window, UnsignedInt msg
         {
           handleSupplyPileLimitSelection();
         }
+        else if ( controlID == comboBoxUnitLimitID )
+        {
+          handleUnitLimitSelection();
+        }
         else if ( controlID == comboBoxGameSpeedID )
         {
           handleGameSpeedSelection();
@@ -3578,7 +4249,7 @@ WindowMsgHandledType WOLGameSetupMenuSystem( GameWindow *window, UnsignedInt msg
 								  Bool isAI = (myGame->getSlot(i)->isAI());
 								  myGame->resetAccepted();
 								  if (wasAI ^ isAI)
-									  PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, myGame, wasAI && myGame->getAllowObservers() && !s_directStrike, s_directStrike);
+									  PopulatePlayerTemplateComboBox(i, comboBoxPlayerTemplate, myGame, wasAI && myGame->getAllowObservers() && !s_directStrike);
 								  TheGameSpyInfo->setGameOptions();
 								  WOLDisplaySlotList();
 							  }
@@ -3599,12 +4270,6 @@ WindowMsgHandledType WOLGameSetupMenuSystem( GameWindow *window, UnsignedInt msg
 				Int controlID = control->winGetWindowId();
 				static NameKeyType buttonCommunicatorID = NAMEKEY("GameSpyGameOptionsMenu.wnd:ButtonCommunicator");
 
-				if ( controlID == checkBoxUnitLimitID )
-				{
-					handleUnitLimitSelection();
-					break;
-				}
-
 				if ( controlID == checkBoxProRulesID )
 				{
 					handleProRulesSelection();
@@ -3623,6 +4288,11 @@ WindowMsgHandledType WOLGameSetupMenuSystem( GameWindow *window, UnsignedInt msg
 					break;
 				}
 
+				if ( controlID == checkBoxExtremeAIID )
+				{
+					handleExtremeAISelection();
+					break;
+				}
 				if ( LobbyTabClicked( (NameKeyType)controlID ) )
 					break;
 

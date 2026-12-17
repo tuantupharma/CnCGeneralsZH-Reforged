@@ -32,9 +32,11 @@
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
 #include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
 #include <algorithm>
+#include <set>
 #include "Platform/SleepMilliseconds.h"
 #include "Lib/Clock.h"
 #include "GameClient/GameClient.h"
+#include "GameClient/LoadScreen.h"
 #if !defined(_WIN32)
 #include "cpudetect.h"		// getPreloadMemoryStatus, off Windows
 #endif
@@ -84,17 +86,18 @@
 #include "GameClient/ObserverCamera.h"
 #include "GameClient/ParticleSys.h"
 #include "GameClient/PlaceEventTranslator.h"
-#include "GameClient/RadarContactMarks.h"
 #include "GameClient/RayEffect.h"
 #include "GameClient/SelectionXlat.h"
 #include "GameClient/Shell.h"
 #include "GameClient/Snow.h"
 #include "GameClient/TerrainVisual.h"
 #include "GameLogic/TerrainLogic.h"
+#include "GameLogic/ApocalypseDirector.h"
 #include "GameClient/TankSkin.h"
 #include "GameClient/View.h"
 #include "GameClient/VideoPlayer.h"
 #include "GameClient/WindowXlat.h"
+#include "GameClient/TouchControls.h"
 #include "GameLogic/FPUControl.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/GhostObject.h"
@@ -180,6 +183,14 @@ Bool GameClient_hiddenByShroud( ObjectShroudStatus status, Bool ownPlacementSilh
 		return FALSE;
 
 	return status >= OBJECTSHROUD_FOGGED;
+}
+
+//-------------------------------------------------------------------------------------------------
+/// the object's shroud status for drawing it: an Apocalypse boss shows through the fog ring band
+static ObjectShroudStatus shroudForDrawing( const Object *object, Int playerIndex )
+{
+	return TheApocalypseDirector != NULL ? TheApocalypseDirector->shroudSeenBy( object, playerIndex )
+		: object->getShroudedStatus( playerIndex );
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -388,6 +399,8 @@ void GameClient::init( void )
 		// since we only allocate one of each, don't bother pooling 'em
 		// ahead of the window system, so the console owns the key above Tab and every key it types
 		m_translators[ m_numTranslators++ ] =	TheMessageStream->attachTranslator( MSGNEW("GameClientSubsystem") GameConsoleTranslator, 5 );
+		// ahead of the windows, so a thumb on a touch control is the control's and not the command bar's
+		m_translators[ m_numTranslators++ ] =	TheMessageStream->attachTranslator( MSGNEW("GameClientSubsystem") TouchControlsTranslator, 8 );
 		m_translators[ m_numTranslators++ ] =	TheMessageStream->attachTranslator( MSGNEW("GameClientSubsystem") WindowTranslator,     10 );
 		m_translators[ m_numTranslators++ ] =	TheMessageStream->attachTranslator( MSGNEW("GameClientSubsystem") MetaEventTranslator,	20 );
 		m_translators[ m_numTranslators++ ] =	TheMessageStream->attachTranslator( MSGNEW("GameClientSubsystem") HotKeyTranslator,	25 );
@@ -956,7 +969,7 @@ void GameClient::update( void )
 	Bool freezeTime = TheTacticalView->isTimeFrozen() && !TheTacticalView->isCameraMovementFinished();
 	freezeTime = freezeTime || TheScriptEngine->isTimeFrozenDebug();
 	freezeTime = freezeTime || TheScriptEngine->isTimeFrozenScript();
-	freezeTime = freezeTime || TheGameLogic->isGamePaused();
+	freezeTime = freezeTime || TheGameLogic->isGamePaused() || TheGameLogic->isMatchPaused();
 	// the player whose fog is drawn: this machine's, or the one a watcher looks through with fog on
 	Int localPlayerIndex = ThePlayerList ? TheObserverCamera.getShroudPlayerIndex() : 0;
 
@@ -1030,7 +1043,7 @@ void GameClient::update( void )
 						for (Int p=0; p<numNonLocalPlayers; p++, playerIndex++)
 							object->getShroudedStatus(*playerIndex);
 					}
-					ObjectShroudStatus ss=object->getShroudedStatus(localPlayerIndex);
+					ObjectShroudStatus ss=shroudForDrawing(object, localPlayerIndex);
 					// EA's grace for the dead below never ran here: nothing recorded when the player last saw
 					// a drawable clear, so a shot-down aircraft or a wreck that carried on into the fog was
 					// hidden or blew up unseen there. Recorded for the dead only, so the living leave sight
@@ -1096,7 +1109,7 @@ void GameClient::update( void )
 		forDraw.hasObject = object != NULL;
 		if( object )
 		{
-			draw->setShroudForDraw( object->getShroudedStatus( localPlayerIndex ), object->isEffectivelyDead() );
+			draw->setShroudForDraw( shroudForDrawing( object, localPlayerIndex ), object->isEffectivelyDead() );
 			// the dead burn away where they stood instead of sinking, where the scene can draw it
 			if( object->isEffectivelyDead() )
 				draw->takeDissolve( object );
@@ -1133,10 +1146,6 @@ void GameClient::update( void )
 	}
 	GameEngine_notePark( PARK_DRAWREADS, parkStart );
 
-	// what a Turkiye radar paints in the fog, laid for the draw below from the walk above: from
-	// InGameUI::update, after the draw, a ring stayed one picture under a unit that walked into sight
-	RadarContactMarks_update();
-
 	// update all particle systems
 	if( !freezeTime )
 	{
@@ -1169,7 +1178,8 @@ void GameClient::update( void )
 			 of the loop's wall clock in a normal match.  -jumpToFrame skips it the same way until its
 			 frame, past the first, which draws the load away. */
 		const Bool jumping = ( TheGlobalData->m_noDraw > TheGameLogic->getFrame() && TheGameLogic->getFrame() > 0 )
-			|| TheObserverCamera.replaySkipsDraw( TheGameLogic->getFrame() );	// -directorreplays draws its replays alone
+			|| TheObserverCamera.replaySkipsDraw( TheGameLogic->getFrame() )	// -directorreplays draws its replays alone
+			|| ( CutsceneSkip_active() && !CutsceneSkip_drawsThisPass() );	// a skipped scene, drawn ten times a second
 		if (!TheGlobalData->m_headless && !jumping)
 		{
 #ifdef DEBUG_LOGGING
@@ -1668,6 +1678,12 @@ GameMessage::Type GameClient::evaluateContextCommand( Drawable *draw,
 
 }  // end evaluateContextCommand
 
+// ------------------------------------------------------------------------------------------------
+GameMessage::Type GameClient::evaluateForceAttack( Drawable *draw, const Coord3D *pos, CommandTranslator::CommandEvaluateType cmdType )
+{
+	return m_commandTranslator ? m_commandTranslator->evaluateForceAttack( draw, pos, cmdType ) : GameMessage::MSG_INVALID;
+}
+
 //-------------------------------------------------------------------------------------------------
 /** Get the ray effect data for a drawable */
 void GameClient::getRayEffectData( Drawable *draw, RayEffectData *effectData )
@@ -1743,17 +1759,76 @@ void GameClient::preloadAssets( TimeOfDay timeOfDay )
 	PreloadMemoryStatus before, after;
 	getPreloadMemoryStatus(before);
 
-	// first, for every drawable in the map load the assets for all states we care about
+	// if this isn't one of the objects that can be preloaded ignore it.  A parachute and what hangs
+	// under it (a Supply Drop Zone crate) are made in the tick and asked for their bones in the same
+	// tick (ParachuteContain), before their flush; made here first, their module data has the bones
+	// already and the tick loads no model (LOGIC-THREAD.md M8)
+	auto preloads = []( const ThingTemplate *candidate )
+	{
+		return candidate->isKindOf( KINDOF_PRELOAD ) || candidate->isKindOf( KINDOF_PARACHUTE )
+			|| candidate->isKindOf( KINDOF_PARACHUTABLE ) || TheGlobalData->m_preloadEverything;
+	};
+
+	// the load bar walks this step by the work done of all of it, each piece weighed in quarter
+	// milliseconds by a fit over the 824 templates of a 2v2 Twilight Flame load (2026-12-14): 0.17 ms a
+	// template, 0.24 a model state and 3.1 a model no template before it named, which is the model's
+	// first load. Counted alike, the first factions' buildings held the bar near half for four seconds
+	// and the rest ran; weighed so, the bar is never more than 3% of the step off the clock
+	static const Int PRELOAD_DRAWABLE_WEIGHT = 4;
+	static const Int PRELOAD_TEMPLATE_WEIGHT = 1;
+	static const Int PRELOAD_STATE_WEIGHT = 1;
+	static const Int PRELOAD_NEW_MODEL_WEIGHT = 12;
+	std::set<AsciiString> modelsSeen;
+	std::vector<AsciiString> modelNames;
+	auto modelsOf = [&modelNames]( const ThingTemplate *candidate )
+	{
+		modelNames.clear();
+		const ModuleInfo &drawInfo = candidate->getDrawModuleInfo();
+		for( Int i = 0; i < drawInfo.getCount(); ++i )
+			drawInfo.getNthData( i )->appendModelNames( modelNames );
+	};
+	std::vector<Int> templateWeights;
 	Drawable *draw;
+	const ThingTemplate *tTemplate;
+	Int work = 0, done = 0;
 	for( draw = firstDrawable(); draw; draw = draw->getNextDrawable() )
+	{
+		work += PRELOAD_DRAWABLE_WEIGHT;
+		modelsOf( draw->getTemplate() );
+		modelsSeen.insert( modelNames.begin(), modelNames.end() );
+	}
+	for( tTemplate = TheThingFactory->firstTemplate(); tTemplate; tTemplate = tTemplate->friend_getNextTemplate() )
+	{
+		if( !preloads( tTemplate ) )
+			continue;
+		modelsOf( tTemplate );
+		Int newModels = 0;
+		for( size_t i = 0; i < modelNames.size(); ++i )
+		{
+			if( modelsSeen.insert( modelNames[i] ).second )
+				++newModels;
+		}
+		const Int weight = PRELOAD_TEMPLATE_WEIGHT + PRELOAD_STATE_WEIGHT * (Int)modelNames.size() + PRELOAD_NEW_MODEL_WEIGHT * newModels;
+		templateWeights.push_back( weight );
+		work += weight;
+	}
+	work = max( work, 1 );
+	size_t templateAt = 0;
+
+	// first, for every drawable in the map load the assets for all states we care about
+	// six seconds of this held the load screen's picture still; the pump keeps it moving
+	for( draw = firstDrawable(); draw; draw = draw->getNextDrawable() )
+	{
 		draw->preloadAssets( timeOfDay );
+		done += PRELOAD_DRAWABLE_WEIGHT;
+		LoadScreen::stepShare( (Real)done / (Real)work );
+	}
 
 	//
 	// now create a temporary drawble for each of the faction things we can create, preload
 	// their assets, and dump the drawable
 	//
 	AsciiString side;
-	const ThingTemplate *tTemplate;
 	Int preloaded = 0, considered = 0;
 	Int64 preloadStart, preloadEnd, preloadFreq = 0;
 	preloadStart = Clock_Ticks();
@@ -1763,16 +1838,13 @@ void GameClient::preloadAssets( TimeOfDay timeOfDay )
 	{
 		++considered;
 
-		// if this isn't one of the objects that can be preloaded ignore it.  A parachute and what hangs
-		// under it (a Supply Drop Zone crate) are made in the tick and asked for their bones in the same
-		// tick (ParachuteContain), before their flush; made here first, their module data has the bones
-		// already and the tick loads no model (LOGIC-THREAD.md M8)
-		if( tTemplate->isKindOf( KINDOF_PRELOAD ) == FALSE && tTemplate->isKindOf( KINDOF_PARACHUTE ) == FALSE
-				&& tTemplate->isKindOf( KINDOF_PARACHUTABLE ) == FALSE && !TheGlobalData->m_preloadEverything )
+		if( !preloads( tTemplate ) )
 			continue;
 
 		// create the drawable and do the preloading
 		draw = TheThingFactory->newDrawable( tTemplate );
+		if( templateAt < templateWeights.size() )
+			done += templateWeights[ templateAt++ ];
 		if( draw )
 		{
 			++preloaded;
@@ -1782,6 +1854,7 @@ void GameClient::preloadAssets( TimeOfDay timeOfDay )
 
 			// destroy the drawable
 			TheGameClient->destroyDrawable( draw );
+			LoadScreen::stepShare( (Real)done / (Real)work );
 
 		}  // end if
 

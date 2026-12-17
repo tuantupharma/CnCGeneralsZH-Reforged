@@ -121,8 +121,7 @@ public:
 	TSkillSet		m_skillSet4;
 	TSkillSet		m_skillSet5;
 	AsciiString m_baseDefenseStructure1;
-	AsciiString m_spotter;				///< the unit sent along with a gun that fires past its own sight; empty for a side without one
-	std::vector<AsciiString> m_artillery;	///< the side's guns that fire past their own sight, one of them added to a share of its attack teams (AIDifficultyProfile m_artilleryShare)
+	std::vector<AsciiString> m_artillery;	///< the side's long-range guns, one of them added to a share of its attack teams (AIDifficultyProfile m_artilleryShare)
 	AISideInfo *m_next;
 };
 EMPTY_DTOR(AISideInfo)
@@ -390,9 +389,8 @@ struct AIDifficultyProfile
 	Real	m_siteRetrySeconds;							///< how long a cancelled site's spot is left alone before it is placed again
 	Bool	m_stageDozers;									///< an idle dozer walks to the site the base builder waits on money for
 
-	// Artillery that fires past its own sight
-	Int		m_artillerySpotters;						///< the side's spotters (AISideInfo m_spotter) added to a team that brings such a gun and no spotter
-	Real	m_artilleryShare;								///< the share of a side's attack teams with no such gun that are given one of its own (AISideInfo m_artillery)
+	// Long-range artillery
+	Real	m_artilleryShare;								///< the share of a side's attack teams with no gun that are given one of its own (AISideInfo m_artillery)
 
 	// Coming under fire (AIPlayer::answerFire): what it does about a gun that is hitting it
 	Real	m_influenceSeconds;							///< how old its map of what can shoot where may be when it is read
@@ -548,10 +546,6 @@ Real aiTargetKillRate( Real value, Real framesToKill, Real gap, Real speed );
 	* cannot, then the higher tier, then the armour our weapon is made for (the higher affinity), then
 	* the higher rate, then the nearer, then the lower ObjectID. */
 Bool aiTargetBeats( const AITargetRating &a, const AITargetRating &b );
-
-/// a long gun's first pick, the nearest enemy a laser paints (AI.cpp); NULL for any other shooter
-Object *aiPickPaintedTarget( const Object *me, const Coord3D *center, Real range, PartitionFilter **filters,
-														 PartitionFilter **moreFilters, const AttackPriorityInfo *info );
 
 /** One pairing as 0..1, money for money: 0.5 an even trade, 1 when my side kills sixteen times
 	* faster for its price (or cannot be hurt back), 0 when it cannot hurt the other side. */
@@ -777,6 +771,11 @@ Int aiDefenseAllowance( Int army, UnsignedInt frame );
 /** The share of a spare superweapon's price a Hard-row computer's bank has to hold before it asks for one:
 	* the whole price at Hard and every rating under it, less past Hard (AIPlayer.cpp, SUPERWEAPON_SPARE_BANK). */
 Real aiSuperweaponSpareShare( Real rating );
+/** The most superweapons a computer at this rating keeps standing (AIPlayer.cpp, SUPERWEAPON_MOST_STANDING). */
+Int aiSuperweaponMostStanding( Real rating );
+/** Whether the next spare superweapon is due on the rating's clock, with this many standing, whatever the
+	* bank holds (SUPERWEAPON_SPARE_SECONDS). */
+Bool aiSpareSuperweaponDue( Real rating, Int standing, UnsignedInt frame );
 
 /** Which of the base defences a dozer can build goes up next, as an index into the candidates: the
 	* one with the fewest standing, so a side's guns come as a mix rather than a row of whatever button
@@ -838,6 +837,11 @@ static const Int AI_CHOKE_SLACK_PERCENT = 115;
 static const Int AI_CHOKE_BAND = 4 * AI_GROUND_STEP;
 Int aiFindChoke( const UnsignedShort *fromBase, const UnsignedShort *fromThreat, Int width, Int cells, Int routeLength,
 								 Int minDistance, Int maxDistance, Int *roadCells );
+/** aiFindChoke over the amongCount cells listed in among, in rising order.  The same answer as over every
+	* cell when the list holds every cell whose fromBase lies between minDistance and maxDistance, since no
+	* other cell can be on the road there; among NULL means every cell up to amongCount. */
+Int aiFindChokeAmong( const UnsignedShort *fromBase, const UnsignedShort *fromThreat, Int width, const Int *among, Int amongCount,
+											Int routeLength, Int minDistance, Int maxDistance, Int *roadCells );
 
 static const Int AI_SUPPORT_DEFENSE_WEIGHT = 3;
 Int aiPickBaseDefense( const Int *standing, const Bool *armed, Int count );
@@ -1091,13 +1095,18 @@ struct AIPurchaseQueue
 	AIPurchaseQueue() : m_key( NONE ), m_cost( 0 ), m_score( 0 ), m_since( 0 ), m_seen( 0 ), m_held( 0 ),
 											m_lapsedKey( NONE ), m_lapsedUntil( 0 ) {}
 
-	Lapse expire( UnsignedInt frame );
+	Lapse expire( UnsignedInt frame );		///< with AI_PURCHASE_HOLD_FRAMES
+	Lapse expire( UnsignedInt frame, UnsignedInt holdFrames );
 	Verdict ask( Int key, Int cost, Int score, Bool startable, Int money, Int hoardAt, UnsignedInt frame );
 	void bought( Int key ) { if( key == m_key ) m_key = NONE; }
 };
 
 #define AI_PURCHASE_STALE_FRAMES ((UnsignedInt)(20 * LOGICFRAMES_PER_GAME_SECOND))
 #define AI_PURCHASE_HOLD_FRAMES ((UnsignedInt)(40 * LOGICFRAMES_PER_GAME_SECOND))
+/** How long a reservation of this price is held at this income (per game second): AI_PURCHASE_HOLD_FRAMES, or half
+	* again the time the income takes to earn the price when that is longer, up to three times as long.  A 5,000
+	* silo at 120 a second timed out at 4,885, 4,765 and 4,960 in the bank, six times in a row on the turtle bench. */
+UnsignedInt aiPurchaseHoldFrames( Int cost, Real incomePerSecond );
 
 /** How long a stretch of income is measured over before the rate is taken again. */
 #define AI_INCOME_WINDOW_FRAMES ((UnsignedInt)(30 * LOGICFRAMES_PER_GAME_SECOND))

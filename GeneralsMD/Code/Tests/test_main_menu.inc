@@ -71,15 +71,31 @@ TEST( main_menu_campaign_panel_beside_the_rail )
 	CHECK_EQ( campaignPanel( FALSE, FALSE ).keysTop, 182 );
 }
 
-TEST( main_menu_mods_panel_stands_on_the_rail_foot )
+TEST( main_menu_mods_panel_fills_the_room_left_of_the_rail )
 {
 	using namespace MainMenuLayout;
 	const Int foot = railRect( TRUE, 6 ).bottom;
-	// three cards (Direct Strike, Apocalypse, Art of Defense), 232 wide so the panel fits a 4:3 screen
-	mainMenuCheckRect( modsPanel( foot ), 488, 308, 1288, 762 );
-	mainMenuCheckRect( modeCard( 0, foot ), 516, 430, 748, 734 );
-	mainMenuCheckRect( modeCard( 1, foot ), 772, 430, 1004, 734 );
-	mainMenuCheckRect( modeCard( 2, foot ), 1028, 430, 1260, 734 );
+	CHECK_EQ( foot, 762 );
+	CHECK_EQ( boardLeft( 1920, 1080 ), 0 );
+	CHECK_EQ( boardLeft( 1024, 768 ), 480 );
+	CHECK_EQ( boardLeft( 2560, 1080 ), -640 );
+	// 16:9: 32 off the left edge, the painting 16:9 over a strip of five 16:9 cards (Direct Strike,
+	// Apocalypse, Art of Defense, King of the Hill, Deathmatch)
+	const Int wide = boardLeft( 1920, 1080 );
+	mainMenuCheckRect( modsPanel( foot, wide ), 32, 28, 1288, 999 );
+	mainMenuCheckRect( modsHero( foot, wide ), 60, 150, 1260, 825 );
+	mainMenuCheckRect( modeCard( 0, foot, wide ), 60, 841, 290, 971 );
+	mainMenuCheckRect( modeCard( 4, foot, wide ), 1030, 841, 1260, 971 );
+	for( Int c = 1; c < MODE_CARDS; ++c )
+		CHECK_EQ( modeCard( c, foot, wide ).left - modeCard( c - 1, foot, wide ).right, CARD_GAP );
+	// 21:9 keeps the 16:9 panel beside the rail; 4:3 narrows it to the room and the painting grows down
+	// to the rail's foot
+	mainMenuCheckRect( modsPanel( foot, boardLeft( 2560, 1080 ) ), 32, 28, 1288, 999 );
+	const Int square = boardLeft( 1024, 768 );
+	mainMenuCheckRect( modsPanel( foot, square ), 512, 28, 1288, 762 );
+	mainMenuCheckRect( modsHero( foot, square ), 540, 150, 1260, 642 );
+	mainMenuCheckRect( modeCard( 0, foot, square ), 540, 658, 674, 734 );
+	CHECK( onScreen( modsPanel( foot, square ), 1024, 768 ).left >= 20 );
 }
 
 TEST( main_menu_rail_keeps_its_size_off_the_right_edge )
@@ -92,7 +108,7 @@ TEST( main_menu_rail_keeps_its_size_off_the_right_edge )
 	mainMenuCheckRect( onScreen( rail, 1440, 1080 ), 856, 28, 1408, 656 );
 	mainMenuCheckRect( onScreen( rail, 1280, 720 ), 891, 19, 1259, 437 );
 	// the widest thing the rail opens, the Mods panel, still fits a 4:3 screen
-	CHECK( onScreen( modsPanel( railRect( TRUE, 6 ).bottom ), 1024, 768 ).left >= 0 );
+	CHECK( onScreen( modsPanel( railRect( TRUE, 6 ).bottom, boardLeft( 1024, 768 ) ), 1024, 768 ).left >= 0 );
 	CHECK_EQ( length( 14.0f, 720 ), 9 );
 	CHECK_EQ( length( 0.4f, 720 ), 1 );
 }

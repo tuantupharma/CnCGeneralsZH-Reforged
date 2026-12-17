@@ -8,7 +8,7 @@
 // right, a soft "+N" in its top right for the units still being built for it or walking to it, and
 // the squad's health in the power bar's colours along the cell's foot.  A squad whose units shot or
 // were hit in the last few seconds has its picture blink red inside the rim, a translucent fill.  The
-// Red Alert style layout and Classic have neither the list nor the tray; the squads' keys work there.
+// Classic has neither the list nor the tray; the squads' keys work there.
 //
 // On the right, while a squad picked by its number is still the selection and has no building in
 // it, a tray between the superweapons and the general's powers: the powers tray's own stepped body
@@ -295,8 +295,6 @@ static AsciiString sidePrefix( void )
 		return AsciiString( "China" );
 	if( side.startsWith( "GLA" ) )
 		return AsciiString( "Gla" );
-	if( side.startsWith( "Turkiye" ) )
-		return AsciiString( "Turkiye" );
 	return AsciiString( "America" );
 }
 
@@ -439,8 +437,7 @@ static Int controlBarTop( Int panel )
 	return TheControlBar->getPanelRect( panel )->lo.y + barPos.y - TheControlBar->getPanelOrigin()->y;
 }
 
-/// the top of the radar's frame, InGameUI.cpp's radarFrameTop (the Classic bar's; the sidebar layout's
-/// list stands on the world's right instead, drawList)
+/// the top of the radar's frame, InGameUI.cpp's radarFrameTop (the Classic bar's)
 static Int radarFrameTop( void )
 {
 	static NameKeyType radarKey = TheNameKeyGenerator->nameToKey( "ControlBar.wnd:LeftHUD" );
@@ -523,12 +520,11 @@ static Int rightTrayFloor( void )
 
 //-------------------------------------------------------------------------------------------------
 /** The edge the build tray stands on: the HUD area's right (HudWidth).  Nothing of the drawer shows
-	* past it.  The Red Alert style sidebar has no panel (GroupPanel_draw). */
+	* past it. */
 //-------------------------------------------------------------------------------------------------
 static void hudRects( HudLayoutRects *r )
 {
-	HudLayoutForScreen( (Int)TheDisplay->getWidth(), (Int)TheDisplay->getHeight(),
-		HUD_LAYOUT_CLASSIC, TheGlobalData->m_hudWidth, r );
+	HudLayoutForScreen( (Int)TheDisplay->getWidth(), (Int)TheDisplay->getHeight(), TheGlobalData->m_hudWidth, r );
 }
 
 static Int trayRightEdge( void )
@@ -598,9 +594,14 @@ static void countTraining( Object *obj, void *userData )
 	const ProductionUpdateInterface *pu = obj->getProductionUpdateInterface();
 	if( pu == NULL )
 		return;
+	// this seat's squads only: a shared Player's other seats tag theirs past it (Player::squadTag)
+	const Int firstTag = Player::squadTag( ThePlayerList->getLocalSeat(), 0 );
 	for( const ProductionEntry *p = pu->firstProduction(); p; p = pu->nextProduction( p ) )
-		if( p->getProductionType() == PRODUCTION_UNIT && isValidHotkeySquadIndex( p->getReinforcementSquad() ) )
-			training[ p->getReinforcementSquad() ] += p->getProductionQuantityRemaining();
+	{
+		const Int hotkey = p->getReinforcementSquad() - firstTag;
+		if( p->getProductionType() == PRODUCTION_UNIT && isValidHotkeySquadIndex( hotkey ) )
+			training[ hotkey ] += p->getProductionQuantityRemaining();
+	}
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -619,7 +620,7 @@ static void gatherSquads( Player *player )
 	for( Int k = 0; k < NUM_HOTKEY_SQUADS; k++ )
 	{
 		const Int squad = KEY_ORDER[ k ];
-		const Squad *members = player->getHotkeySquad( squad );
+		const Squad *members = player->getHotkeySquad( squad, ThePlayerList->getLocalSeat() );
 		if( members == NULL )
 			continue;
 
@@ -678,7 +679,7 @@ static void gatherSquads( Player *player )
 				best = types[ t ].second;
 				row.main = types[ t ].first;
 			}
-		row.coming = player->countGroupReinforcements( squad );
+		row.coming = player->countGroupReinforcements( Player::squadTag( ThePlayerList->getLocalSeat(), squad ) );
 		s_rows[ s_rowCount++ ] = row;
 	}
 }
@@ -877,9 +878,9 @@ static void countFreeSlots( Object *obj, void *userData )
 /** A click on a build button: as many MSG_QUEUE_UNIT_FOR_GROUP as the factory buttons' shift and
 	* ctrl ask for, cut to what the bank pays for and the queues hold, so a ctrl+shift click does not
 	* send a hundred orders the logic would refuse.  The logic picks the factory for each, unless the
-	* sidebar's picker named one. */
+	* caller named one. */
 //-------------------------------------------------------------------------------------------------
-void GroupPanel_queueUnit( const ThingTemplate *thing, Int squad, ObjectID factory )
+Int GroupPanel_queueUnit( const ThingTemplate *thing, Int squad, ObjectID factory )
 {
 	Player *player = ThePlayerList->getLocalPlayer();
 	FreeSlots slots = { thing, 0, factory };
@@ -890,14 +891,17 @@ void GroupPanel_queueUnit( const ThingTemplate *thing, Int squad, ObjectID facto
 	if( cost > 0 )
 		wanted = min( wanted, (Int)( player->getMoney()->countMoney() / (UnsignedInt)cost ) );
 
+	// building into a squad is an option, off by default: then every unit comes out into none
+	const Int intoSquad = TheGlobalData->m_groupProduction ? squad : -1;
 	for( Int each = 0; each < wanted; each++ )
 	{
 		GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_QUEUE_UNIT_FOR_GROUP );
 		msg->appendIntegerArgument( thing->getTemplateID() );
-		msg->appendIntegerArgument( squad );
+		msg->appendIntegerArgument( intoSquad );
 		if( factory != INVALID_ID )
 			msg->appendObjectIDArgument( factory );
 	}
+	return max( wanted, 0 );
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -956,8 +960,7 @@ static GameWindow *panelWindow( void )
 	if( panelAlive() )
 		return s_panel;
 
-	// ABOVE, as the bar's command tab row: the sidebar layout's ControlBarParent covers the whole
-	// screen, and a bar made again after the tray (Options' Accept, a resize) would otherwise stand in
+	// ABOVE, as the bar's command tab row: a bar made again after the tray (Options' Accept, a resize) would otherwise stand in
 	// front of it and take its clicks
 	s_panel = TheWindowManager->winCreate( NULL, WIN_STATUS_ENABLED | WIN_STATUS_HIDDEN | WIN_STATUS_ABOVE, 0, 0, 1, 1, panelSystem );
 	if( s_panel == NULL )
@@ -1134,7 +1137,7 @@ static Bool chosenSquadSelected( Player *player )
 	if( TheGameLogic->getFrame() - s_chosenFrame < CHOSEN_GRACE )
 		return TRUE;
 
-	const Squad *squad = player->getHotkeySquad( s_chosenSquad );
+	const Squad *squad = player->getHotkeySquad( s_chosenSquad, ThePlayerList->getLocalSeat() );
 	if( squad == NULL )
 		return FALSE;
 	for( DrawableListCIt it = selected->begin(); it != selected->end(); ++it )
@@ -1175,7 +1178,7 @@ static Bool chosenHasStructure( void )
 //-------------------------------------------------------------------------------------------------
 static void selectArrivals( Player *player )
 {
-	const Squad *squad = isValidHotkeySquadIndex( s_shownSquad ) ? player->getHotkeySquad( s_shownSquad ) : NULL;
+	const Squad *squad = isValidHotkeySquadIndex( s_shownSquad ) ? player->getHotkeySquad( s_shownSquad, ThePlayerList->getLocalSeat() ) : NULL;
 	if( squad == NULL )
 	{
 		s_seenSquad = -1;
@@ -1191,11 +1194,13 @@ static void selectArrivals( Player *player )
 	{
 		const Bool seen = fresh || std::find( s_seenMembers.begin(), s_seenMembers.end(), *it ) != s_seenMembers.end();
 		Object *obj = seen ? NULL : TheGameLogic->findObjectByID( *it );
-		if( obj != NULL && obj->getReinforcementSquad() == s_shownSquad && !obj->isEffectivelyDead() )
+		if( obj != NULL && obj->getReinforcementSquad() == Player::squadTag( ThePlayerList->getLocalSeat(), s_shownSquad )
+				&& !obj->isEffectivelyDead() )
 		{
-			// no drawable yet: looked at again on the next draw
+			// no drawable yet, or still in the tunnel: looked at again on the next draw.  marking a
+			// contained one as seen here is how it came out of the tunnel and never joined the selection.
 			Drawable *draw = obj->getDrawable();
-			if( draw == NULL )
+			if( draw == NULL || obj->isContained() )
 				continue;
 			const Int most = TheInGameUI->getMaxSelectCount();
 			if( !draw->isSelected() && obj->isSelectable() && !obj->isContained()
@@ -1243,8 +1248,7 @@ static void drawList( void )
 	Int top = TheInGameUI->getMessageLinesBottom() + px( LIST_CLEARANCE );
 	Int bottom = 0;
 
-	// against the screen's left edge, down to over the production list (the Red Alert style sidebar has
-	// no list, GroupPanel_draw)
+	// against the screen's left edge, down to over the production list
 	const Int edge = 0;
 	bottom = radarFrameTop() - stripPixels( PRODUCTION_LIFT ) - stripPixels( PRODUCTION_ROOM )
 		- px( PRODUCTION_TAB_H ) - px( LIST_CLEARANCE );
@@ -1617,7 +1621,7 @@ static void drawTray( Int top )
 	const Int right = s_trayEdge + REAL_TO_INT( ( ledgeLength - notchW ) * ( 1.0f - eased ) + 0.5f );
 
 	// what stands past the edge is cut: off the screen in the full-width Classic bar, but over the
-	// sidebar or the world beside a narrowed HUD area otherwise
+	// world beside a narrowed HUD area otherwise
 	IRegion2D clip = { { 0, 0 }, { s_trayEdge, (Int)TheDisplay->getHeight() } };
 
 	// cell i is button i, its place counted in from the edge (drawStepTray's order): a row starts at the
@@ -1660,7 +1664,7 @@ static void drawTray( Int top )
 	TheDisplay->enableClipping( FALSE );
 
 	// the parent covers the body, so a click between the buttons stays off the ground; cut at the edge
-	// with the drawing, so a sliding drawer takes no click meant for the sidebar
+	// with the drawing, so a sliding drawer takes no click meant for the bar
 	// ponytail: the notch the short row leaves blocks the ground too; a second parent if anyone clicks there
 	const Int bodyLeft = right - columns * cellW - body.openW;
 	const Int bodyRight = min( right, s_trayEdge );
@@ -1723,11 +1727,12 @@ void GroupPanel_draw( Int rightTop )
 		return;
 	}
 
-	// a watcher, a replay, a hidden command bar (cinematics), the Classic layout and the Red Alert style
-	// sidebar get neither half; the squads' keys are the command map's and work without it
+	// a watcher, a replay, a hidden command bar (cinematics) and the Classic layout get neither half; the squads' keys are the command map's and work without it. Under touch
+	// the TEAM key and the message lines stand where both halves would
 	Player *player = ThePlayerList->getLocalPlayer();
-	if( player == NULL || !player->isPlayerActive() || TheGameLogic->isInReplayGame() || TheInGameUI->isQuitMenuVisible()
-			|| TheGlobalData->m_hudLayout == HUD_LAYOUT_RETAIL || TheControlBar->isSidebarLayout()
+	if( TheGlobalData->m_touchControls
+			|| player == NULL || !player->isPlayerActive() || TheGameLogic->isInReplayGame() || TheInGameUI->isQuitMenuVisible()
+			|| TheGlobalData->m_hudLayout == HUD_LAYOUT_RETAIL
 			|| controlBarTop( ControlBar::CB_PANEL_LEFT ) >= (Int)TheDisplay->getHeight() )
 	{
 		hidePanel();
@@ -1747,8 +1752,9 @@ void GroupPanel_draw( Int rightTop )
 	}
 
 	// the tray closes for good once the selection leaves the squad, so a box round the same units
-	// does not open it again; a squad with a building in it keeps its pick but gets no tray
-	if( !chosenSquadSelected( player ) )
+	// does not open it again; a squad with a building in it keeps its pick but gets no tray, and no squad
+	// gets one while building into a squad is off in Options
+	if( !chosenSquadSelected( player ) || !TheGlobalData->m_groupProduction )
 		s_chosenSquad = -1;
 	s_shownSquad = isValidHotkeySquadIndex( s_chosenSquad ) && !chosenHasStructure() ? s_chosenSquad : -1;
 	selectArrivals( player );
@@ -1825,6 +1831,8 @@ void GroupPanel_pressTrayEntry( Int index )
 //-------------------------------------------------------------------------------------------------
 void GroupPanel_squadChosen( Int squad )
 {
+	if( TheGlobalData->m_touchControls )
+		return;		// no tray under touch: the TEAM key builds for the squad
 	s_chosenSquad = isValidHotkeySquadIndex( squad ) ? squad : -1;
 	s_chosenFrame = TheGameLogic->getFrame();
 }

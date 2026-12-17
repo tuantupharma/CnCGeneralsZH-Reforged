@@ -262,6 +262,10 @@ extern Int Apocalypse_scatterKeepPercent( Real density );
 /// how far into the night that point of a phase is: 0 by day, rising through dusk, 1 at night, falling at dawn
 extern Real Apocalypse_nightAmount( Int phase, UnsignedInt intoPhase, UnsignedInt phaseFrames );
 
+/// whether that object's lights are on at that point of a phase: off by day, staggered on across dusk,
+/// on at night, staggered off across dawn using DayNight_lightDelayFrames (pure function of ObjectID)
+extern Bool Apocalypse_lightsOn( Int phase, UnsignedInt intoPhase, ObjectID id, Int kind );
+
 /** Where that frame falls on the director's clock, which starts with the map at frame 0 and runs its
 	  phases at fixed lengths: the phase, frames into it, its length and the cycle (from 0).  A pure
 	  function of the frame, so the client's match clock can read it without touching the director. */
@@ -396,6 +400,11 @@ public:
 	/// one of the dead: while the mode is on, an object of the dead player made from one of the zombie templates
 	Bool isZombie( const Object *obj ) const;
 
+	/** What the client shows of obj to that player: the object's own shroud status, except that a boss of
+		  the dead standing in the fog ring band is drawn there (partly clear), so the giant the announcer
+		  calls is seen the moment it comes.  Drawing and the radar only; nothing in the logic asks it. */
+	ObjectShroudStatus shroudSeenBy( const Object *obj, Int playerIndex ) const;
+
 	/// the pathfinder changed the ground under a structure there (cell rectangle): the flow field repairs it
 	void noteGroundChange( const IRegion2D &cells );
 	/** One of the dead's route from `from` down the flow field, as an optimized path, when it ends at
@@ -406,6 +415,9 @@ public:
 
 	/// once a logic frame, from GameLogic::update
 	void update( void );
+
+	/// whether that object's NIGHT model condition is on at `now` (pure function of phase, clock and ObjectID)
+	Bool lightsOnFor( const Object *obj, UnsignedInt now ) const;
 
 	UnsignedInt getWave( void ) const { return m_wave; }
 	UnsignedInt getKills( void ) const { return m_kills; }
@@ -474,6 +486,7 @@ private:
 	void watchTheKings( UnsignedInt now );	///< a Plague King's fall and rise, and the dead that fall near one rise again
 	Int seatsAlive( void ) const;
 	void advancePhase( UnsignedInt now );
+	void turnLights( UnsignedInt now );
 	void handLight( UnsignedInt now );
 	Bool fieldRoute( const Object *obj, const Coord3D *from, std::vector<Int> *cells ) const;
 	Bool fieldGoal( const Object *obj, Coord3D *goal ) const;	///< where its route ends, when that is somewhere to walk to
